@@ -30,6 +30,11 @@ var tierRanks = map[registry.Tier]int{
 // concrete fixes per checkpoint).
 const checkpointMaxFixes = 3
 
+// briefingDiffCap bounds the diff carried whole into a checkpoint briefing; a
+// larger diff is summarized as a --stat so one huge diff cannot blow the
+// seats' prompt window.
+const briefingDiffCap = 40_000
+
 // checkpointEligible reports whether sub gets an execute checkpoint on this
 // run: mob on, execute phase live, and the subtask's tier at or above the
 // configured floor.
@@ -87,13 +92,11 @@ func (o *run) mobCheckpoint(ctx context.Context, sc *solverCtx, sub subtaskRef, 
 		return
 	}
 
-	// Byte-cap the briefing diff (judge-input precedent): past the cap the
-	// seats argue from the diffstat instead.
-	if len(diff) > judgeDiffCap {
+	if len(diff) > briefingDiffCap {
 		if stat, serr := sc.git.DiffStat(ctx, startHead); serr == nil && stat != "" {
 			diff = stat
 		} else {
-			diff = diff[:judgeDiffCap]
+			diff = diff[:briefingDiffCap]
 		}
 	}
 

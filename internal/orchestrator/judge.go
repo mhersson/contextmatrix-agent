@@ -12,11 +12,6 @@ import (
 	"github.com/mhersson/contextmatrix-agent/internal/registry"
 )
 
-// judgeDiffCap bounds a candidate diff carried whole into the judge prompt; a
-// larger diff is summarized as a --stat so one huge candidate cannot blow the
-// prompt window.
-const judgeDiffCap = 40_000
-
 // judgeVerifyTail is how much of a failing candidate's verify output (the tail)
 // is carried into the judge prompt as the failure evidence.
 const judgeVerifyTail = 2000
@@ -107,7 +102,7 @@ func runJudge(ctx context.Context, o *run) error {
 			c.diff = diff
 		}
 
-		if len(c.diff) > judgeDiffCap {
+		if len(c.diff) > briefingDiffCap {
 			stat, statErr := c.git.DiffStat(ctx, cfg.BaseBranch)
 			if statErr != nil {
 				slog.Warn("judge: diffstat failed",
@@ -539,16 +534,6 @@ func (o *run) logUnverifiedWinner(ctx context.Context) {
 	}
 
 	o.d.logCard(ctx, "best-of-n: winner (candidate %d) adopted WITHOUT a passing verify - %s", o.winner.idx, note)
-}
-
-// lastChars returns the last n characters of s (the tail), or all of s when it
-// is shorter.
-func lastChars(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-
-	return s[len(s)-n:]
 }
 
 // rationaleHead is the one-line head of the judge rationale for the activity log:

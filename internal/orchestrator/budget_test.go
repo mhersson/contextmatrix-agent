@@ -113,3 +113,42 @@ func TestLedgerServerFloorConcurrency(t *testing.T) {
 
 	assert.InDelta(t, 49.0, l.Spent(), 1e-9, "highest synced total wins over the 0.50 local sum")
 }
+
+func TestEffectiveCeiling(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  Config
+		want float64
+	}{
+		{"gating disabled", Config{MaxCardCost: 0, BestOfN: 3}, 0},
+		{"plain card is the card ceiling", Config{MaxCardCost: 5}, 5},
+		{"best-of-n scales by n plus one", Config{MaxCardCost: 5, BestOfN: 3}, 20},
+		{"n5", Config{MaxCardCost: 5, BestOfN: 5}, 30},
+		{
+			"mob only adds the budget-factor term",
+			Config{MaxCardCost: 5, Mob: MobConfig{Participants: 3, BudgetFactor: 0.75}},
+			8.75,
+		},
+		{
+			"mob composes with best-of-n",
+			Config{MaxCardCost: 5, BestOfN: 3, Mob: MobConfig{Participants: 3, BudgetFactor: 0.75}},
+			23.75,
+		},
+		{
+			"mob off by participants leaves the ceiling alone",
+			Config{MaxCardCost: 5, Mob: MobConfig{Participants: 1, BudgetFactor: 0.75}},
+			5,
+		},
+		{
+			"mob with gating disabled stays disabled",
+			Config{MaxCardCost: 0, Mob: MobConfig{Participants: 3, BudgetFactor: 0.75}},
+			0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.InDelta(t, tt.want, effectiveCeiling(tt.cfg), 1e-9)
+		})
+	}
+}

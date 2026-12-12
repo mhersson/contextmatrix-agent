@@ -1276,3 +1276,13 @@ func verifyFailureExcerpt(output string) string {
 
 	return result + "\n\nOutput tail:\n" + lastChars(output, 1500)
 }
+
+// lastChars returns the last n characters of s (the tail), or all of s when it
+// is shorter.
+func lastChars(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+
+	return s[len(s)-n:]
+}

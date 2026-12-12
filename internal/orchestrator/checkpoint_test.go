@@ -123,9 +123,7 @@ func TestMobCheckpointProceed(t *testing.T) {
 	o.mobEngine = eng.run
 	ops.taskContexts = map[string]cmclient.TaskContext{"SUB-1": {Description: "sub body"}}
 
-	// fakeGit.Diff always returns "" (fakes_test.go:485); diffGit (the wrapper
-	// judge_test.go already uses for the same purpose) overrides it with a
-	// scripted return so the checkpoint briefing has content.
+	// diffGit scripts a diff so the checkpoint briefing has content.
 	o.solver.git = &diffGit{fakeGit: &fakeGit{}, diff: "diff --git a/a.go b/a.go\n+lgtm\n"}
 
 	o.mobCheckpoint(context.Background(), o.solver, subtaskRef{ID: "SUB-1", Title: "add thing", Sizing: seedSizing("simple")}, "abc123")

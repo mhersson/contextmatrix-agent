@@ -925,6 +925,19 @@ func (g *fakeGit) RemoveFiles(_ context.Context, paths []string) error {
 // compile-time assertion that the fake satisfies the consumer interface.
 var _ GitOps = (*fakeGit)(nil)
 
+// diffGit is a fakeGit whose Diff returns a preset string, so a test controls
+// the diff a phase reads. DiffStat is left to the embedded fake (returns "").
+type diffGit struct {
+	*fakeGit
+	diff string
+}
+
+func (g *diffGit) Diff(ctx context.Context, base string) (string, error) {
+	_, _ = g.fakeGit.Diff(ctx, base) // record the call + base on the embedded fake
+
+	return g.diff, nil
+}
+
 // planLLM is a scripted llm.LLM for the orchestrator phase tests. It returns
 // the queued responses in order (each as a single no-tool-call assistant turn
 // so harness.Run treats it as done) and captures the task string and request
@@ -1082,6 +1095,11 @@ func planTestCatalog() llm.Catalog {
 
 func planTestRegistry() *registry.Registry {
 	return registry.NewRegistryFromParts(planTestCatalog(), registry.Priors{}, nil, nil, "default/model")
+}
+
+// coderPrior builds a PriorEntry with only the coder role scored.
+func coderPrior(v float64) registry.PriorEntry {
+	return registry.PriorEntry{Coder: &v}
 }
 
 // priorTestRegistry builds a registry whose only laddered candidate is

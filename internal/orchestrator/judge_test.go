@@ -68,20 +68,6 @@ func TestJudgeCapturesDiffBeforeVerify(t *testing.T) {
 	assert.Equal(t, []string{"diff", "verify"}, seq, "the diff must be captured before verify runs")
 }
 
-// diffGit is a fakeGit whose Diff returns a preset per-candidate string, so the
-// judge tests can assert which candidate diffs reached the prompt. DiffStat is
-// left to the embedded fake (returns "").
-type diffGit struct {
-	*fakeGit
-	diff string
-}
-
-func (g *diffGit) Diff(ctx context.Context, base string) (string, error) {
-	_, _ = g.fakeGit.Diff(ctx, base) // record the call + base on the embedded fake
-
-	return g.diff, nil
-}
-
 // errDiffGit is a fakeGit whose Diff returns a preset error, so tests can assert
 // the unavailable-diff-marker path in the judge.
 type errDiffGit struct {
@@ -103,8 +89,8 @@ type errDiffStatGit struct {
 func (g *errDiffStatGit) Diff(_ context.Context, base string) (string, error) {
 	g.record("Diff")
 
-	// Return a diff exceeding judgeDiffCap so the code path triggers DiffStat.
-	return string(make([]byte, judgeDiffCap+1)), nil
+	// Return a diff exceeding briefingDiffCap so the code path triggers DiffStat.
+	return string(make([]byte, briefingDiffCap+1)), nil
 }
 
 func (g *errDiffStatGit) DiffStat(_ context.Context, _ string) (string, error) {
@@ -779,7 +765,7 @@ func TestJudgeDiffErrorRecordsMarker(t *testing.T) {
 }
 
 // TestJudgeDiffStatFailureLeavesStatEmpty proves that when Diff succeeds with
-// content > judgeDiffCap and DiffStat errors, diffStat stays empty and the
+// content > briefingDiffCap and DiffStat errors, diffStat stays empty and the
 // judge renders the full diff instead of a --stat summary. The card log records
 // the DiffStat failure.
 func TestJudgeDiffStatFailureLeavesStatEmpty(t *testing.T) {
@@ -806,10 +792,10 @@ func TestJudgeDiffStatFailureLeavesStatEmpty(t *testing.T) {
 
 	require.NoError(t, runJudge(context.Background(), o))
 
-	// c1's diff is large (judgeDiffCap+1 bytes) and DiffStat errored; stat must
+	// c1's diff is large (briefingDiffCap+1 bytes) and DiffStat errored; stat must
 	// be empty so judgeSections falls through to the full-diff branch.
 	assert.Empty(t, c1.diffStat, "diffStat must stay empty when DiffStat fails")
-	assert.Len(t, c1.diff, judgeDiffCap+1, "diff must be large enough to trigger the DiffStat path")
+	assert.Len(t, c1.diff, briefingDiffCap+1, "diff must be large enough to trigger the DiffStat path")
 	assert.Empty(t, c2.diffStat, "c2's diffStat is empty too (never exceeded cap)")
 
 	// The judge prompt should contain the full diff (not --stat summary) for c1.

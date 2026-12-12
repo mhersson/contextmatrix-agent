@@ -18,12 +18,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// coderPrior builds a PriorEntry with only the coder role scored, for registries
-// whose candidate selection is coder-role only.
-func coderPrior(v float64) registry.PriorEntry {
-	return registry.PriorEntry{Coder: &v}
-}
-
 // perDirGit hands each candidate worktree its own *fakeGit so per-candidate
 // assertions stay isolated. get lazily creates a committing fake for an unseen
 // dir (the happy path); set pre-scripts a dir with a failing/panicking handle.
@@ -117,45 +111,43 @@ func newFanoutRun(t *testing.T, d Deps, subs []subtaskRef, maxCost float64) *run
 	return o
 }
 
-func TestEffectiveCeilingAndDegrade(t *testing.T) {
+func TestDegradeN(t *testing.T) {
 	tests := []struct {
 		name     string
 		cfg      Config
 		reported float64
-		wantCeil float64
 		wantN    int
 	}{
-		{"gating disabled", Config{MaxCardCost: 0, BestOfN: 3}, 5, 0, 3},
-		{"n3 reported 0", Config{MaxCardCost: 5, BestOfN: 3}, 0, 20, 3},
-		{"n3 reported 10.1", Config{MaxCardCost: 5, BestOfN: 3}, 10.1, 20, 1},
-		{"n3 reported 12.6", Config{MaxCardCost: 5, BestOfN: 3}, 12.6, 20, 1},
-		{"n3 reported 19.9 never zero", Config{MaxCardCost: 5, BestOfN: 3}, 19.9, 20, 1},
-		{"n5 reported 5", Config{MaxCardCost: 5, BestOfN: 5}, 5, 30, 5},
+		{"gating disabled", Config{MaxCardCost: 0, BestOfN: 3}, 5, 3},
+		{"n3 reported 0", Config{MaxCardCost: 5, BestOfN: 3}, 0, 3},
+		{"n3 reported 10.1", Config{MaxCardCost: 5, BestOfN: 3}, 10.1, 1},
+		{"n3 reported 12.6", Config{MaxCardCost: 5, BestOfN: 3}, 12.6, 1},
+		{"n3 reported 19.9 never zero", Config{MaxCardCost: 5, BestOfN: 3}, 19.9, 1},
+		{"n5 reported 5", Config{MaxCardCost: 5, BestOfN: 5}, 5, 5},
 		{
-			"mob only adds the budget-factor term",
+			"mob only",
 			Config{MaxCardCost: 5, Mob: MobConfig{Participants: 3, BudgetFactor: 0.75}},
-			0, 8.75, 0,
+			0, 0,
 		},
 		{
 			"mob composes with best-of-n",
 			Config{MaxCardCost: 5, BestOfN: 3, Mob: MobConfig{Participants: 3, BudgetFactor: 0.75}},
-			0, 23.75, 3,
+			0, 3,
 		},
 		{
-			"mob off by participants leaves the ceiling alone",
+			"mob off by participants",
 			Config{MaxCardCost: 5, Mob: MobConfig{Participants: 1, BudgetFactor: 0.75}},
-			0, 5, 0,
+			0, 0,
 		},
 		{
-			"mob with gating disabled stays disabled",
+			"mob with gating disabled",
 			Config{MaxCardCost: 0, Mob: MobConfig{Participants: 3, BudgetFactor: 0.75}},
-			0, 0, 0,
+			0, 0,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.InDelta(t, tt.wantCeil, effectiveCeiling(tt.cfg), 1e-9)
 			assert.Equal(t, tt.wantN, degradeN(tt.cfg, tt.reported))
 		})
 	}
