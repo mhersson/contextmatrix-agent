@@ -603,7 +603,6 @@ func (o *run) reviewLoop(ctx context.Context, plan verifyPlan, consumed int) err
 // apply.
 func (o *run) runReviewHITL(ctx context.Context, plan verifyPlan) error {
 	d := o.d
-	cfg := d.Cfg
 
 	// The gate model resolves on the first classification, not up front: a card
 	// promoted mid-run closes the inbox, so every gate returns without a model
@@ -613,14 +612,7 @@ func (o *run) runReviewHITL(ctx context.Context, plan verifyPlan) error {
 	resolved := ""
 	resolveGateModel := func(ctx context.Context) string {
 		if resolved == "" {
-			pick, rep := resolveDecisionModel(ctx, d.Registry, d.Emit, d.Ops, cfg.CardID,
-				o.tc.ModelOrchestrator, cfg.PayloadModel, cfg.DefaultModel, o.excludedModels())
-
-			if pick.OK {
-				o.noteShortfall(ctx, "review gate", "", pick, rep)
-			}
-
-			resolved = pick.Model
+			resolved = o.emitOrchestratorModel(ctx, "review gate")
 		}
 
 		return resolved
@@ -1480,7 +1472,7 @@ func (o *run) runSpecialists(ctx context.Context, authoritative bool) (string, e
 			res.Result, specs[i].Model, "main", 0, "role", res.Role)
 
 		// The seat keeps its truncated section this round; the blacklist and
-		// exclusion keep its model off later panels and the decision model. A
+		// exclusion keep its model off later panels and the orchestrator seats. A
 		// pin seats its model whatever the exclusion set holds, so a model
 		// already excluded is not recovered again. The cap is advisory here: no
 		// seat re-runs, and the exclusion holds either way.
@@ -1540,8 +1532,8 @@ func (o *run) specialistSection(ctx context.Context, res harness.SubagentResult)
 	return b.String()
 }
 
-// reviewPanel returns one seat per panel lens. An explicit, catalog-resolvable
-// reviewer pin overrides the entire panel: every seat runs on the pinned model,
+// reviewPanel returns one seat per panel lens. A reviewer pin that applies to
+// the run's channel overrides the entire panel: every seat runs on the pinned model,
 // and every seat after the first is flagged as a repeat so one model's opinion
 // cannot read as several agreeing ones. Otherwise the registry selects a
 // diverse panel for the requested tier (the card's, or the authoritative
@@ -1577,7 +1569,7 @@ func (o *run) reviewPanel(ctx context.Context, estTokens int, authoritative bool
 	}
 
 	if o.tc.ModelReviewer != "" {
-		o.warnUnresolvablePin(ctx, "reviewer", o.tc.ModelReviewer)
+		o.warnUnresolvablePin(ctx, "reviewer", o.tc.ModelReviewer, "")
 	}
 
 	in := registry.SelectInput{
@@ -1821,24 +1813,15 @@ func (o *run) synthesize(ctx context.Context, findings string, round int, author
 	return verdict{}, fmt.Errorf("verdict parse failed after repair: %w", lastErr)
 }
 
-// synthesisModel resolves the decision model synthesis runs on, skipping the
-// models excluded this run.
+// synthesisModel resolves the orchestrator model synthesis runs on, skipping
+// the models excluded this run.
 func (o *run) synthesisModel(ctx context.Context) string {
-	d := o.d
-
-	pick, rep := resolveDecisionModel(ctx, d.Registry, d.Emit, d.Ops, d.Cfg.CardID,
-		o.tc.ModelOrchestrator, d.Cfg.PayloadModel, d.Cfg.DefaultModel, o.excludedModels())
-
-	if pick.OK {
-		o.noteShortfall(ctx, "review synthesis", "", pick, rep)
-	}
-
-	return pick.Model
+	return o.emitOrchestratorModel(ctx, "review synthesis")
 }
 
 // synthesisRun runs one synthesis call on model and accounts for its spend.
 func (o *run) synthesisRun(ctx context.Context, task, model string) (harness.Result, error) {
-	res, dur, err := o.runModelSynthesis(ctx, o.d.ReadTools, task, model)
+	res, dur, err := o.runModelSynthesis(ctx, o.d.ReadTools, task, model, o.orchestratorEffort())
 
 	o.spendAndReport(ctx, o.ledger, o.d.Cfg.CardID, "review: report synthesis usage failed", res, model, "main", dur)
 
@@ -1957,7 +1940,7 @@ func (o *run) runFixModel(ctx context.Context, prompt string, req fixRequest) (s
 				fs.Bar, model, priorClause(p))
 		}
 
-		res, dur, err := o.runModelCoder(ctx, o.mainScope(), d.WriteTools, prompt, model, fixWrapUpMessage, fs.Budget)
+		res, dur, err := o.runModelCoder(ctx, o.mainScope(), d.WriteTools, prompt, model, "", fixWrapUpMessage, fs.Budget)
 
 		o.spendAndReport(ctx, o.ledger, cfg.CardID, "review: report fix usage failed", res, model, "main", dur)
 
@@ -2202,7 +2185,7 @@ type fixPick struct {
 }
 
 // resolveFixModel picks the coder model for the fix run: the card's coder pin
-// when catalog-resolvable, else the best-value coder selection at this round's
+// when it applies to the run's channel, else the best-value coder selection at this round's
 // fix bar (see fixSizing). Once the bar has climbed, the pick also prefers a
 // vendor that has not failed this card - unless the request declines to
 // escalate, which opts a call site out of the whole correction, the vendor
@@ -2219,7 +2202,7 @@ func (o *run) resolveFixModel(ctx context.Context, req fixRequest) (fixPick, err
 	}
 
 	if o.tc.ModelCoder != "" {
-		o.warnUnresolvablePin(ctx, "coder", o.tc.ModelCoder)
+		o.warnUnresolvablePin(ctx, "coder", o.tc.ModelCoder, "")
 	}
 
 	in := registry.SelectInput{

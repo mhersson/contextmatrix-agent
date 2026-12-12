@@ -32,6 +32,7 @@ type RunRequest struct {
 	Dir       string // the registry's root: Claude Code's working directory
 	SessionID string // Claude Code: start a persisted session with this UUID
 	Resume    string // Claude Code: continue this session; at most one of the two
+	Effort    string // Claude Code: --effort for this run; "" = the executor's own (claude_code.effort); the harness ignores it
 }
 
 // FanoutRequest is one harness.SpawnSubagents call plus what only Claude Code reads.
@@ -42,6 +43,7 @@ type FanoutRequest struct {
 	Specs   []harness.SubagentSpec
 	Opts    harness.SubagentOpts
 	OnDelta func(llm.Delta) // Claude Code: liveness; the harness streams through Client
+	Effort  string          // Claude Code: --effort for every child; "" = the executor's own (claude_code.effort)
 }
 
 // runScope is a run's tools root and the ledger it is charged to.

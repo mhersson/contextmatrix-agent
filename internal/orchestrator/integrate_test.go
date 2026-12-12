@@ -9,9 +9,11 @@ import (
 	"testing"
 
 	"github.com/mhersson/contextmatrix-agent/internal/cmclient"
+	"github.com/mhersson/contextmatrix-agent/internal/registry"
 	"github.com/mhersson/contextmatrix-harness/events"
 	"github.com/mhersson/contextmatrix-harness/llm"
 	"github.com/mhersson/contextmatrix-harness/tools"
+	protocol "github.com/mhersson/contextmatrix-protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -388,19 +390,28 @@ func TestOpenPRKeepsBodyWhenModelRepliesEmpty(t *testing.T) {
 }
 
 // TestWritePRBodyModelSelectionEmitted tests that writePRBody emits a
-// model_selected event for the "integrate" phase, covering the pin, payload-
-// default, and serve-default provenance cases as thin smoke coverage. The full
-// provenance matrix is covered by TestEmitOrchestratorModelSelectionProvenance
-// in modelselect_test.go.
+// model_selected event for the "integrate" phase, covering the row, pin,
+// payload-default and serve-default provenance cases as thin smoke coverage.
+// The full provenance matrix is covered by
+// TestEmitOrchestratorModelSelectionProvenance in modelselect_test.go.
 func TestWritePRBodyModelSelectionEmitted(t *testing.T) {
 	tests := []struct {
 		name       string
+		row        protocol.ModelRow
 		pin        string
 		payload    string
 		fallback   string
 		wantModel  string
 		wantSource string
 	}{
+		{
+			name:       "an orchestrator row entry",
+			row:        modelRow("rev/beta"),
+			payload:    "payload/model",
+			fallback:   "default/model",
+			wantModel:  "rev/beta",
+			wantSource: "row",
+		},
 		{
 			name:       "payload default (no pin)",
 			pin:        "",
@@ -418,7 +429,7 @@ func TestWritePRBodyModelSelectionEmitted(t *testing.T) {
 			wantSource: "capable-default",
 		},
 		{
-			name:       "catalog-resolvable pin",
+			name:       "a pin that applies",
 			pin:        "pinned/model",
 			payload:    "payload/model",
 			fallback:   "default/model",
@@ -437,6 +448,7 @@ func TestWritePRBodyModelSelectionEmitted(t *testing.T) {
 			d.Emit = events.NewEmitter(nil, &transcript)
 			d.Cfg.PayloadModel = tt.payload
 			d.Cfg.DefaultModel = tt.fallback
+			d.Registry = reviewerRegistry().WithRow(registry.RoleOrchestrator, tt.row)
 
 			o := newIntegrateRun(d, cmclient.TaskContext{
 				Title: "T", Description: "b", ModelOrchestrator: tt.pin,
@@ -451,9 +463,9 @@ func TestWritePRBodyModelSelectionEmitted(t *testing.T) {
 			require.Len(t, sels, 1, "exactly one model_selected event for the integrate phase")
 
 			assert.Equal(t, tt.wantModel, sels[0].Model, "resolved model")
-			assert.Equal(t, tt.wantSource, sels[0].Source, "off-ladder source")
+			assert.Equal(t, []string{tt.wantModel}, client.models, "the phase ran on the recorded model")
+			assert.Equal(t, tt.wantSource, sels[0].Source, "source")
 			assert.Empty(t, sels[0].Subtask, "card-level phase has no subtask")
-			assert.Equal(t, "complex", sels[0].TierRequested, "off-ladder phases request the complex bar")
 		})
 	}
 }

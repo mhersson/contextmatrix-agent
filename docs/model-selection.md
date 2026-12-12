@@ -1,9 +1,102 @@
 # Model selection
 
-Selection is **priors-only**. During planning, a fixed capable model emits a
-complexity tier per subtask - simple / moderate / complex / critical - and
-deterministic code maps the tier to a cost-optimal model per role. The LLM
-never names a model, and there is no measured-capability gate.
+Selection is **deterministic**: the LLM never names a model, and there is no
+measured-capability gate. The orchestrator seats and the run kinds run the
+operator's orchestrator row (Rows, below). The coder and reviewer seats are
+**priors-only**: during planning, the orchestrator model emits a complexity
+tier per subtask - simple / moderate / complex / critical - and deterministic
+code maps the tier to a cost-optimal coder or reviewer model.
+
+## Rows
+
+CM also sends each run a model row per role, the order in which the operator
+wants that role's models tried. The registry reads the rows and walks them
+(`internal/registry/rows.go`). The orchestrator seats and the run kinds read
+the orchestrator row (Orchestrator seats, below). The coder and reviewer seats
+still pick by tier, as the sections after Rows describe.
+
+### Row inputs
+
+`registry.FromSelection` reads three fields of `SelectionContext`, for the
+run's channel only (the endpoint, or Claude Code):
+
+- `rows` - an ordered model list per role: `orchestrator`, `coder`,
+  `reviewer`. A role CM omits, or whose list is null or empty, has no row;
+  `rows` absent or `{}` means no row for any role. Rows arrive as the operator
+  stored them, not filtered: the agent skips unusable entries at run time.
+- `models` - the context window and per-token prices of every model the run
+  can pick that the channel serves (the rows' entries, the channel default and
+  the card's pins). On Claude Code each entry is keyed by its Claude Code ID: an
+  alias (`opus`, `sonnet`, `haiku`, `fable`) or the normalised `claude-*` ID.
+  An empty list means CM could not load the gateway's list.
+- `blacklist` - the instance blacklist, endpoint only.
+
+### Usable entries
+
+An entry is skipped when it is excluded in this run (a model proven
+harness-incapable), blacklisted (endpoint only), absent from a non-empty
+`models` (endpoint only), or its known context window is smaller than the
+work's estimate. A window of 0 is unknown and counts as fitting.
+
+### The walk and the seat fill
+
+A walk takes the first usable entry at or after a start position; a position
+past the end of the row starts at its last entry. No usable entry left means
+the row gives no model.
+
+An N-seat pick takes the usable entries it is not asked to avoid (for a review,
+the models that wrote the code), in row order, and repeats them in order when
+there are fewer than N, flagging each repeat as a duplicate. An avoided entry
+is seated only when no other entry is usable, and the fill then tells its
+caller that the preference broke. So the row `[A (wrote the code), B, C]`
+fills three seats as `B, C, B`. No seat fills its seats from a row yet.
+
+### Channel default and effort
+
+The channel default (the payload `model`, else the serve default, else the
+compiled-in default) runs when a role's row gives no model. The registry's
+check for it (`DefaultUsable`) skips it when it is excluded in this run or
+blacklisted (endpoint only), never as not served and never for its window; no
+seat calls that check yet. The orchestrator seats and the run kinds, the only
+seats that walk a row so far, have no refusal to fall back to and run the
+default even when it is excluded or blacklisted. The coder and reviewer seats
+reach the default through the tier selector (see Fallback and pins), which
+also bars it when its window cannot hold the work.
+
+On Claude Code a row may carry an `effort` level for its role; empty leaves the
+channel's effort (`claude_code.effort`). The orchestrator seats and the run
+kinds run at the orchestrator row's effort whichever model runs: a row entry,
+the `model_orchestrator` pin or the channel default. The coder and reviewer
+seats apply no row effort yet.
+
+### Orchestrator seats
+
+The orchestrator row drives the plan phase's model (brainstorm, diagnose, the
+planner and its test-split revision, the plan gate), the review gate, review
+synthesis, the mob moderator, the document phase, the PR body and Copilot
+triage. Each resolves, first match wins (`resolveOrchestratorModel` in
+`internal/orchestrator/plan.go`):
+
+1. the card's `model_orchestrator` pin, when it applies (Fallback and pins,
+   below);
+2. the first usable orchestrator-row entry;
+3. the channel default.
+
+Every resolution passes the run's exclusion set, so a seat resolved after an
+incapable report walks on to the next usable entry: the plan phase re-resolves
+after an incapable diagnosis, and synthesis retries once on the re-resolved
+model. The run kinds `investigate` and `analyse` walk the same row with no pin
+and no exclusion (`internal/runkind/model.go`).
+
+### Context windows
+
+A model's context window (the window a phase run, a run kind and reasoning
+replay use) comes from `models`. The key is the slug on the endpoint and the
+Claude Code ID on Claude Code, so `anthropic/claude-opus-5.5` finds
+`claude-opus-5-5` and a form the Claude Code check rejects is never found. A
+tier pick still carries its candidate's window, which a review specialist runs
+with, and the tier selector's window filter below reads the candidates'
+windows.
 
 ## Inputs
 
@@ -69,8 +162,8 @@ is picked vendor-blind. Favorites bypass the preference.
 
 A per-card `max_capability` flag (trigger payload, the `maxCapability` argument of
 `registry.FromSelection`) overrides both favorites and the price
-band: every pick chooses the most capable candidate in the tier regardless of
-price. It keeps the tier bar, blacklist, in-run exclude set, window fit, and
+band: every tier pick chooses the most capable candidate in the tier
+regardless of price. It keeps the tier bar, blacklist, in-run exclude set, window fit, and
 vendor-diversity preference intact; equal quality still tie-breaks to the
 cheaper model.
 
@@ -82,9 +175,22 @@ default, resolved with precedence: payload (the trigger's `default_model`)
 first, then the serve-config default (`CMX_DEFAULT_MODEL`), then the
 compiled-in `config.DefaultCapableModel`.
 
-Pins are consulted separately in the orchestrator and always override the
-catalog path; the fallback precedence is card pin → payload default →
-serve-config default.
+Pins are consulted separately in the orchestrator and always override the row
+and the catalog path. A pin holds an endpoint model, or a Claude Code alias
+(`opus`, `sonnet`, `haiku`, `fable`), `claude-*` ID or `anthropic/claude-*`
+slug. Whether it applies depends on the run's channel:
+
+- Claude Code: the pin passes the Claude Code ID check and runs as that ID.
+  There is no membership check.
+- Endpoint: the pin is in the run's model list (`models`). When the list is
+  empty (CM could not load it), the pin applies unless it is a Claude Code form
+  with no `/` (a bare alias or `claude-*` ID), which a gateway is not sent.
+
+A pin that applies beats the in-run incapable exclusion and the blacklist. A
+pin that does not apply is skipped with one card note per pin per run, and its
+seat falls back as it would without a pin: the orchestrator seats to their row,
+else the channel default, the coder and reviewer seats to tier selection. On
+Claude Code the note comes at run start, where the pin is cleared.
 
 ## Reading a pick in the logs
 
@@ -123,34 +229,28 @@ seats already seated. Exactly one pool line per pick; a pin or an off-ladder
 capable-default pick consulted no rung and produces no pool line.
 
 The line is emitted alongside every pick that went through the rung ladder:
-coder, fix coder, mob discussion seats, mob moderator, plan and review decision
-floors, review panel seats, and verify-propose.
-The one ladder consult whose pool is not logged is the decision floor's
-below-bar proposal: the operator's configured model keeps the seat, so logging
-the discarded proposal's pool beside its pick line would misattribute the pool
-to a model that never ran.
+coder, fix coder, mob discussion seats, review panel seats, and
+verify-propose.
 
-## Off-ladder phases on the transcript
+## Orchestrator seats on the transcript
 
 `model_selected` events on the run transcript (the JSON-lines file a local run
 writes with `--transcript`, and the container stdout the host captures per
 card) record, per phase, which model ran. Ladder phases reach the transcript
 through `noteShortfall` alongside their `selector: pick` and `selector: pool`
-lines. Three phases resolve the orchestrator model by precedence alone - a
-catalog-resolvable card pin, else the payload `default_model`, else the
-serve-config default - and never consult a rung: the document phase
-(`document`), the integrate PR-body call (`integrate`), and the Copilot triage
-call in `pr_gates`. They record their choice with the same event shape:
+lines. The orchestrator seats consult no rung and record their pick with the
+same event shape, under the phases `plan decision`, `review gate`,
+`review synthesis`, `mob moderator`, `document`, `integrate` (the PR body) and
+`pr_gates` (Copilot triage):
 
 ```json
-{"seq":48,"kind":"model_selected","time":"2026-02-14T10:00:00Z","data":{"phase":"integrate","subtask":"","model":"anthropic/claude-sonnet","source":"capable-default","tier_requested":"complex","met_tier":""}}
+{"seq":48,"kind":"model_selected","time":"2026-02-14T10:00:00Z","data":{"phase":"integrate","subtask":"","model":"anthropic/claude-sonnet","source":"row","tier_requested":"","met_tier":""}}
 ```
 
-`source` is `pinned` when a catalog-resolvable card pin chose the model, and
-`capable-default` otherwise (payload default or serve-config fallback -
-`PickSource` does not separate the two). `tier_requested` is `complex`, the
-shared decision tier; `subtask` is empty for these card-level phases and
-`met_tier` is empty because nothing scored the model against a bar. These
-picks consult no rung, so they also produce no `selector: pick` or
-`selector: pool` line. Emitting the event does not change which model is
-chosen or whether the pin-fallback warning fires.
+`source` is `row` when an orchestrator-row entry ran, `pinned` when a card pin
+that applies chose the model, and `capable-default` for the channel default
+(payload default or serve-config fallback - `PickSource` does not separate the
+two). `subtask` is empty for these card-level phases, and `tier_requested` and
+`met_tier` are empty because nothing scored the model against a bar. These
+picks produce no `selector: pick` or `selector: pool` line. Emitting the event
+does not change which model is chosen or whether the pin note fires.

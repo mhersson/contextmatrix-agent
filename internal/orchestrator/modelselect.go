@@ -38,7 +38,7 @@ func emitModelSelection(emit *events.Emitter, phase, subtaskID string, p registr
 		"subtask": subtaskID,
 		"model":   p.Model,
 		// Where the model came from: a rung of the ladder, an operator
-		// favorite, an operator pin, or the off-ladder capable default.
+		// favorite, an operator pin, a row entry, or the channel default.
 		"source": p.Source.String(),
 		// The bar the phase asked for, which is what makes an unexercised
 		// tier visible across runs.
@@ -50,11 +50,11 @@ func emitModelSelection(emit *events.Emitter, phase, subtaskID string, p registr
 	})
 }
 
-// offLadderPick describes a model chosen without consulting the tier ladder:
-// an operator pin, or the operator's configured default that a floor fell back
-// to. It carries the tier the phase asked for and no measured prior, because
-// nothing scored this slug against a bar - which is what keeps it out of the
-// shortfall advisory while still recording the choice on the transcript.
+// offLadderPick describes a coder or reviewer pin, a model chosen without
+// consulting the tier ladder. It carries the tier the phase asked for and no
+// measured prior, because nothing scored this slug against a bar - which is
+// what keeps it out of the shortfall advisory while still recording the
+// choice on the transcript.
 func offLadderPick(reg *registry.Registry, model string, role registry.Role, tier registry.Tier, src registry.PickSource) registry.Pick {
 	return registry.Pick{
 		Model:         model,
@@ -66,43 +66,37 @@ func offLadderPick(reg *registry.Registry, model string, role registry.Role, tie
 	}
 }
 
-// emitOrchestratorModelSelection resolves the orchestrator model (same
-// precedence as resolveOrchestratorModel) and emits a model_selected event for
-// the given phase. When reg is nil the emit is skipped entirely: the
-// orchestrator's decision phases already guard on this, and there is no ladder
-// to prove the model came from. The returned model string is the resolved slug,
-// unchanged from what resolveOrchestratorModel returns, so call sites that only
-// need the string can assign from the return.
-//
-// Provenance comes directly from resolveOrchestratorModel, not from a second
-// precedence tree, so the event source is always in sync with what the resolver
-// decided.
+// emitOrchestratorModelSelection resolves the orchestrator model
+// (resolveOrchestratorModel) and records the pick for phase on the transcript.
+// It returns the resolved slug.
 func emitOrchestratorModelSelection(
 	ctx context.Context,
 	reg *registry.Registry,
 	emit *events.Emitter,
-	ops Ops,
-	cardID, pinned, payload, fallback string,
+	warn pinWarnFunc,
+	pinned, payload, fallback string,
+	exclude map[string]bool,
 	phase string,
 ) string {
-	model, src := resolveOrchestratorModel(ctx, reg, emit, ops, cardID, pinned, payload, fallback)
+	p := resolveOrchestratorModel(ctx, reg, warn, pinned, payload, fallback, exclude)
+	emitModelSelection(emit, phase, "", p)
 
-	if reg != nil {
-		p := offLadderPick(reg, model, registry.RoleReviewer, decisionTier, src)
-		emitModelSelection(emit, phase, "", p)
-	}
-
-	return model
+	return p.Model
 }
 
-// emitOrchestratorModel is a thin wrapper on *run so that every bare
-// resolveOrchestratorModel call site in the orchestrator phases gets both
-// the resolution and the model_selected event in one call. Future call sites
-// that need the orchestrator model for a phase should use this method rather
-// than calling resolveOrchestratorModel directly.
+// emitOrchestratorModel resolves and records the model an orchestrator seat
+// runs on for phase: the run's pin, its once-per-run pin note and its in-run
+// exclusion set. Every orchestrator seat resolves through it.
 func (o *run) emitOrchestratorModel(ctx context.Context, phase string) string {
 	d := o.d
 
-	return emitOrchestratorModelSelection(ctx, d.Registry, d.Emit, d.Ops, d.Cfg.CardID,
-		o.tc.ModelOrchestrator, d.Cfg.PayloadModel, d.Cfg.DefaultModel, phase)
+	return emitOrchestratorModelSelection(ctx, d.Registry, d.Emit, o.warnOrchestratorPin,
+		o.tc.ModelOrchestrator, d.Cfg.PayloadModel, d.Cfg.DefaultModel, o.excludedModels(), phase)
+}
+
+// orchestratorEffort is the Claude Code effort of an orchestrator seat's run:
+// the orchestrator row's, whichever model runs (an entry, the pin or the
+// channel default); "" for the executor's own.
+func (o *run) orchestratorEffort() string {
+	return o.d.Registry.RowEffort(registry.RoleOrchestrator)
 }

@@ -10,19 +10,24 @@ import (
 )
 
 // warnUnresolvablePin emits a once-per-run advisory (slog warning, state-change
-// event, card log entry) when a non-empty pin fails resolvePin on a selector
-// path. It is safe to call from concurrent goroutines. Repeated calls for the
-// same pinType produce exactly one set of outputs; the guard is reset only with
-// the run.
+// event, card log entry) when a non-empty pin does not apply to the run's
+// channel (resolvePin). It is safe to call from concurrent goroutines. Repeated
+// calls for the same pinType produce exactly one set of outputs; the guard is
+// reset only with the run.
 //
-// pinType must be "coder" or "reviewer" and selects the guard field and the log
-// prefix. Other values panic to catch misuse.
-func (o *run) warnUnresolvablePin(ctx context.Context, pinType, requested string) {
+// using names the model that runs instead; "" names none, for a seat whose
+// fallback picks per subtask or per seat rather than one model.
+//
+// pinType must be "orchestrator", "coder" or "reviewer" and selects the guard
+// field and the log prefix. Other values panic to catch misuse.
+func (o *run) warnUnresolvablePin(ctx context.Context, pinType, requested, using string) {
 	o.selMu.Lock()
 
 	var guard *bool
 
 	switch pinType {
+	case "orchestrator":
+		guard = &o.orchestratorPinWarned
 	case "coder":
 		guard = &o.coderPinWarned
 	case "reviewer":
@@ -40,22 +45,40 @@ func (o *run) warnUnresolvablePin(ctx context.Context, pinType, requested string
 	*guard = true
 	o.selMu.Unlock()
 
-	slog.Warn("model pin not in catalog, falling back to tier selection",
-		"card_id", o.d.Cfg.CardID, "requested", requested)
+	slog.Warn("model pin does not apply to this run",
+		"card_id", o.d.Cfg.CardID, "role", pinType, "requested", requested, "using", using)
 
 	if o.d.Emit != nil {
-		o.d.Emit.Emit(events.StateChange, map[string]any{
-			"warning":   fmt.Sprintf("%s model pin not in catalog, falling back to tier selection", pinType),
+		data := map[string]any{
+			"warning":   fmt.Sprintf("%s model pin does not apply to this run", pinType),
 			"requested": requested,
-		})
+		}
+		if using != "" {
+			data["using"] = using
+		}
+
+		o.d.Emit.Emit(events.StateChange, data)
 	}
 
-	o.d.logCard(ctx, "%s model pin %q not in catalog - falling back to tier selection", pinType, requested)
+	note := fmt.Sprintf("%s model pin %q does not apply to this run", pinType, requested)
+	if using != "" {
+		note += fmt.Sprintf(" - using %q", using)
+	}
+
+	o.d.logCard(ctx, "%s", note)
+}
+
+// warnOrchestratorPin is the run's once-per-run report for an orchestrator pin
+// that does not apply, handed to the orchestrator-model resolvers.
+func (o *run) warnOrchestratorPin(ctx context.Context, pinned, using string) {
+	o.warnUnresolvablePin(ctx, "orchestrator", pinned, using)
 }
 
 // claudeCodePins rewrites the card's model pins to Claude Code ids. A pin that
-// maps to a candidate of the run is replaced by its id; any other is cleared
-// so the ladder decides, with one card note.
+// passes the Claude Code ID check (an alias, a claude-* id or an
+// anthropic/claude-* slug) is replaced by its id, with no membership check; any
+// other is cleared with one card note, and the seat falls back as it does
+// without a pin.
 func (o *run) claudeCodePins(ctx context.Context) {
 	for _, p := range []struct {
 		field string
@@ -69,14 +92,13 @@ func (o *run) claudeCodePins(ctx context.Context) {
 			continue
 		}
 
-		id, ok := registry.ClaudeCodeModelID(*p.pin)
-		if ok && o.d.Registry != nil && o.d.Registry.Has(id) {
+		if id, ok := registry.ClaudeCodeModelID(*p.pin); ok {
 			*p.pin = id
 
 			continue
 		}
 
-		o.d.logCard(ctx, "%s %q is not a Claude Code model available to this run - ignoring the pin", p.field, *p.pin)
+		o.d.logCard(ctx, "%s %q is not a Claude Code model - ignoring the pin", p.field, *p.pin)
 		*p.pin = ""
 	}
 }

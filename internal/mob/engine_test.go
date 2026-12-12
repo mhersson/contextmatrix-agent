@@ -263,7 +263,7 @@ func TestDiscussBlindRoundThenCritiqueDeltas(t *testing.T) {
 
 // TestDiscussEmitsSeatAndModeratorModels pins the model attribution on live
 // transcript events: each seat utterance carries that seat's own model, the
-// moderator's synthesis carries the decision model it ran on, and the briefing
+// moderator's synthesis carries the orchestrator model it ran on, and the briefing
 // (engine-generated framing, not a model output) carries no model.
 func TestDiscussEmitsSeatAndModeratorModels(t *testing.T) {
 	seats := []SeatConfig{
@@ -273,7 +273,7 @@ func TestDiscussEmitsSeatAndModeratorModels(t *testing.T) {
 	script := &seatScript{reply: func(seat string, call int) (string, float64, error) {
 		return fmt.Sprintf("position-%s-%d", seat, call), 0.01, nil
 	}}
-	mod := &modScript{replies: []string{"productive_disagreement", "SYNTH"}, model: "vendor/decision-model"}
+	mod := &modScript{replies: []string{"productive_disagreement", "SYNTH"}, model: "vendor/orchestrator-model"}
 
 	eng, log := startEngine(t, seats, script.run, mod.run, nil)
 
@@ -306,7 +306,7 @@ func TestDiscussEmitsSeatAndModeratorModels(t *testing.T) {
 		case r.content == "SYNTH":
 			synths++
 
-			assert.Equal(t, "vendor/decision-model", r.model, "synthesis must carry the moderator's decision model")
+			assert.Equal(t, "vendor/orchestrator-model", r.model, "synthesis must carry the moderator's model")
 		}
 	}
 

@@ -84,7 +84,7 @@ func newReviewRun(d Deps, tc cmclient.TaskContext, maxCost float64) *run {
 }
 
 // reviewerCatalog seeds a catalog of reviewer-qualifying models plus the
-// synthesis/coder fallback default.
+// coder fallback default.
 func reviewerCatalog() llm.Catalog {
 	return llm.Catalog{
 		{ID: "rev/alpha", ContextLength: 200000, SupportedParameters: []string{"tools"}},
@@ -96,6 +96,8 @@ func reviewerCatalog() llm.Catalog {
 	}
 }
 
+// reviewerRegistry scores the four rev/* models as reviewers and runs the
+// orchestrator seats on them in the same order.
 func reviewerRegistry() *registry.Registry {
 	alpha, beta, gamma, delta := 0.90, 0.88, 0.86, 0.84
 	priors := registry.Priors{
@@ -107,7 +109,8 @@ func reviewerRegistry() *registry.Registry {
 		},
 	}
 
-	return registry.NewRegistryFromParts(reviewerCatalog(), priors, nil, nil, "default/model")
+	return registry.NewRegistryFromParts(reviewerCatalog(), priors, nil, nil, "default/model").
+		WithRow(registry.RoleOrchestrator, modelRow("rev/alpha", "rev/beta", "rev/gamma", "rev/delta"))
 }
 
 // TestReviewSubagentsInheritReasoning pins the propagation contract: the three
@@ -4381,8 +4384,8 @@ func TestReviewFixNoAlternativeModelParks(t *testing.T) {
 		reg  *registry.Registry
 		pin  string
 		// wantReason separates the two ways the pool can run out: a registry
-		// with nothing else in it never yields a pick at all, while a pin the
-		// catalog can serve yields the model that already failed.
+		// with nothing else in it never yields a pick at all, while a pin that
+		// applies yields the model that already failed.
 		wantReason string
 	}{
 		{"single-model registry", single, "", reviewParkedNoFixModel},

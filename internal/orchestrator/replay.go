@@ -10,8 +10,8 @@ import (
 )
 
 // replayMinContextWindow keeps replay to models whose window absorbs the
-// reasoning carried on every later request; narrower or uncatalogued models
-// run without it.
+// reasoning carried on every later request; narrower models, and models whose
+// window the run's model list does not give, run without it.
 const replayMinContextWindow = 400_000
 
 // replays reports whether a harness run on model sends back each reply's

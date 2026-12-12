@@ -4,15 +4,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mhersson/contextmatrix-agent/internal/cmclient"
 	"github.com/mhersson/contextmatrix-agent/internal/mob"
 	"github.com/mhersson/contextmatrix-agent/internal/registry"
+	"github.com/mhersson/contextmatrix-agent/internal/verifyexec"
 	"github.com/mhersson/contextmatrix-harness/events"
 	"github.com/mhersson/contextmatrix-harness/harness"
 	"github.com/mhersson/contextmatrix-harness/llm"
+	"github.com/mhersson/contextmatrix-harness/tools"
+	protocol "github.com/mhersson/contextmatrix-protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -188,9 +195,9 @@ func TestPinnedCoderReportsPinSource(t *testing.T) {
 // collision that made the recorded runs unreadable - and the truth is that the
 // pin was rejected and the off-ladder default ran.
 //
-// The ladder variant of this collision is unconstructible: a slug the ladder
-// can select is by definition in the catalog, which is what makes a pin
-// resolvable, so a catalogued pin never reaches the selector at all.
+// The ladder variant of this collision is unconstructible here: in these
+// fixtures every candidate the ladder can select is also in the model list, so
+// a pin naming it applies and never reaches the selector at all.
 func TestFallbackEqualToThePinIsNotReportedAsAPin(t *testing.T) {
 	var transcript bytes.Buffer
 
@@ -320,50 +327,23 @@ func TestFixCoderSelectionReachesTheTranscript(t *testing.T) {
 	assert.NotEmpty(t, sels[0].Model)
 }
 
-// TestDecisionModelSelectionReachesTheTranscript covers the orchestrator's
-// decision phases, which floor to a fixed tier regardless of the card.
-func TestDecisionModelSelectionReachesTheTranscript(t *testing.T) {
+// TestSynthesisRowSelectionReachesTheTranscript covers an orchestrator seat's
+// record: review synthesis names the orchestrator-row entry that ran, with
+// source row.
+func TestSynthesisRowSelectionReachesTheTranscript(t *testing.T) {
 	var transcript bytes.Buffer
 
-	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reviewerRegistry())
+	reg := reviewerRegistry().WithRow(registry.RoleOrchestrator, modelRow("rev/gamma"))
+	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reg)
 	d.Emit = events.NewEmitter(nil, &transcript)
 	o := newReviewRun(d, cmclient.TaskContext{}, 0)
 
-	pick, rep := resolveDecisionModel(context.Background(), d.Registry, d.Emit, d.Ops,
-		"CARD-1", "", "payload/model", "default/model", nil)
-	require.True(t, pick.OK)
-	o.noteShortfall(context.Background(), "plan decision", "", pick, rep)
-
-	sels := selectionsForPhase(modelSelections(t, &transcript), "plan decision")
-	require.Len(t, sels, 1)
-	assert.Equal(t, pick.Model, sels[0].Model, "the transcript names the model that actually ran")
-	assert.Equal(t, "complex", sels[0].TierRequested, "decision phases are floored to complex")
-	assert.Equal(t, "auto", sels[0].Source,
-		"a floor pick that cleared the bar came off the ladder, not from a pin or the default")
-}
-
-// TestDecisionModelBelowBarReportsTheFallback proves the event names the model
-// that ran, not the one the selector proposed: a floor pick that misses the bar
-// is discarded and the operator's configured default runs instead.
-func TestDecisionModelBelowBarReportsTheFallback(t *testing.T) {
-	var transcript bytes.Buffer
-
-	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, nil)
-	d.Emit = events.NewEmitter(nil, &transcript)
-	o := newReviewRun(d, cmclient.TaskContext{}, 0)
-
-	// No priors anywhere, so no candidate clears the complex bar and base wins.
-	reg := offCatalogDefaultRegistry("capable/default")
-
-	pick, rep := resolveDecisionModel(context.Background(), reg, d.Emit, d.Ops,
-		"CARD-1", "", "payload/model", "default/model", nil)
-	require.Equal(t, "payload/model", pick.Model)
-	o.noteShortfall(context.Background(), "review synthesis", "", pick, rep)
+	require.Equal(t, "rev/gamma", o.synthesisModel(context.Background()))
 
 	sels := selectionsForPhase(modelSelections(t, &transcript), "review synthesis")
 	require.Len(t, sels, 1)
-	assert.Equal(t, "payload/model", sels[0].Model)
-	assert.Equal(t, "capable-default", sels[0].Source, "an off-ladder configured model ran")
+	assert.Equal(t, "rev/gamma", sels[0].Model, "the transcript names the model that actually ran")
+	assert.Equal(t, "row", sels[0].Source)
 }
 
 // TestDiscussionPanelSelectionsReachTheTranscript covers the mob session seats.
@@ -462,57 +442,32 @@ func TestVerifyProposeSelectionReachesTheTranscript(t *testing.T) {
 	assert.Empty(t, sels[0].Subtask)
 }
 
-// TestEmitOrchestratorModelSelectionProvenance is a focused unit test covering
-// the full provenance matrix of emitOrchestratorModelSelection: a catalog-
-// resolvable pin, an unresolvable pin falling back to the payload default,
-// payload default alone, and serve-config fallback. Every case asserts the
-// resolved model, the source, and the tier_requested field.
+// TestEmitOrchestratorModelSelectionProvenance covers the provenance matrix of
+// emitOrchestratorModelSelection: a pin that applies, a row entry, the
+// exclusion, and the channel default when no row entry is usable. Every case
+// asserts the resolved model and the transcript's source.
 func TestEmitOrchestratorModelSelectionProvenance(t *testing.T) {
+	withRow := reviewerRegistry().WithRow(registry.RoleOrchestrator, modelRow("rev/alpha", "rev/beta"))
+	noRow := planTestRegistry()
+
 	tests := []struct {
-		name        string
-		pinned      string
-		payload     string
-		fallback    string
-		wantModel   string
-		wantSource  string
-		wantMetTier string
+		name       string
+		reg        *registry.Registry
+		pinned     string
+		payload    string
+		exclude    map[string]bool
+		wantModel  string
+		wantSource string
 	}{
+		{name: "a pin that applies", reg: withRow, pinned: "pinned/model", payload: "payload/model", wantModel: "pinned/model", wantSource: "pinned"},
+		{name: "a pin that does not apply falls to the row", reg: withRow, pinned: "ghost/model", payload: "payload/model", wantModel: "rev/alpha", wantSource: "row"},
+		{name: "the first row entry", reg: withRow, payload: "payload/model", wantModel: "rev/alpha", wantSource: "row"},
 		{
-			name:        "catalog-resolvable pin",
-			pinned:      "pinned/model",
-			payload:     "payload/model",
-			fallback:    "default/model",
-			wantModel:   "pinned/model",
-			wantSource:  "pinned",
-			wantMetTier: "",
+			name: "an excluded row entry is skipped", reg: withRow, payload: "payload/model",
+			exclude: map[string]bool{"rev/alpha": true}, wantModel: "rev/beta", wantSource: "row",
 		},
-		{
-			name:        "unresolvable pin falls back to payload",
-			pinned:      "ghost/model",
-			payload:     "payload/model",
-			fallback:    "default/model",
-			wantModel:   "payload/model",
-			wantSource:  "capable-default",
-			wantMetTier: "",
-		},
-		{
-			name:        "no pin uses payload default",
-			pinned:      "",
-			payload:     "payload/model",
-			fallback:    "default/model",
-			wantModel:   "payload/model",
-			wantSource:  "capable-default",
-			wantMetTier: "",
-		},
-		{
-			name:        "no pin no payload uses serve default",
-			pinned:      "",
-			payload:     "",
-			fallback:    "default/model",
-			wantModel:   "default/model",
-			wantSource:  "capable-default",
-			wantMetTier: "",
-		},
+		{name: "no row uses the payload default", reg: noRow, payload: "payload/model", wantModel: "payload/model", wantSource: "capable-default"},
+		{name: "no row and no payload uses the serve default", reg: noRow, wantModel: "default/model", wantSource: "capable-default"},
 	}
 
 	for _, tt := range tests {
@@ -520,21 +475,228 @@ func TestEmitOrchestratorModelSelectionProvenance(t *testing.T) {
 			var transcript bytes.Buffer
 
 			emit := events.NewEmitter(nil, &transcript)
-			reg := planTestRegistry()
 
-			model := emitOrchestratorModelSelection(context.Background(), reg, emit, &fakeOps{}, "CARD-1",
-				tt.pinned, tt.payload, tt.fallback, "off-ladder")
+			model := emitOrchestratorModelSelection(context.Background(), tt.reg, emit, nil,
+				tt.pinned, tt.payload, "default/model", tt.exclude, "document")
 
 			assert.Equal(t, tt.wantModel, model, "resolved model")
 
-			sels := selectionsForPhase(modelSelections(t, &transcript), "off-ladder")
+			sels := selectionsForPhase(modelSelections(t, &transcript), "document")
 			require.Len(t, sels, 1, "exactly one model_selected event")
 
 			assert.Equal(t, tt.wantModel, sels[0].Model, "event model")
 			assert.Equal(t, tt.wantSource, sels[0].Source, "source")
 			assert.Empty(t, sels[0].Subtask, "card-level phase has no subtask")
-			assert.Equal(t, "complex", sels[0].TierRequested, "off-ladder phases request the complex bar")
-			assert.Equal(t, tt.wantMetTier, sels[0].MetTier, "met tier reflects an off-ladder pick")
 		})
+	}
+}
+
+// claudeOrchestratorRegistry is a Claude Code registry whose orchestrator row
+// is [opus, sonnet] at effort high.
+func claudeOrchestratorRegistry(t *testing.T) *registry.Registry {
+	t.Helper()
+
+	reg, faults := registry.FromSelection(&protocol.SelectionContext{
+		Rows: &protocol.ModelRows{Orchestrator: protocol.ModelRow{Models: []string{"opus", "sonnet"}, Effort: "high"}},
+	}, "haiku", false, true)
+	require.Empty(t, faults)
+
+	return reg
+}
+
+// done is a finished run whose final reply is out.
+func done(out string) execResult {
+	return execResult{res: harness.Result{Completed: true, Reason: "done", Output: out}}
+}
+
+// TestOrchestratorSeatsRunTheRowWithItsEffort drives every orchestrator seat on
+// a Claude Code run whose row is [opus, sonnet] at effort high: each seat runs
+// opus, or sonnet once opus is excluded in the run, always at high. A seat that
+// resolved without the run's exclusion set or ran without the row's effort
+// fails here. A pin takes the row's effort too.
+func TestOrchestratorSeatsRunTheRowWithItsEffort(t *testing.T) {
+	const (
+		approve   = `{"verdict":"approve","feedback":""}`
+		splitPlan = `{"card_tier":"simple","subtasks":[` +
+			`{"title":"Add the flag","description":"Files: a.go","depends_on":[],"tier":"simple"},` +
+			`{"title":"Add tests for the flag","description":"Files: a_test.go","depends_on":[0],"tier":"simple"}]}`
+		design      = "## Design\n\nA palette config.\n\nDESIGN_COMPLETE"
+		synthesized = `{"approved":true,"summary":"clean","fixes":[]}`
+	)
+
+	planDeps := func(ops *fakeOps, inbox *fakeInbox, interactive bool) Deps {
+		return Deps{
+			Ops: ops, Client: &planLLM{}, Emit: events.NewEmitter(nil, nil),
+			ReadTools: tools.NewRegistry(tools.NewReadTool(".")), Human: inbox,
+			Cfg: Config{
+				Project: "proj", CardID: "CARD-1", PayloadModel: "payload/model", DefaultModel: "default/model",
+				MaxTurns: 20, Interactive: interactive,
+			},
+		}
+	}
+
+	seats := []struct {
+		name    string
+		pin     string
+		results []execResult
+		// run builds the seat's run from the pinned task context; the test
+		// then puts it on the Claude Code row before drive.
+		run   func(t *testing.T, ops *fakeOps, tc cmclient.TaskContext) *run
+		drive func(t *testing.T, o *run)
+		runs  int
+	}{
+		{
+			name:    "brainstorm, planner and plan gate",
+			results: []execResult{done(design), done(onePlanJSON), done(approve)},
+			run: func(t *testing.T, ops *fakeOps, tc cmclient.TaskContext) *run {
+				ops.createdIDs = []string{"SUB-1"}
+				tc.Title, tc.Description = "Add a palette", "Add a palette config."
+
+				return newRun(t.Context(), planDeps(ops, &fakeInbox{msgs: []harness.UserMessage{{Content: "approve"}}}, true), tc)
+			},
+			drive: func(t *testing.T, o *run) { require.NoError(t, runPlanIsolated(t.Context(), o)) },
+			runs:  3,
+		},
+		{
+			name:    "diagnose, planner and test-split revision",
+			results: []execResult{done("root cause: the flag is unset"), done(splitPlan), done(onePlanJSON)},
+			run: func(t *testing.T, ops *fakeOps, tc cmclient.TaskContext) *run {
+				ops.createdIDs = []string{"SUB-1"}
+				tc.Title, tc.Type, tc.Description = "Fix the crash on startup", "bug", "The worker crashes on start."
+
+				return newRun(t.Context(), planDeps(ops, nil, false), tc)
+			},
+			drive: func(t *testing.T, o *run) { require.NoError(t, runPlanIsolated(t.Context(), o)) },
+			runs:  3,
+		},
+		{
+			name:    "review gate",
+			results: []execResult{done(approve)},
+			run: func(t *testing.T, ops *fakeOps, tc cmclient.TaskContext) *run {
+				tc.State = "review"
+				inbox := &fakeInbox{msgs: []harness.UserMessage{{Content: "approve"}}}
+				o := newRun(t.Context(), hitlReviewDeps(ops, &fakeGit{}, inbox, &planLLM{}), tc)
+				// A failed verify goes straight to the gate with no synthesis.
+				o.verify = &verifyPlan{Argv: []string{"verify"}, Display: "verify", Source: verifySourceDetected, Timeout: time.Minute}
+				o.runVerify = func(context.Context, string, []string, time.Duration, []string) verifyexec.Outcome {
+					return verifyexec.Outcome{ExitCode: 1, Output: "FAIL"}
+				}
+
+				return o
+			},
+			drive: func(t *testing.T, o *run) { require.NoError(t, runReview(t.Context(), o)) },
+			runs:  1,
+		},
+		{
+			name:    "review synthesis",
+			results: []execResult{done(synthesized)},
+			run: func(t *testing.T, ops *fakeOps, tc cmclient.TaskContext) *run {
+				return newReviewRun(reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, nil), tc, 0)
+			},
+			drive: func(t *testing.T, o *run) {
+				_, err := o.synthesize(t.Context(), "Correctness: fine", 1, false)
+				require.NoError(t, err)
+			},
+			runs: 1,
+		},
+		{
+			name: "mob moderator",
+			run: func(_ *testing.T, ops *fakeOps, tc cmclient.TaskContext) *run {
+				o := mobTestRun(ops, MobConfig{}, 0)
+				o.tc.ModelOrchestrator = tc.ModelOrchestrator
+
+				return o
+			},
+			drive: func(t *testing.T, o *run) {
+				_, _, _, err := o.mobModeratorRunner(&seatDebugSink{w: io.Discard}, "mob_moderator")(t.Context(), "decide")
+				require.NoError(t, err)
+			},
+			runs: 1,
+		},
+		{
+			name:    "document",
+			results: []execResult{done("No docs needed.")},
+			run: func(_ *testing.T, ops *fakeOps, tc cmclient.TaskContext) *run {
+				return newDocumentRun(documentTestDeps(ops, &fakeGit{}, &planLLM{}), tc, 0)
+			},
+			drive: func(t *testing.T, o *run) { require.NoError(t, runDocument(t.Context(), o)) },
+			runs:  1,
+		},
+		{
+			name:    "PR body",
+			results: []execResult{done("## What\nDid the work.\n")},
+			run: func(_ *testing.T, ops *fakeOps, tc cmclient.TaskContext) *run {
+				o := newIntegrateRun(integrateTestDeps(ops, &fakeGit{}, &fakePR{}, &planLLM{}), tc, 0)
+				o.lastVerify = verifyResult{Status: verifyPassed}
+				o.verify = &verifyPlan{Argv: []string{"x"}, Display: "x", Source: verifySourceDetected}
+
+				return o
+			},
+			drive: func(t *testing.T, o *run) {
+				_, err := o.writePRBody(t.Context())
+				require.NoError(t, err)
+			},
+			runs: 1,
+		},
+		{
+			name:    "Copilot triage",
+			results: []execResult{done(`{"findings":[]}`)},
+			run: func(_ *testing.T, ops *fakeOps, tc cmclient.TaskContext) *run {
+				gateTC := copilotGateContext("T", "b")
+				gateTC.ModelOrchestrator = tc.ModelOrchestrator
+
+				return prGateRun(ops, &fakeGates{}, &fakeGit{committed: true}, &planLLM{}, gateTC, 0)
+			},
+			drive: func(t *testing.T, o *run) {
+				_, _ = o.triageCopilot(t.Context(), &gatesState{}, reviewOnHead("LGTM", swallowedErrorComment), []ReviewComment{swallowedErrorComment})
+			},
+			runs: 1,
+		},
+		{
+			name:    "a pinned document model",
+			pin:     "fable",
+			results: []execResult{done("No docs needed.")},
+			run: func(_ *testing.T, ops *fakeOps, tc cmclient.TaskContext) *run {
+				return newDocumentRun(documentTestDeps(ops, &fakeGit{}, &planLLM{}), tc, 0)
+			},
+			drive: func(t *testing.T, o *run) { require.NoError(t, runDocument(t.Context(), o)) },
+			runs:  1,
+		},
+	}
+
+	exclusions := []struct {
+		name, pinName string
+		excluded      map[string]bool
+		want          string
+	}{
+		{"runs the first entry", "runs the pin", map[string]bool{}, "opus"},
+		{"skips an excluded entry", "runs the pin over an excluded entry", map[string]bool{"opus": true}, "sonnet"},
+	}
+
+	for _, seat := range seats {
+		for _, ex := range exclusions {
+			name, want := ex.name, ex.want
+			if seat.pin != "" {
+				name, want = ex.pinName, seat.pin
+			}
+
+			t.Run(seat.name+" "+name, func(t *testing.T) {
+				rec := &recordingExec{results: slices.Clone(seat.results)}
+				o := seat.run(t, &fakeOps{}, cmclient.TaskContext{Title: "T", Description: "b", ModelOrchestrator: seat.pin})
+				o.d.Registry = claudeOrchestratorRegistry(t)
+				o.d.Executor = rec
+				o.d.Cfg.ClaudeCode = true
+				o.excluded = maps.Clone(ex.excluded)
+
+				seat.drive(t, o)
+
+				require.Len(t, rec.runs, seat.runs)
+
+				for i, r := range rec.runs {
+					assert.Equal(t, want, r.Config.Model, "run %d", i)
+					assert.Equal(t, "high", r.Effort, "run %d", i)
+				}
+			})
+		}
 	}
 }

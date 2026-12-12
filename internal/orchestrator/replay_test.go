@@ -121,7 +121,7 @@ func TestRunModelReplaysReasoningOnTheWire(t *testing.T) {
 			client := &planLLM{responses: []llm.Response{thinkingToolCall(), stopResp("done", 0)}}
 			o := replayRun(client, on)
 
-			_, _, err := o.runModel(t.Context(), tools.NewRegistry(), "task", "wide/model")
+			_, _, err := o.runModel(t.Context(), tools.NewRegistry(), "task", "wide/model", "")
 			require.NoError(t, err)
 
 			got := assistantDetails(client.messagesOf(1))

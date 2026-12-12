@@ -452,12 +452,12 @@ type run struct {
 	// Initialized in newRun.
 	excluded map[string]bool
 
-	// coderPinWarned and reviewerPinWarned guard the once-per-run advisory
-	// warning when a non-empty pin fails resolvePin on the coder/reviewer
-	// selector paths. Zero-initialized (false) by Go, so newRun needs no
-	// explicit init.
-	coderPinWarned    bool
-	reviewerPinWarned bool
+	// orchestratorPinWarned, coderPinWarned and reviewerPinWarned guard the
+	// once-per-run advisory when a non-empty pin fails resolvePin, one per pin.
+	// Zero-initialized (false) by Go, so newRun needs no explicit init.
+	orchestratorPinWarned bool
+	coderPinWarned        bool
+	reviewerPinWarned     bool
 
 	// replayExcluded holds the models already reported as excluded from
 	// reasoning replay; replayMu guards it for concurrent seats.

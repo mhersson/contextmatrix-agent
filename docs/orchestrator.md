@@ -209,8 +209,9 @@ in the call is fatal to the run.
 A specialist or synthesis model that proves harness-incapable is blacklisted
 and excluded for the rest of the run, as a coder's is. The specialist's
 section stays flagged as truncated for that round; synthesis reruns the
-attempt once on a re-selected model, and fails the run when no other decision
-model is selectable.
+attempt once on the orchestrator model resolved past it (the next usable
+orchestrator-row entry, else the channel default), and fails the run when that
+resolution lands on the same model.
 
 Cross-round context is bounded, not unbounded. A non-authoritative round
 carries forward only the most recently synthesized panel verdict
@@ -399,8 +400,9 @@ Reasoning replay (`replay_reasoning`, on by default; `false` turns it off;
 `CMX_REPLAY_REASONING`)
 sends each reply's reasoning back with every later request of its harness run,
 so a model continues from its own thinking. Each run decides once, from its
-model: replay applies unless the model's catalog window is under 400,000
-tokens (an uncatalogued model counts as under). The context stop reads the
+model: replay applies unless the model's window in the run's model list
+(`selection.models`) is under 400,000 tokens (an unlisted model, or one listed
+without a window, counts as under). The context stop reads the
 provider's prompt tokens, which include the
 replayed reasoning, so the floor keeps a small-window model parking where it
 parks without replay. A review panel decides per specialist. Reasoning never
@@ -462,7 +464,14 @@ user's HOME, so Bash commands see the same git, gh and toolchain config as on
 the harness.
 `CMX_BASH_TIMEOUT_MAX_SECONDS` becomes Claude Code's Bash ceiling
 (`BASH_MAX_TIMEOUT_MS`), and below 2 minutes also its default timeout.
-Claude Code's `--effort` is the endpoint's `effort`, staged as `LLM_EFFORT`;
+Claude Code's `--effort` is carried per run. A run takes the effort its seat
+sets, else the endpoint's `effort` (CM's `claude_code.effort`, staged as
+`LLM_EFFORT`); a seat's level that Claude Code does not accept falls back to
+the endpoint's with a warning. A role's row `effort` applies to the seats that
+read its row, whichever model runs there (a row entry, the role's pin or the
+channel default): the orchestrator seats and the run kinds (see
+[run-kinds.md](run-kinds.md)) take the orchestrator row's. The coder and
+reviewer seats set none yet, so their runs take the endpoint's.
 `CMX_REASONING_EFFORT` does not apply, and no effort leaves Claude Code at its
 default.
 The phase registry splits into Claude Code built-ins (Read, Write, Edit, Bash)
@@ -511,9 +520,10 @@ primer. The moderator is a one-shot call.
 ### Card pins
 
 The card's `model_orchestrator`, `model_coder` and `model_reviewer` pins map an
-`anthropic/claude-*` slug to its Claude Code id and use it when it is one of
-the run's candidates. Any other pin is ignored for the run, with a card note,
-and the ladder decides.
+`anthropic/claude-*` slug, a `claude-*` id or an alias (`opus`, `sonnet`,
+`haiku`, `fable`) to its Claude Code id and use it, with no membership check.
+Any other pin is ignored for the run, with one card note at run start, and the
+seat falls back as it does without a pin.
 
 ### Usage reports
 

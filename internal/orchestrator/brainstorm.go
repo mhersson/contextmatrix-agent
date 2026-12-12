@@ -76,7 +76,7 @@ func (o *run) runBrainstorm(ctx context.Context, model func(context.Context) str
 
 		slug := model(ctx)
 
-		res, dur, err := o.runModel(ctx, d.ReadTools, task, slug)
+		res, dur, err := o.runModel(ctx, d.ReadTools, task, slug, o.orchestratorEffort())
 
 		o.spendAndReport(ctx, o.ledger, cfg.CardID, "brainstorm: report usage failed", res, slug, "brainstorm", dur)
 

@@ -98,6 +98,7 @@ func TestAnalysisToolSchemaMirrorsTheResult(t *testing.T) {
 func TestAnalyseUsesReadOnlyToolsAndReports(t *testing.T) {
 	in := protocol.AnalyseInput{RunID: "abc-012-x1", Card: "---\nid: ABC-012\n---\nbody\n"}
 	spec := analyseSpec(t, bareRepo(t, nil), in)
+	spec.Selection = orchestratorRow("vendor/banned", "vendor/judge")
 	ws := clonedInvestigation(t, spec)
 
 	ex := &fakeExecutor{res: reported(`{"findings":[]}`)}
@@ -128,6 +129,9 @@ func TestAnalyseUsesReadOnlyToolsAndReports(t *testing.T) {
 	read, _ := reg.Get("read")
 	assert.ElementsMatch(t, roots, read.(tools.ReadTool).ReadRoots().Effective)
 
+	assert.Equal(t, "vendor/judge", ex.req.Config.Model, "the first usable orchestrator-row entry")
+	assert.Equal(t, "vendor/judge", usage[0].Model)
+	assert.Equal(t, 200000, ex.req.Config.ContextWindow)
 	assert.Equal(t, 40, ex.req.Config.MaxTurns)
 	assert.Equal(t, 5, ex.req.Config.WrapUpTurns)
 	assert.Equal(t, ws, ex.req.Dir)

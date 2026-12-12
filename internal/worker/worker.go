@@ -86,7 +86,7 @@ type RunSpec struct {
 	CreateBaseBranch bool   // CM_CREATE_BASE_BRANCH ("true")
 	BaseBranchFrom   string // CM_BASE_BRANCH_FROM (optional)
 	Interactive      bool   // CM_INTERACTIVE ("true")
-	Model            string // CM_MODEL (optional; honored if catalog-resolvable; also the first-choice selector fallback in buildRegistry)
+	Model            string // CM_MODEL (optional; the channel default: the orchestrator fallback when no pin or row entry applies, and the first-choice selector fallback in buildRegistry)
 
 	// Attempt is this container's ordinal for the card: 1 for the first run, 2
 	// for a container that replaced it, and so on (CMX_ATTEMPT). It is stamped
@@ -111,7 +111,8 @@ type RunSpec struct {
 	// secrets file only (claude_code mode); redacted from run output.
 	LLMOAuthToken string
 	// LLMEffort is the claude_code endpoint's Claude Code --effort level, read
-	// from the secrets file only; empty sends no --effort.
+	// from the secrets file only; empty leaves runs without a row effort at
+	// Claude Code's default.
 	LLMEffort string
 	GitToken  string // from /run/cm-secrets/env via the secrets source; startup value, used for redaction and to gate credential injection
 
@@ -167,7 +168,7 @@ type RunSpec struct {
 	CompactionThreshold       float64 // CMX_COMPACTION_THRESHOLD; fraction of the context window (default 0.85)
 	CompactionKeepRecentTurns int     // CMX_COMPACTION_KEEP_RECENT_TURNS; recent messages kept verbatim (default 6)
 
-	DefaultModel    string // CMX_DEFAULT_MODEL; fallback when Model is absent/unresolvable
+	DefaultModel    string // CMX_DEFAULT_MODEL; fallback when Model is absent
 	ReasoningEffort string // CMX_REASONING_EFFORT, endpoint mode only; empty sends no effort: each model reasons at its own default
 	ReplayReasoning bool   // CMX_REPLAY_REASONING; exactly "true" turns replay on
 	Workspace       string // CMX_WORKSPACE; parent dir for the clone (default /home/user/workspace)
@@ -1200,12 +1201,12 @@ func buildSkillTool(spec RunSpec, ops CardOps) tools.Tool {
 	return st
 }
 
-// buildRegistry assembles the model registry the FSM selects from. The
-// SelectionContext on the spec (injected by CM at trigger time) is the only
-// source: candidates, priors, favorites, blacklist and the per-role tier
-// ladders all come from the payload. No live catalog fetch or embedded
-// baseline is consulted, and nothing on the agent host configures the
-// ladder.
+// buildRegistry assembles the model registry the FSM selects from, on the
+// run's channel. The SelectionContext on the spec (injected by CM at trigger
+// time) is the only source: the rows, the model list, candidates, priors,
+// favorites, blacklist and the per-role tier ladders all come from the
+// payload. No live catalog fetch or embedded baseline is consulted, and
+// nothing on the agent host configures the ladder.
 //
 // The capable default (the fallback when the candidate pool is empty) resolves
 // with precedence: (1) spec.Model (the trigger's default_model), when non-empty;
@@ -1216,7 +1217,7 @@ func buildSkillTool(spec RunSpec, ops CardOps) tools.Tool {
 // falls back to the built-in bars for that role and reports it as a fault
 // the caller puts on the card.
 func buildRegistry(spec RunSpec) (*registry.Registry, []registry.LadderFault) {
-	return registry.FromSelection(spec.Selection, capableDefault(spec), spec.MaxCapability)
+	return registry.FromSelection(spec.Selection, capableDefault(spec), spec.MaxCapability, claudeCodeMode(spec))
 }
 
 // capableDefault is the capable default buildRegistry resolves.

@@ -17,15 +17,16 @@ var errUnpriced = errors.New("run kind: a model call has neither a gateway cost 
 type meteredClient struct {
 	next   llm.LLM
 	ledger *orchestrator.Ledger
-	prices map[string]protocol.CandidateModel
+	prices map[string]protocol.ModelInfo
 }
 
+// newMeteredClient lists prices from the payload's model list, keyed by slug.
 func newMeteredClient(next llm.LLM, maxUSD float64, sel *protocol.SelectionContext) *meteredClient {
-	prices := map[string]protocol.CandidateModel{}
+	prices := map[string]protocol.ModelInfo{}
 
 	if sel != nil {
-		for _, c := range sel.Candidates {
-			prices[c.Slug] = c
+		for _, m := range sel.Models {
+			prices[m.Slug] = m
 		}
 	}
 

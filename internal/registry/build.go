@@ -24,17 +24,20 @@ func (f LadderFault) Error() string {
 	return fmt.Sprintf("%s tier ladder from the payload did not validate (%v)", f.Role, f.Reason)
 }
 
-// FromSelection builds the registry CM's SelectionContext describes: the
-// candidates, favorites, blacklist, per-role tier ladders and price headroom
-// on the wire, plus the run's max-capability flag. It always returns a
+// FromSelection builds the registry CM's SelectionContext describes for a run
+// on the endpoint or, with claudeCode, on Claude Code: the rows, the model
+// list and the blacklist, plus the selector inputs (candidates, favorites,
+// blacklist, per-role tier ladders and price headroom) and the run's
+// max-capability flag. capable is the channel default. It always returns a
 // usable registry. A role whose ladder does not validate falls back to the
 // built-in bars for that role alone and is reported as a LadderFault; the
 // other role's ladder still applies. A headroom below 1 on the wire reads as
 // the built-in one inside the selection package; CM refuses to store one,
-// so there is nothing to report. A nil sc is an empty selection: every pick
-// is the capable default.
-func FromSelection(sc *protocol.SelectionContext, capable string, maxCapability bool) (*Registry, []LadderFault) {
+// so there is nothing to report. A nil sc is an empty selection: no rows,
+// nothing listed, and every tier pick is the capable default.
+func FromSelection(sc *protocol.SelectionContext, capable string, maxCapability, claudeCode bool) (*Registry, []LadderFault) {
 	in := selection.Input{Capable: capable, MaxCapability: maxCapability}
+	r := &Registry{claudeCode: claudeCode, capable: capable}
 
 	var faults []LadderFault
 
@@ -44,9 +47,18 @@ func FromSelection(sc *protocol.SelectionContext, capable string, maxCapability 
 		in.Blacklist = sc.Blacklist
 		in.PriceHeadroom = sc.PriceHeadroom
 		in.Ladders, faults = laddersFromPayload(sc.TierBars)
+
+		if sc.Rows != nil {
+			r.rows = cloneRows(*sc.Rows)
+		}
+
+		r.models = modelIndex(sc.Models)
+		r.blacklist = blacklistSet(sc.Blacklist)
 	}
 
-	return &Registry{Selector: selection.New(in)}, faults
+	r.sel = selection.New(in)
+
+	return r, faults
 }
 
 // wireRoles is the closed set of roles a payload ladder may name.

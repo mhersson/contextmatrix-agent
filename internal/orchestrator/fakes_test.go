@@ -20,6 +20,7 @@ import (
 	"github.com/mhersson/contextmatrix-harness/harness"
 	"github.com/mhersson/contextmatrix-harness/llm"
 	"github.com/mhersson/contextmatrix-harness/tools"
+	protocol "github.com/mhersson/contextmatrix-protocol"
 	"github.com/stretchr/testify/require"
 )
 
@@ -396,6 +397,22 @@ func (f *fakeOps) loggedContains(sub string) bool {
 	}
 
 	return false
+}
+
+// loggedCount counts the AddLog messages that contain sub.
+func (f *fakeOps) loggedCount(sub string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	n := 0
+
+	for _, m := range f.logs {
+		if strings.Contains(m, sub) {
+			n++
+		}
+	}
+
+	return n
 }
 
 func (f *fakeOps) ReportUsage(_ context.Context, cardID string, u cmclient.UsageReport) (float64, error) {
@@ -1001,6 +1018,11 @@ func planTestCatalog() llm.Catalog {
 
 func planTestRegistry() *registry.Registry {
 	return registry.NewRegistryFromParts(planTestCatalog(), registry.Priors{}, nil, nil, "default/model")
+}
+
+// modelRow is a row of models with no effort.
+func modelRow(models ...string) protocol.ModelRow {
+	return protocol.ModelRow{Models: models}
 }
 
 // coderPrior builds a PriorEntry with only the coder role scored.
