@@ -467,135 +467,48 @@ func resolvePin(reg *registry.Registry, pin string) bool {
 // instead. The run passes its once-per-run guard; nil reports nothing.
 type pinWarnFunc func(ctx context.Context, pinned, using string)
 
-// resolveOrchestratorModel picks the model the orchestrator's own model-bearing
-// phases (plan, review synthesis, docs) run on. Precedence:
-//  1. the card pin (pinned), if it applies to the run's channel;
-//  2. else report it to warn and fall to payload;
-//  3. payload (CM's default_model from the trigger), if set;
-//  4. else the serve-config default.
-//
-// It also returns the provenance so callers can emit a model_selected event
-// without re-deriving the precedence tree.
+// resolveOrchestratorModel resolves the model an orchestrator seat runs on,
+// first match wins: the card pin when it applies to the run's channel (it beats
+// exclude and the blacklist); the first usable orchestrator-row entry, skipping
+// exclude; the channel default (payload, else fallback). No orchestrator seat
+// has a refusal to fall back to, so the default runs even when it is excluded
+// or blacklisted. A pin that does not apply is reported to warn with the model
+// that runs instead.
 func resolveOrchestratorModel(
 	ctx context.Context,
 	reg *registry.Registry,
 	warn pinWarnFunc,
 	pinned, payload, fallback string,
-) (model string, source registry.PickSource) {
-	if resolvePin(reg, pinned) {
-		return pinned, registry.SourcePinned
+	exclude map[string]bool,
+) registry.Pick {
+	pick := func(model string, src registry.PickSource) registry.Pick {
+		return registry.Pick{
+			ModelSpec: registry.ModelSpec{Model: model, ContextWindow: reg.ContextWindow(model)},
+			Role:      registry.RoleOrchestrator,
+			Source:    src,
+			OK:        true,
+		}
 	}
 
-	model = payload
-	if model == "" {
-		model = fallback
+	if resolvePin(reg, pinned) {
+		return pick(pinned, registry.SourcePinned)
+	}
+
+	model, _, ok := reg.Walk(registry.RoleOrchestrator, 0, exclude, 0)
+	src := registry.SourceRow
+
+	if !ok {
+		model, src = payload, registry.SourceDefault
+		if model == "" {
+			model = fallback
+		}
 	}
 
 	if pinned != "" && warn != nil {
 		warn(ctx, pinned, model)
 	}
 
-	return model, registry.SourceDefault
-}
-
-// decisionTier is the fixed bar every orchestrator decision phase selects on.
-// Decision quality does not scale with task complexity, so even a trivial card
-// gets a calibrated judge.
-const decisionTier = registry.TierComplex
-
-// resolveDecisionModel resolves the model an orchestrator DECISION phase runs
-// on (plan decomposition, review synthesis). These phases are reasoning- and
-// calibration-sensitive - a weak model emits malformed plans and mis-calibrated
-// verdicts - so, unlike the low-stakes docs phase, they are floored to a
-// capable judgment model. A ModelOrchestrator pin that applies to the run's
-// channel still wins (operator override); one that does not is reported to warn
-// with the model the phase runs instead. Otherwise the floor is a best-value
-// RoleReviewer selection at TierComplex, the measured proxy for
-// orchestrator-level judgment (the live catalog measures only coder/reviewer;
-// reviewer is the closer fit for both decomposing and judging). Fixed at
-// TierComplex for EVERY call: decision quality does not scale with task
-// complexity, so even a trivial card gets a calibrated judge. The floor only
-// ever RAISES base, never lowers it: a selection that did not clear the complex
-// bar has no claim over an operator-configured orchestrator model, so base is
-// kept. Degrades to the base resolution when no registry is present.
-//
-// The pick is returned paired with its competing-pool report so every caller
-// routes the pair through noteShortfall, the single chokepoint for the
-// transcript event, the pick line and the pool line. The arms that never
-// consulted a rung - an operator pin, a floor that kept base - carry an empty
-// report. The kept-base arm drops the discarded proposal's report as a stated
-// convention: the pool's selected entry is the proposal, so logging it under
-// base's pick line would misattribute the pool to a model that never ran. OK is
-// false only when no registry resolved base - there is no ladder and no tier,
-// hence no selection to record - and the caller skips the note.
-func resolveDecisionModel(
-	ctx context.Context,
-	reg *registry.Registry,
-	warn pinWarnFunc,
-	pinned, payload, fallback string,
-	exclude map[string]bool,
-) (registry.Pick, registry.SelectionReport) {
-	// A pin that applies is authoritative - never floor over it.
-	if resolvePin(reg, pinned) {
-		return offLadderPick(reg, pinned, registry.RoleReviewer, decisionTier, registry.SourcePinned),
-			registry.SelectionReport{}
-	}
-
-	// The warn waits for the floor: the note names the model that runs, which
-	// the floor may raise above base.
-	base, _ := resolveOrchestratorModel(ctx, reg, nil, pinned, payload, fallback)
-
-	// Without a registry there is no ladder and no tier, so there is no
-	// selection to record: base comes back unbuilt (OK false) and the caller
-	// skips the note.
-	pick, rep := registry.Pick{Model: base}, registry.SelectionReport{}
-	if reg != nil {
-		pick, rep = decisionPick(reg, base, exclude)
-	}
-
-	if pinned != "" && warn != nil {
-		warn(ctx, pinned, pick.Model)
-	}
-
-	return pick, rep
-}
-
-// DecisionModel is the model the diagnose pass's selection lands on over base,
-// without a card pin or a card log: base when reg is nil.
-func DecisionModel(reg *registry.Registry, base string) string {
-	if reg == nil {
-		return base
-	}
-
-	p, _ := decisionPick(reg, base, nil)
-
-	return p.Model
-}
-
-// decisionPick is the decision floor over base: the reviewer pick at the
-// decision tier when it meets its bar, else base. reg is not nil.
-func decisionPick(reg *registry.Registry, base string, exclude map[string]bool) (registry.Pick, registry.SelectionReport) {
-	p, rep := reg.SelectByComplexityReport(registry.SelectInput{
-		Role:    registry.RoleReviewer,
-		Tier:    decisionTier,
-		Exclude: exclude,
-	})
-
-	// base is already an operator-configured orchestrator model for this phase,
-	// so the selection layered on top is an upgrade attempt. A pick that did not
-	// meet the bar it was asked for would replace a stronger base with a weaker
-	// catalogued model: a floor that can land below the thing it is flooring is
-	// not a floor.
-	//
-	// The transcript names base, not p: p was proposed and discarded, and an
-	// event naming a model that never ran is worse than none. Its pool report is
-	// dropped with it - see resolveDecisionModel.
-	if !p.AtBar() {
-		return offLadderPick(reg, base, registry.RoleReviewer, decisionTier, registry.SourceDefault),
-			registry.SelectionReport{}
-	}
-
-	return p, rep
+	return pick(model, src)
 }
 
 // isBudgetOrUsageLimit reports whether err is (or wraps) the budget-ceiling or
@@ -650,7 +563,7 @@ func isParkError(err error) bool {
 // diagnosis rather than failing. A run stopped at its turn cap returns the
 // assistant text so far, marked incomplete, with capped true and a nil error.
 // model resolves lazily - the diagnose pass is the first certain run of the
-// plan decision model on non-creative bug cards.
+// plan phase's orchestrator model on non-creative bug cards.
 func (o *run) runDiagnose(ctx context.Context, model func(context.Context) string) (string, bool, error) {
 	d := o.d
 	cfg := d.Cfg
@@ -664,7 +577,7 @@ func (o *run) runDiagnose(ctx context.Context, model func(context.Context) strin
 
 	slug := model(ctx)
 
-	res, dur, err := o.runModelDiagnose(ctx, d.ReadTools, task, slug, "", o.taskImages)
+	res, dur, err := o.runModelDiagnose(ctx, d.ReadTools, task, slug, o.orchestratorEffort(), o.taskImages)
 
 	o.spendAndReport(ctx, o.ledger, cfg.CardID, "plan: report diagnose usage failed", res, slug, "main", dur)
 
@@ -709,8 +622,8 @@ func assistantText(msgs []llm.Message) string {
 // HITL reviewer's requested changes on a re-draft; all collapse to nothing
 // when empty. The budget ledger is checked before every model call and every
 // call's usage is spent + reported. model resolves lazily: the solo draft is
-// the first certain run of the plan decision model when no brainstorm or
-// diagnose pass ran ahead of it.
+// the first certain run of the plan phase's orchestrator model when no
+// brainstorm or diagnose pass ran ahead of it.
 func (o *run) draftPlan(ctx context.Context, model func(context.Context) string, diagnosis, design, feedback string) (plan, error) {
 	d := o.d
 	cfg := d.Cfg
@@ -756,7 +669,7 @@ func (o *run) draftPlan(ctx context.Context, model func(context.Context) string,
 
 		slug := model(ctx)
 
-		res, dur, err := o.runModelPlan(ctx, reg, task, slug, "", o.taskImages, attempt > 0)
+		res, dur, err := o.runModelPlan(ctx, reg, task, slug, o.orchestratorEffort(), o.taskImages, attempt > 0)
 
 		o.spendAndReport(ctx, o.ledger, cfg.CardID, "plan: report usage failed", res, slug, "main", dur)
 
@@ -823,7 +736,7 @@ func (o *run) reviseTestSplit(
 		o.pocTestScope("\n- "), o.tc.Title, o.plannerDescription(), diagBlock, dsnBlock, resume, fbBlock,
 		testSplitRevisionBlock(title, prev))
 
-	res, dur, err := o.runModelPlan(ctx, reg, task, model, "", o.taskImages, true)
+	res, dur, err := o.runModelPlan(ctx, reg, task, model, o.orchestratorEffort(), o.taskImages, true)
 
 	o.spendAndReport(ctx, o.ledger, cfg.CardID, "plan: report usage failed", res, model, "main", dur)
 
@@ -1076,14 +989,7 @@ func runPlan(ctx context.Context, o *run) error {
 
 	decisionModel := func(ctx context.Context) string {
 		if resolved == "" {
-			pick, rep := resolveDecisionModel(ctx, d.Registry, o.warnOrchestratorPin,
-				o.tc.ModelOrchestrator, cfg.PayloadModel, cfg.DefaultModel, o.excludedModels())
-
-			if pick.OK {
-				o.noteShortfall(ctx, "plan decision", "", pick, rep)
-			}
-
-			resolved = pick.Model
+			resolved = o.emitOrchestratorModel(ctx, "plan decision")
 
 			if !announced {
 				announced = true
@@ -1163,7 +1069,7 @@ func runPlan(ctx context.Context, o *run) error {
 				if model != prev {
 					d.logCard(ctx, "orchestrator model: %s (re-selected after diagnose)", model)
 				} else {
-					d.logCard(ctx, "no alternative decision model available; continuing on %s", model)
+					d.logCard(ctx, "no alternative orchestrator model available; continuing on %s", model)
 				}
 			}
 

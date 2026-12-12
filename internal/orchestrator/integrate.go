@@ -148,7 +148,7 @@ func (o *run) writePRBody(ctx context.Context) (string, error) {
 
 	task := fmt.Sprintf(prBodyPrompt, o.tc.Title, o.taskDescription, o.planOverview(), o.reviewOutcome())
 
-	res, dur, err := o.runModel(ctx, d.ReadTools, task, model, "")
+	res, dur, err := o.runModel(ctx, d.ReadTools, task, model, o.orchestratorEffort())
 
 	o.spendAndReport(ctx, o.ledger, cfg.CardID, "integrate: report PR-body usage failed", res, model, "main", dur)
 

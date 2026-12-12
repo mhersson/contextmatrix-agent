@@ -8,9 +8,11 @@ import (
 	"testing"
 
 	"github.com/mhersson/contextmatrix-agent/internal/cmclient"
+	"github.com/mhersson/contextmatrix-agent/internal/registry"
 	"github.com/mhersson/contextmatrix-harness/events"
 	"github.com/mhersson/contextmatrix-harness/llm"
 	"github.com/mhersson/contextmatrix-harness/tools"
+	protocol "github.com/mhersson/contextmatrix-protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -396,19 +398,28 @@ func TestDocumentPromptOmitsRecordedHistory(t *testing.T) {
 }
 
 // TestDocumentModelSelectionEmitted tests that runDocument emits a
-// model_selected event for the "document" phase via the new wrapper,
-// covering the pin, payload-default, and serve-default provenance cases as
-// thin smoke coverage. The full provenance matrix is covered by
+// model_selected event for the "document" phase, covering the row, pin,
+// payload-default and serve-default provenance cases as thin smoke coverage.
+// The full provenance matrix is covered by
 // TestEmitOrchestratorModelSelectionProvenance in modelselect_test.go.
 func TestDocumentModelSelectionEmitted(t *testing.T) {
 	tests := []struct {
 		name       string
+		row        protocol.ModelRow
 		pin        string
 		payload    string
 		fallback   string
 		wantModel  string
 		wantSource string
 	}{
+		{
+			name:       "an orchestrator row entry",
+			row:        modelRow("rev/beta"),
+			payload:    "payload/model",
+			fallback:   "default/model",
+			wantModel:  "rev/beta",
+			wantSource: "row",
+		},
 		{
 			name:       "payload default (no pin)",
 			pin:        "",
@@ -447,6 +458,7 @@ func TestDocumentModelSelectionEmitted(t *testing.T) {
 			d.Emit = events.NewEmitter(nil, &transcript)
 			d.Cfg.PayloadModel = tt.payload
 			d.Cfg.DefaultModel = tt.fallback
+			d.Registry = reviewerRegistry().WithRow(registry.RoleOrchestrator, tt.row)
 
 			tc := cmclient.TaskContext{Title: "T", Description: "body", ModelOrchestrator: tt.pin}
 			o := newDocumentRun(d, tc, 0)
@@ -457,9 +469,9 @@ func TestDocumentModelSelectionEmitted(t *testing.T) {
 			require.Len(t, sels, 1, "exactly one model_selected event for the document phase")
 
 			assert.Equal(t, tt.wantModel, sels[0].Model, "resolved model")
-			assert.Equal(t, tt.wantSource, sels[0].Source, "off-ladder source")
+			assert.Equal(t, []string{tt.wantModel}, llmFake.models, "the phase ran on the recorded model")
+			assert.Equal(t, tt.wantSource, sels[0].Source, "source")
 			assert.Empty(t, sels[0].Subtask, "card-level phase has no subtask")
-			assert.Equal(t, "complex", sels[0].TierRequested, "off-ladder phases request the complex bar")
 		})
 	}
 }

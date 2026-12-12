@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/mhersson/contextmatrix-harness/llm"
@@ -405,4 +406,61 @@ func TestWithRowsLeavesItsReceiverUnchanged(t *testing.T) {
 	withRows.Row(RoleCoder)[1] = "changed/too"
 
 	assert.Equal(t, []string{"b/two", "a/one"}, withRows.Row(RoleCoder), "neither the caller's rows nor a returned row alias the registry's")
+}
+
+func TestWithRowReplacesOnlyThatRole(t *testing.T) {
+	all := &protocol.ModelRows{
+		Orchestrator: protocol.ModelRow{Models: []string{"o/one"}, Effort: "low"},
+		Coder:        protocol.ModelRow{Models: []string{"c/one"}, Effort: "low"},
+		Reviewer:     protocol.ModelRow{Models: []string{"r/one"}, Effort: "low"},
+	}
+	kept := map[Role][]string{RoleOrchestrator: {"o/one"}, RoleCoder: {"c/one"}, RoleReviewer: {"r/one"}}
+
+	tests := []struct {
+		name       string
+		role       Role
+		row        protocol.ModelRow
+		wantRow    []string
+		wantEffort string
+	}{
+		{"orchestrator", RoleOrchestrator, protocol.ModelRow{Models: []string{"x/one", "x/two"}, Effort: "high"}, []string{"x/one", "x/two"}, "high"},
+		{"coder", RoleCoder, protocol.ModelRow{Models: []string{"x/one"}, Effort: "max"}, []string{"x/one"}, "max"},
+		{"reviewer", RoleReviewer, protocol.ModelRow{Models: []string{"x/one"}}, []string{"x/one"}, ""},
+		{"an empty row clears the role", RoleOrchestrator, protocol.ModelRow{}, nil, ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			base := rowsRegistry(t, true, all, nil)
+			in := tt.row
+			in.Models = slices.Clone(tt.row.Models)
+
+			got := base.WithRow(tt.role, in)
+
+			assert.Equal(t, tt.wantRow, got.Row(tt.role))
+			assert.Equal(t, tt.wantEffort, got.RowEffort(tt.role))
+
+			for role, models := range kept {
+				assert.Equal(t, models, base.Row(role), "the receiver keeps its %s row", role)
+
+				if role != tt.role {
+					assert.Equal(t, models, got.Row(role), "the copy keeps the %s row", role)
+				}
+			}
+
+			if len(in.Models) > 0 {
+				in.Models[0] = "changed/later"
+
+				assert.Equal(t, tt.wantRow, got.Row(tt.role), "the caller's row does not alias the copy's")
+			}
+		})
+	}
+
+	t.Run("an unknown role changes nothing", func(t *testing.T) {
+		got := rowsRegistry(t, true, all, nil).WithRow(Role("judge"), protocol.ModelRow{Models: []string{"x/one"}})
+
+		for role, models := range kept {
+			assert.Equal(t, models, got.Row(role))
+		}
+	})
 }

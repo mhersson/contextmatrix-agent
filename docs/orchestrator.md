@@ -209,8 +209,9 @@ in the call is fatal to the run.
 A specialist or synthesis model that proves harness-incapable is blacklisted
 and excluded for the rest of the run, as a coder's is. The specialist's
 section stays flagged as truncated for that round; synthesis reruns the
-attempt once on a re-selected model, and fails the run when no other decision
-model is selectable.
+attempt once on the orchestrator model resolved past it (the next usable
+orchestrator-row entry, else the channel default), and fails the run when that
+resolution lands on the same model.
 
 Cross-round context is bounded, not unbounded. A non-authoritative round
 carries forward only the most recently synthesized panel verdict
@@ -467,9 +468,10 @@ Claude Code's `--effort` is carried per run. A run takes the effort its seat
 sets, else the endpoint's `effort` (CM's `claude_code.effort`, staged as
 `LLM_EFFORT`); a seat's level that Claude Code does not accept falls back to
 the endpoint's with a warning. A role's row `effort` applies to the seats that
-read rows, and no card-run seat sets one yet, so every phase run takes the
-endpoint's (the run kinds take the orchestrator row's, see
-[run-kinds.md](run-kinds.md)).
+read its row, whichever model runs there (a row entry, the role's pin or the
+channel default): the orchestrator seats and the run kinds (see
+[run-kinds.md](run-kinds.md)) take the orchestrator row's. The coder and
+reviewer seats set none yet, so their runs take the endpoint's.
 `CMX_REASONING_EFFORT` does not apply, and no effort leaves Claude Code at its
 default.
 The phase registry splits into Claude Code built-ins (Read, Write, Edit, Bash)

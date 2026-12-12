@@ -225,9 +225,11 @@ Summaries only - full detail lives in the reference documents above.
    mob review) behind a spec/test gate, looping to the
    `review_attempts` cap (default 3, range 1-6). The synthesis verdict is
    severity-gated: approval cannot carry a critical or important finding.
-5. **Model selection is priors-only.** The planner emits a complexity tier per
-   subtask; deterministic code maps the tier to a model. The LLM never names a
-   model; there is no measured-capability gate. Pins always override.
+5. **Model selection is deterministic.** The orchestrator seats and run kinds
+   run the orchestrator row; for the coder and reviewer seats the planner emits
+   a complexity tier per subtask and code maps it to a model by quality priors.
+   The LLM never names a model; there is no measured-capability gate. Pins
+   always override.
 6. **Context bounds.** On the harness, no compactor by default (in `claude_code`
    mode Claude Code compacts itself): a reply that nears the window
    mid-run, or a phase's final reply that nears it and is cut at the token

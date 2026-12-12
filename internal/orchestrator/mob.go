@@ -192,7 +192,7 @@ func (o *run) mobDiscuss(ctx context.Context, t mob.Topic) (mob.Outcome, bool) {
 // buildEngineConfig assembles the discussion engine's configuration for one
 // topic: registry-selected seat models (every topic excludes the run's
 // incapable models; review topics also exclude the models that coded the
-// card), operator guests, the harness-backed seat runner, the decision-model
+// card), operator guests, the harness-backed seat runner, the orchestrator-model
 // moderator, live "discussion" events, the human inbox, and the mob session
 // budget term. SeatEndpoint is NOT set here - the caller
 // wires it once the loopback server has started (the server is built from
@@ -487,25 +487,18 @@ func seatConfig(base harness.Config, seat mob.SeatConfig, perTurnCap float64, hi
 	return base
 }
 
-// mobModeratorRunner returns the ModeratorRunner: one-shot decision-model
+// mobModeratorRunner returns the ModeratorRunner: one-shot orchestrator-model
 // calls (convergence classification, synthesis, repair re-synthesis). The
-// model resolves lazily on first use - resolveDecisionModel does advisory
-// card-log I/O and needs a ctx - and the engine calls Moderate sequentially,
-// so the lazy init is race-free.
+// model resolves lazily on first use - the resolution does advisory card-log
+// I/O and needs a ctx - and the engine calls Moderate sequentially, so the
+// lazy init is race-free.
 func (o *run) mobModeratorRunner(sink *seatDebugSink, step string) mob.ModeratorRunner {
 	model := ""
 	emit := events.NewEmitter(io.Discard, sink.named("moderator"))
 
 	return func(ctx context.Context, prompt string) (string, string, float64, error) {
 		if model == "" {
-			pick, rep := resolveDecisionModel(ctx, o.d.Registry, o.warnOrchestratorPin,
-				o.tc.ModelOrchestrator, o.d.Cfg.PayloadModel, o.d.Cfg.DefaultModel, o.excludedModels())
-
-			if pick.OK {
-				o.noteShortfall(ctx, "mob moderator", "", pick, rep)
-			}
-
-			model = pick.Model
+			model = o.emitOrchestratorModel(ctx, "mob moderator")
 		}
 
 		cfg := o.harnessConfig(model)
@@ -514,7 +507,10 @@ func (o *run) mobModeratorRunner(sink *seatDebugSink, step string) mob.Moderator
 		// The moderator bypasses runModelCfg (a toolless execRun), so time it
 		// locally and thread the duration to the usage report by value.
 		start := time.Now()
-		res, err := o.execRun(ctx, RunRequest{Client: o.d.Client, Registry: tools.NewRegistry(), Emit: emit, Task: prompt, Config: cfg, Dir: o.d.Cfg.Workspace})
+		res, err := o.execRun(ctx, RunRequest{
+			Client: o.d.Client, Registry: tools.NewRegistry(), Emit: emit, Task: prompt, Config: cfg,
+			Dir: o.d.Cfg.Workspace, Effort: o.orchestratorEffort(),
+		})
 		dur := time.Since(start)
 
 		used := o.spendAndReport(ctx, o.ledger, o.d.Cfg.CardID, "mob: report moderator usage failed", res, model, step, dur)

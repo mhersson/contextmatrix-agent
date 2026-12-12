@@ -20,6 +20,7 @@ import (
 	"github.com/mhersson/contextmatrix-harness/harness"
 	"github.com/mhersson/contextmatrix-harness/llm"
 	"github.com/mhersson/contextmatrix-harness/tools"
+	protocol "github.com/mhersson/contextmatrix-protocol"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1017,6 +1018,11 @@ func planTestCatalog() llm.Catalog {
 
 func planTestRegistry() *registry.Registry {
 	return registry.NewRegistryFromParts(planTestCatalog(), registry.Priors{}, nil, nil, "default/model")
+}
+
+// modelRow is a row of models with no effort.
+func modelRow(models ...string) protocol.ModelRow {
+	return protocol.ModelRow{Models: models}
 }
 
 // coderPrior builds a PriorEntry with only the coder role scored.

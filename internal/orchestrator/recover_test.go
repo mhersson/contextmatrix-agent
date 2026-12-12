@@ -316,10 +316,11 @@ func TestReviewRecoversFromIncapableFixCoder(t *testing.T) {
 
 // TestReviewRecoversFromIncapableReviewModels pins the review's in-run recovery
 // for the two read-only roles. A specialist seat whose model is harness-incapable
-// is blacklisted and excluded, so later panels and the decision model skip it.
-// An incapable synthesis model is blacklisted, excluded and replaced for one
-// retry of the same attempt. Each case pins the other role away from the
-// incapable model, so only the path under test can report it.
+// is blacklisted and excluded, so later panels and the orchestrator seats skip
+// it. An incapable synthesis model is blacklisted, excluded and replaced by the
+// next orchestrator-row entry for one retry of the same attempt. Each case pins
+// the other role away from the incapable model, so only the path under test can
+// report it.
 func TestReviewRecoversFromIncapableReviewModels(t *testing.T) {
 	approve := stopResp(`{"approved":true,"summary":"clean","fixes":[]}`, 0.02)
 
@@ -340,7 +341,8 @@ func TestReviewRecoversFromIncapableReviewModels(t *testing.T) {
 			},
 		},
 		{
-			// Every seat is pinned to rev/gamma; synthesis selects rev/alpha first.
+			// Every seat is pinned to rev/gamma; synthesis runs the orchestrator
+			// row's first entry, rev/alpha, then its next.
 			name: "synthesis",
 			tc:   cmclient.TaskContext{Title: "Parent", Description: "body", State: "in_progress", ModelReviewer: "rev/gamma"},
 			responses: []llm.Response{
@@ -357,7 +359,8 @@ func TestReviewRecoversFromIncapableReviewModels(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ops := &fakeOps{}
 			client := &modelAwareLLM{incapable: map[string]bool{"rev/alpha": true}, responses: tt.responses}
-			d := reviewTestDeps(t, ops, &fakeGit{}, client, reviewerRegistry())
+			reg := reviewerRegistry().WithRow(registry.RoleOrchestrator, modelRow("rev/alpha", "rev/beta"))
+			d := reviewTestDeps(t, ops, &fakeGit{}, client, reg)
 			o := newReviewRun(d, tt.tc, 0)
 
 			require.NoError(t, runReview(context.Background(), o))

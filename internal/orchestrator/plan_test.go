@@ -15,6 +15,7 @@ import (
 	"github.com/mhersson/contextmatrix-harness/harness"
 	"github.com/mhersson/contextmatrix-harness/llm"
 	"github.com/mhersson/contextmatrix-harness/tools"
+	protocol "github.com/mhersson/contextmatrix-protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -983,19 +984,11 @@ func TestPlanPhaseDiagnoseIncapableModelIsRecovered(t *testing.T) {
 		createdIDs: []string{"SUB-1", "SUB-2"},
 	}
 	d := planTestDeps(ops, nil)
-	// planTestRegistry carries no priors, so every decision pick degrades to the
-	// capable default and excluding it cannot change the answer. The reviewer
-	// registry scores four reviewer-tier models, so the re-selection lands on a
-	// different one and the "not the incapable model" assertion is not vacuous.
-	d.Registry = reviewerRegistry()
+	// The first orchestrator-row entry is incapable; the plan runs on the next.
+	d.Registry = reviewerRegistry().WithRow(registry.RoleOrchestrator, modelRow("rev/alpha", "rev/beta"))
 
-	// The decision model the registry resolves first is incapable; the
-	// registry's next pick must answer the plan.
-	firstPick, _ := resolveDecisionModel(context.Background(), d.Registry, nil,
-		"", d.Cfg.PayloadModel, d.Cfg.DefaultModel, nil)
-	first := firstPick.Model
 	llmFake := &modelAwareLLM{
-		incapable: map[string]bool{first: true},
+		incapable: map[string]bool{"rev/alpha": true},
 		responses: []llm.Response{stopResp(goodPlanJSON, 0.03)},
 	}
 	d.Client = llmFake
@@ -1004,17 +997,39 @@ func TestPlanPhaseDiagnoseIncapableModelIsRecovered(t *testing.T) {
 	o := newRun(t.Context(), d, ops.taskContext)
 	require.NoError(t, runPlanIsolated(context.Background(), o))
 
-	assert.Contains(t, ops.recorded(), "BlacklistModel:CARD-1/"+first,
+	assert.Contains(t, ops.recorded(), "BlacklistModel:CARD-1/rev/alpha",
 		"the diagnose-incapable model is blacklisted; calls=%v", ops.recorded())
-	assert.True(t, o.excluded[first], "and excluded for the rest of the run")
+	assert.True(t, o.excluded["rev/alpha"], "and excluded for the rest of the run")
 
 	models := llmFake.recordedModels()
 	require.NotEmpty(t, models)
-	assert.NotEqual(t, first, models[len(models)-1],
-		"the plan did not run on the incapable model; models=%v", models)
-	assert.True(t, ops.loggedContains("planning without a diagnosis"), "logs=%v", ops.recorded())
-	assert.True(t, ops.loggedContains("re-selected after diagnose"),
-		"the new model differs from the first, so the re-selection path is logged; logs=%v", ops.recorded())
+	assert.Equal(t, "rev/alpha", models[0], "the diagnosis ran on the first row entry")
+	assert.Equal(t, "rev/beta", models[len(models)-1], "the plan ran on the next row entry; models=%v", models)
+	assert.Len(t, ops.createCardArgs, 2, "planning continued without a diagnosis")
+}
+
+// TestPlanPhaseDiagnoseIncapableLastEntryFallsToTheDefault: with the row's
+// only entry excluded after the incapable report, the plan runs on the channel
+// default.
+func TestPlanPhaseDiagnoseIncapableLastEntryFallsToTheDefault(t *testing.T) {
+	ops := &fakeOps{
+		taskContext: cmclient.TaskContext{Title: "Fix the broken parser", Description: "it throws on empty input"},
+		createdIDs:  []string{"SUB-1", "SUB-2"},
+	}
+	llmFake := &modelAwareLLM{
+		incapable: map[string]bool{"rev/alpha": true},
+		responses: []llm.Response{stopResp(goodPlanJSON, 0.03)},
+	}
+	d := planTestDeps(ops, llmFake)
+	d.Registry = reviewerRegistry().WithRow(registry.RoleOrchestrator, modelRow("rev/alpha"))
+
+	o := newRun(t.Context(), d, ops.taskContext)
+	require.NoError(t, runPlanIsolated(context.Background(), o))
+
+	models := llmFake.recordedModels()
+	require.NotEmpty(t, models)
+	assert.Equal(t, "rev/alpha", models[0])
+	assert.Equal(t, "payload/model", models[len(models)-1], "models=%v", models)
 }
 
 // pinReport is one call of a pinWarnFunc.
@@ -1028,120 +1043,110 @@ func recordPinWarn(got *[]pinReport) pinWarnFunc {
 }
 
 func TestResolveOrchestratorModel(t *testing.T) {
-	reg := planTestRegistry()
+	withRow := reviewerRegistry().WithRow(registry.RoleOrchestrator, modelRow("ghost/unlisted", "rev/alpha", "rev/beta"))
+	noRow := reviewerRegistry().WithRow(registry.RoleOrchestrator, protocol.ModelRow{})
 
 	tests := []struct {
 		name        string
+		reg         *registry.Registry
 		pinned      string
 		payload     string
+		exclude     map[string]bool
 		wantModel   string
 		wantSource  registry.PickSource
 		wantReports []pinReport
 	}{
-		{"a pin that applies is honoured", "pinned/model", "payload/model", "pinned/model", registry.SourcePinned, nil},
 		{
-			"a pin that does not apply falls back to the payload model and is reported", "ghost/model", "payload/model",
-			"payload/model", registry.SourceDefault,
-			[]pinReport{{"ghost/model", "payload/model"}},
+			name: "a pin that applies beats the row", reg: withRow, pinned: "pinned/model", payload: "payload/model",
+			wantModel: "pinned/model", wantSource: registry.SourcePinned,
 		},
-		{"no pin uses the payload model", "", "payload/model", "payload/model", registry.SourceDefault, nil},
-		{"no pin and no payload uses the serve default", "", "", "default/model", registry.SourceDefault, nil},
+		{
+			name: "a pin that applies beats the exclusion", reg: withRow, pinned: "pinned/model", payload: "payload/model",
+			exclude:   map[string]bool{"pinned/model": true},
+			wantModel: "pinned/model", wantSource: registry.SourcePinned,
+		},
+		{
+			name: "no pin runs the first usable row entry", reg: withRow, payload: "payload/model",
+			wantModel: "rev/alpha", wantSource: registry.SourceRow,
+		},
+		{
+			name: "an excluded entry is skipped", reg: withRow, payload: "payload/model",
+			exclude:   map[string]bool{"rev/alpha": true},
+			wantModel: "rev/beta", wantSource: registry.SourceRow,
+		},
+		{
+			name: "a pin that does not apply is reported with the row entry that runs", reg: withRow,
+			pinned: "ghost/model", payload: "payload/model",
+			wantModel: "rev/alpha", wantSource: registry.SourceRow,
+			wantReports: []pinReport{{"ghost/model", "rev/alpha"}},
+		},
+		{
+			name: "a row with no usable entry runs the channel default", reg: withRow, payload: "payload/model",
+			exclude:   map[string]bool{"rev/alpha": true, "rev/beta": true},
+			wantModel: "payload/model", wantSource: registry.SourceDefault,
+		},
+		{
+			name: "no row runs the payload model", reg: noRow, payload: "payload/model",
+			wantModel: "payload/model", wantSource: registry.SourceDefault,
+		},
+		{
+			name: "no row and no payload runs the serve default", reg: noRow,
+			wantModel: "default/model", wantSource: registry.SourceDefault,
+		},
+		{
+			name: "an excluded channel default still runs", reg: noRow, payload: "payload/model",
+			exclude:   map[string]bool{"payload/model": true},
+			wantModel: "payload/model", wantSource: registry.SourceDefault,
+		},
+		{
+			name: "a pin that does not apply is reported with the default that runs", reg: noRow,
+			pinned: "ghost/model", payload: "payload/model",
+			wantModel: "payload/model", wantSource: registry.SourceDefault,
+			wantReports: []pinReport{{"ghost/model", "payload/model"}},
+		},
+		{
+			name: "a nil registry runs the channel default", reg: nil, payload: "payload/model",
+			wantModel: "payload/model", wantSource: registry.SourceDefault,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var reports []pinReport
 
-			got, src := resolveOrchestratorModel(context.Background(), reg, recordPinWarn(&reports),
-				tt.pinned, tt.payload, "default/model")
+			got := resolveOrchestratorModel(context.Background(), tt.reg, recordPinWarn(&reports),
+				tt.pinned, tt.payload, "default/model", tt.exclude)
 
-			assert.Equal(t, tt.wantModel, got)
-			assert.Equal(t, tt.wantSource, src)
+			assert.Equal(t, tt.wantModel, got.Model)
+			assert.Equal(t, tt.wantSource, got.Source)
+			assert.Equal(t, registry.RoleOrchestrator, got.Role)
+			assert.True(t, got.OK)
+			assert.Equal(t, tt.reg.ContextWindow(tt.wantModel), got.ContextWindow, "the window comes from the model list")
 			assert.Equal(t, tt.wantReports, reports)
 		})
 	}
 
 	t.Run("a nil warn reports nothing", func(t *testing.T) {
-		got, _ := resolveOrchestratorModel(context.Background(), reg, nil, "ghost/model", "payload/model", "default/model")
-		assert.Equal(t, "payload/model", got)
+		got := resolveOrchestratorModel(context.Background(), withRow, nil, "ghost/model", "payload/model", "default/model", nil)
+		assert.Equal(t, "rev/alpha", got.Model)
 	})
 }
 
-func TestResolveDecisionModelFloorsWeakPayload(t *testing.T) {
-	reg := reviewerRegistry()
-
-	got, _ := resolveDecisionModel(context.Background(), reg, nil,
-		"", "payload/model", "default/model", nil)
-
-	assert.Equal(t, "rev/alpha", got.Model)
-	assert.NotEqual(t, "payload/model", got)
-	assert.NotEqual(t, "default/model", got)
-}
-
-func TestResolveDecisionModelHonorsPin(t *testing.T) {
-	reg := reviewerRegistry()
-
-	var reports []pinReport
-
-	got, _ := resolveDecisionModel(context.Background(), reg, recordPinWarn(&reports),
-		"pinned/model", "payload/model", "default/model", nil)
-
-	assert.Equal(t, "pinned/model", got.Model)
-	assert.Empty(t, reports, "a pin that applies is not reported")
-}
-
-func TestResolveDecisionModelUnresolvablePinFloorsAndWarns(t *testing.T) {
+// TestUnresolvableOrchestratorPinNotedOncePerRun: every orchestrator resolution
+// of a run reports a pin that does not apply, and the run's guard notes it once.
+func TestUnresolvableOrchestratorPinNotedOncePerRun(t *testing.T) {
 	ops := &fakeOps{}
-	o := newReviewRun(reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, reviewerRegistry()), cmclient.TaskContext{}, 0)
+	reg := reviewerRegistry().WithRow(registry.RoleOrchestrator, modelRow("rev/beta"))
+	o := newReviewRun(reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, reg), cmclient.TaskContext{}, 0)
 
 	for range 3 {
-		got, _ := resolveDecisionModel(context.Background(), o.d.Registry, o.warnOrchestratorPin,
+		got := resolveOrchestratorModel(context.Background(), o.d.Registry, o.warnOrchestratorPin,
 			"ghost/model", "payload/model", "default/model", nil)
 
-		assert.Equal(t, "rev/alpha", got.Model)
+		assert.Equal(t, "rev/beta", got.Model)
 	}
 
 	assert.Equal(t, 1, ops.loggedCount("ghost/model"), "one note per run; logs=%v", ops.logs)
-
-	var reports []pinReport
-
-	_, _ = resolveDecisionModel(context.Background(), o.d.Registry, recordPinWarn(&reports),
-		"ghost/model", "payload/model", "default/model", nil)
-	assert.Equal(t, []pinReport{{"ghost/model", "rev/alpha"}}, reports, "the report names the model the floor runs")
-}
-
-func TestResolveDecisionModelNilRegistryFallsBack(t *testing.T) {
-	got, _ := resolveDecisionModel(context.Background(), nil, nil,
-		"", "payload/model", "default/model", nil)
-
-	assert.Equal(t, "payload/model", got.Model)
-}
-
-// TestResolveDecisionModelKeepsBaseOverTheCapableDefault covers the decision
-// floor's unmeasured case: a registry with no priors at all, where every rung
-// is dry and the selection comes off the bottom of the ladder as the capable
-// default with no met tier. That answer is a floor for the run, not a
-// judgement about quality, so it has no claim over the orchestrator model the
-// operator configured for this phase - the floor only ever raises base.
-// TestResolveDecisionModelKeepsBaseWhenTheFloorFallsShort covers the other
-// case, where the pick is measured but lands on a lower rung.
-func TestResolveDecisionModelKeepsBaseOverTheCapableDefault(t *testing.T) {
-	reg := registry.NewRegistryFromParts(reviewerCatalog(), registry.Priors{}, nil, nil, "default/model")
-
-	// The gate is genuinely exercised: the selector does answer here, with the
-	// capable default, and that answer clears no configured bar.
-	p := reg.SelectByComplexity(registry.SelectInput{Role: registry.RoleReviewer, Tier: registry.TierComplex})
-	require.True(t, p.OK)
-	require.Equal(t, "default/model", p.Model)
-	require.Equal(t, registry.SourceDefault, p.Source)
-	require.Empty(t, p.MetTier, "off the bottom of the ladder there is no met tier")
-	require.False(t, p.AtBar())
-
-	got, _ := resolveDecisionModel(context.Background(), reg, nil,
-		"", "payload/model", "default/model", nil)
-
-	assert.Equal(t, "payload/model", got.Model, "the operator's own orchestrator model survives a below-bar floor")
-	assert.NotEqual(t, p.Model, got.Model, "a below-bar pick must never replace base")
 }
 
 func TestExtractJSON(t *testing.T) {
@@ -1858,36 +1863,6 @@ func TestPlanReuseListExcludesCancelled(t *testing.T) {
 	})
 }
 
-// TestResolveDecisionModelKeepsBaseWhenTheFloorFallsShort is the regression
-// guard for the one call site where a walked-down pick would REPLACE a stronger
-// operator-configured model. The floor exists to raise the decision model, and
-// a below-bar pick has no claim over base.
-func TestResolveDecisionModelKeepsBaseWhenTheFloorFallsShort(t *testing.T) {
-	tests := []struct {
-		name      string
-		reviewer  float64
-		wantModel string
-	}{
-		{name: "floor clears the complex bar and wins", reviewer: 0.88, wantModel: "strong/reviewer"},
-		{name: "floor falls short and base is kept", reviewer: 0.70, wantModel: "payload/default"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			reg := registry.NewRegistryFromParts(
-				llm.Catalog{{ID: "strong/reviewer", ContextLength: 200000, SupportedParameters: []string{"tools"}}},
-				registry.Priors{Models: map[string]registry.PriorEntry{
-					"strong/reviewer": {Reviewer: &tt.reviewer},
-				}}, nil, nil, "capable/default")
-
-			got, _ := resolveDecisionModel(context.Background(), reg, nil,
-				"", "payload/default", "serve/fallback", nil)
-
-			assert.Equal(t, tt.wantModel, got.Model)
-		})
-	}
-}
-
 // TestReadRootsReachThePlanningPrompts: the plan and diagnosis phases have no
 // shell, and every tool schema describes paths as workspace-relative, so a root
 // the prompt never names is a root the model has no way to discover.
@@ -2317,7 +2292,8 @@ func TestParsePlanStillRejectsAnUnknownTier(t *testing.T) {
 
 // mobHITLPlanRun builds a HITL run whose plan comes from a mob discussion. The
 // card carries a ## Design, so brainstorm is skipped and the plan-approval gate
-// is the only place left that could still call the plan decision model.
+// is the only place left that could still call the plan phase's orchestrator
+// model.
 func mobHITLPlanRun(ops *fakeOps, inbox *fakeInbox, client llm.LLM, transcript *bytes.Buffer) *run {
 	d := Deps{
 		Ops:       ops,
@@ -2344,9 +2320,9 @@ func mobHITLPlanRun(ops *fakeOps, inbox *fakeInbox, client llm.LLM, transcript *
 	return newRun(context.Background(), d, tc)
 }
 
-// bugPlanRun builds an autonomous run for a bug-like card on the reviewer-prior
-// registry, so the plan decision is a real ladder pick with a next-best
-// alternative to fall to when the first model proves harness-incapable.
+// bugPlanRun builds an autonomous run for a bug-like card on reviewerRegistry,
+// whose orchestrator row has a next entry to fall to when the first proves
+// harness-incapable.
 func bugPlanRun(ops *fakeOps, client llm.LLM, transcript *bytes.Buffer) *run {
 	d := Deps{
 		Ops:       ops,
@@ -2381,9 +2357,9 @@ const (
 	reselectedLogPart = "(re-selected after diagnose)"
 )
 
-// entryAnnouncements returns the card-log lines announcing the decision model at
-// phase entry, excluding the re-selection distinction line. The card log is the
-// only channel that separates the entry announcement from a forced
+// entryAnnouncements returns the card-log lines announcing the orchestrator
+// model at phase entry, excluding the re-selection distinction line. The card
+// log is the only channel that separates the entry announcement from a forced
 // re-resolution, so it is what pins the announce-once guard.
 //
 // A reworded card log makes this helper return nothing, and the assertion it
@@ -2406,7 +2382,7 @@ func entryAnnouncements(ops *fakeOps) []string {
 
 // TestPlanDecisionSilentWhenTheMobDraftsThePlan pins the wire contract on the
 // autonomous mob path: a model_selected line records a model that RAN, and a
-// discussion that drafts the plan never calls the plan decision model, so the
+// discussion that drafts the plan never calls the plan phase's model, so the
 // phase must leave no "plan decision" line behind. A line here would count a
 // model into the plan-decision distribution that never saw a prompt.
 //
@@ -2448,7 +2424,7 @@ func TestPlanDecisionSilentWhenTheMobDraftsThePlan(t *testing.T) {
 
 			sels := modelSelections(t, &transcript)
 			assert.Empty(t, selectionsForPhase(sels, "plan decision"),
-				"the discussion drafted the plan, so no decision model ran")
+				"the discussion drafted the plan, so no orchestrator model ran")
 			assert.Len(t, selectionsForPhase(sels, "mob plan"), 3,
 				"the seat selections prove the phase wrote to this transcript")
 			assert.Len(t, selectionsForPhase(sels, "mob moderator"), tt.wantModerator,
@@ -2518,7 +2494,7 @@ func TestPlanGateDecisionRecordsOnlyTheClassificationThatRan(t *testing.T) {
 }
 
 // TestPlanDecisionRecordedOnceAcrossTheHITLAdjustLoop pins the resolve-once half
-// of the contract. The adjust loop puts four decision-model calls on the wire
+// of the contract. The adjust loop puts four orchestrator-model calls on the wire
 // (draft, classify, re-draft, classify), and a consumer reads one selection line
 // per phase as one model: resolving per call would report four models for a
 // phase that ran on one.
@@ -2537,14 +2513,14 @@ func TestPlanDecisionRecordedOnceAcrossTheHITLAdjustLoop(t *testing.T) {
 		stopResp(`{"verdict":"approve","feedback":""}`, 0.001),            // gate -> approve
 	}}
 	o := hitlPlanRun(ops, inbox, client)
-	// The reviewer-prior registry resolves the decision to a ladder model that
-	// is NOT the configured payload model, so "the transcript names the model
-	// the calls ran on" is a real comparison rather than two names that coincide.
+	// The orchestrator row resolves the decision to a model that is NOT the
+	// configured payload model, so "the transcript names the model the calls
+	// ran on" is a real comparison rather than two names that coincide.
 	o.d.Registry = reviewerRegistry()
 	o.d.Emit = events.NewEmitter(nil, &transcript)
 
 	require.NoError(t, runPlanIsolated(context.Background(), o))
-	require.Len(t, client.models, 4, "the adjust loop made four decision-model calls")
+	require.Len(t, client.models, 4, "the adjust loop made four orchestrator-model calls")
 
 	sels := selectionsForPhase(modelSelections(t, &transcript), "plan decision")
 	require.Len(t, sels, 1, "one resolution is reused across the whole phase")
@@ -2564,19 +2540,19 @@ func TestPlanDecisionRecordedOnceForTheAutonomousSoloDraft(t *testing.T) {
 	ops := &fakeOps{}
 	client := &planLLM{responses: []llm.Response{stopResp(onePlanJSON, 0.01)}}
 	o := autoPlanRun(ops, client, 20)
-	// A ladder model distinct from the configured payload model, so the
-	// recorded slug cannot match the planner's by coincidence.
-	o.d.Registry = reviewerRegistry()
+	// A row entry distinct from the configured payload model, so the recorded
+	// slug cannot match the planner's by coincidence.
+	o.d.Registry = reviewerRegistry().WithRow(registry.RoleOrchestrator, modelRow("rev/gamma"))
 	o.d.Emit = events.NewEmitter(nil, &transcript)
 
 	require.NoError(t, runPlanIsolated(context.Background(), o))
 	require.Len(t, ops.createCardArgs, 1, "the solo draft produced the plan")
-	require.Len(t, client.models, 1, "exactly the planner call")
+	require.Equal(t, []string{"rev/gamma"}, client.models, "exactly the planner call, on the row entry")
 
 	sels := selectionsForPhase(modelSelections(t, &transcript), "plan decision")
 	require.Len(t, sels, 1, "the solo draft records the selection it ran on")
-	assert.Equal(t, client.models[0], sels[0].Model, "the transcript names the model the planner ran on")
-	assert.Equal(t, "complex", sels[0].TierRequested, "decision phases are floored to complex")
+	assert.Equal(t, "rev/gamma", sels[0].Model, "the transcript names the model the planner ran on")
+	assert.Equal(t, "row", sels[0].Source)
 }
 
 // TestPlanDecisionReresolvesOffAnIncapableDiagnoseModel pins the diagnose
@@ -2597,14 +2573,15 @@ func TestPlanDecisionReresolvesOffAnIncapableDiagnoseModel(t *testing.T) {
 	var transcript bytes.Buffer
 
 	ops := &fakeOps{}
-	// rev/alpha is the top reviewer prior, so it is the first decision pick;
-	// every turn it emits unparseable tool-call arguments, which the harness
-	// reports as incapable. rev/beta is the next-best pick and drafts the plan.
+	// rev/alpha is the orchestrator row's first entry; every turn it emits
+	// unparseable tool-call arguments, which the harness reports as incapable.
+	// rev/beta is the next entry and drafts the plan.
 	client := &modelAwareLLM{
 		incapable: map[string]bool{"rev/alpha": true},
 		responses: []llm.Response{stopResp(onePlanJSON, 0.01)},
 	}
 	o := bugPlanRun(ops, client, &transcript)
+	o.d.Registry = reviewerRegistry().WithRow(registry.RoleOrchestrator, modelRow("rev/alpha", "rev/beta"))
 
 	require.NoError(t, runPlanIsolated(context.Background(), o), "a failed diagnosis must not fail planning")
 	require.Len(t, ops.createCardArgs, 1, "planning continued without a diagnosis")
@@ -2612,10 +2589,9 @@ func TestPlanDecisionReresolvesOffAnIncapableDiagnoseModel(t *testing.T) {
 
 	sels := selectionsForPhase(modelSelections(t, &transcript), "plan decision")
 	require.Len(t, sels, 2, "the diagnose pass and the re-selected draft each ran a model")
-	assert.Equal(t, "rev/alpha", sels[0].Model, "the diagnose pass ran on the first pick")
-	assert.Equal(t, "rev/beta", sels[1].Model, "the re-resolution picked off the excluded slug")
-	assert.NotEqual(t, sels[0].Model, sels[1].Model,
-		"the re-resolution must land somewhere else, whatever the priors rank first")
+	assert.Equal(t, "rev/alpha", sels[0].Model, "the diagnose pass ran on the first entry")
+	assert.Equal(t, "rev/beta", sels[1].Model, "the re-resolution walked past the excluded slug")
+	assert.Equal(t, []string{"row", "row"}, []string{sels[0].Source, sels[1].Source})
 
 	models := client.recordedModels()
 	require.NotEmpty(t, models)
@@ -2637,32 +2613,6 @@ func TestPlanPhaseEmptyReplyStreakTakesRepairTurn(t *testing.T) {
 
 	require.NoError(t, runPlanIsolated(context.Background(), newRun(t.Context(), planTestDeps(ops, llmFake), ops.taskContext)))
 	assert.Len(t, ops.createCardArgs, 1)
-}
-
-func TestDecisionModel(t *testing.T) {
-	withReviewer := func(prior float64) *registry.Registry {
-		return registry.NewRegistryFromParts(
-			llm.Catalog{{ID: "strong/reviewer", ContextLength: 200000, SupportedParameters: []string{"tools"}}},
-			registry.Priors{Models: map[string]registry.PriorEntry{
-				"strong/reviewer": {Reviewer: &prior},
-			}}, nil, nil, "capable/default")
-	}
-
-	tests := []struct {
-		name string
-		reg  *registry.Registry
-		want string
-	}{
-		{"no registry", nil, "base/model"},
-		{"the pick is at its bar", withReviewer(0.88), "strong/reviewer"},
-		{"the pick is below its bar", withReviewer(0.70), "base/model"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, DecisionModel(tt.reg, "base/model"))
-		})
-	}
 }
 
 func TestParsePlanDesignChoice(t *testing.T) {

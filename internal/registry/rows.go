@@ -193,6 +193,26 @@ func (r *Registry) WithRows(rows protocol.ModelRows) *Registry {
 	return &c
 }
 
+// WithRow returns a copy of the registry with only role's row replaced; the
+// other roles keep theirs, and the receiver is unchanged. An empty row clears
+// the role's row, and an unknown role changes nothing. This is for tests.
+func (r *Registry) WithRow(role Role, row protocol.ModelRow) *Registry {
+	c := *r
+	c.rows = cloneRows(r.rows)
+	row.Models = slices.Clone(row.Models)
+
+	switch role {
+	case RoleOrchestrator:
+		c.rows.Orchestrator = row
+	case RoleCoder:
+		c.rows.Coder = row
+	case RoleReviewer:
+		c.rows.Reviewer = row
+	}
+
+	return &c
+}
+
 func cloneRows(rows protocol.ModelRows) protocol.ModelRows {
 	rows.Orchestrator.Models = slices.Clone(rows.Orchestrator.Models)
 	rows.Coder.Models = slices.Clone(rows.Coder.Models)

@@ -13,8 +13,9 @@ progress back to the board over MCP.
 
 It is for operators who run [ContextMatrix](https://github.com/mhersson/contextmatrix)
 and want model-flexible, cost-optimized autonomous execution: any
-OpenAI-compatible model per role, picked by external quality priors per role
-rather than a hard-coded vendor.
+OpenAI-compatible model per role - an operator-ordered row for the
+orchestrator, external quality priors for the coder and reviewer - rather than
+a hard-coded vendor.
 
 ## How it fits ContextMatrix
 
@@ -77,7 +78,7 @@ card field set in ContextMatrix:
   JSON-RPC seats plus optional registered guest agents); when the card's
   execute-checkpoints flag is set, the execute phase additionally convenes a
   per-subtask checkpoint discussion ending in a proceed/revise verdict,
-  tier-gated via the checkpoint min-tier. The decision model synthesizes each
+  tier-gated via the checkpoint min-tier. The orchestrator model synthesizes each
   group's answer into the phase's normal output, and the live transcript
   streams to the card's chat tab on the board. Discussions degrade to the solo
   path rather than failing the run.
@@ -292,17 +293,20 @@ running. A second signal skips the wait.
 
 ## Model selection
 
-The agent never asks a model to name a model. During planning, a fixed capable
+The agent never asks a model to name a model. The orchestrator seats -
+planning, the review gate and synthesis, the mob moderator, documentation, the
+PR body and Copilot triage - run the first usable entry of the orchestrator
+model row ContextMatrix sends, else the channel default. During planning, that
 model emits a **complexity tier per subtask** (plus an overall card tier) -
 simple / moderate / complex / critical; deterministic code then maps each tier
-to the cost-optimal model. A
+to the cost-optimal coder or reviewer model. A
 candidate must be tool-capable, not blacklisted, fit the work's context window,
 and carry an external quality **prior** for the role that clears the tier's bar
 (the built-in bars rise with the tier, from 0.50 for simple up to 0.90 for critical).
 Among those, an eligible operator favorite wins outright; otherwise the selector
 picks the most capable candidate whose blended price is within a headroom band of
 the cheapest (the band width is set on the ContextMatrix Model selection admin
-page and arrives with each run; built-in 1.5x). Selection is **priors-only -
+page and arrives with each run; built-in 1.5x). Tier selection is **priors-only -
 there is no measured-capability gate.** An explicit model pin on the card always
 overrides.
 

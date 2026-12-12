@@ -99,7 +99,7 @@ func (o *run) classifyVerdict(ctx context.Context, kind gateKind, model gateMode
 
 	task := fmt.Sprintf(gateClassifyPrompt, kind, reply)
 
-	res, dur, err := o.runModel(ctx, o.d.ReadTools, task, m, "")
+	res, dur, err := o.runModel(ctx, o.d.ReadTools, task, m, o.orchestratorEffort())
 
 	o.spendAndReport(ctx, o.ledger, o.d.Cfg.CardID, "gate: report classification usage failed", res, m, "gate", dur)
 

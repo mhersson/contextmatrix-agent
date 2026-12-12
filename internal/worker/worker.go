@@ -86,7 +86,7 @@ type RunSpec struct {
 	CreateBaseBranch bool   // CM_CREATE_BASE_BRANCH ("true")
 	BaseBranchFrom   string // CM_BASE_BRANCH_FROM (optional)
 	Interactive      bool   // CM_INTERACTIVE ("true")
-	Model            string // CM_MODEL (optional; the channel default: the orchestrator fallback when no pin applies, which the decision phases floor, and the first-choice selector fallback in buildRegistry)
+	Model            string // CM_MODEL (optional; the channel default: the orchestrator fallback when no pin or row entry applies, and the first-choice selector fallback in buildRegistry)
 
 	// Attempt is this container's ordinal for the card: 1 for the first run, 2
 	// for a container that replaced it, and so on (CMX_ATTEMPT). It is stamped

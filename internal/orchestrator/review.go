@@ -603,7 +603,6 @@ func (o *run) reviewLoop(ctx context.Context, plan verifyPlan, consumed int) err
 // apply.
 func (o *run) runReviewHITL(ctx context.Context, plan verifyPlan) error {
 	d := o.d
-	cfg := d.Cfg
 
 	// The gate model resolves on the first classification, not up front: a card
 	// promoted mid-run closes the inbox, so every gate returns without a model
@@ -613,14 +612,7 @@ func (o *run) runReviewHITL(ctx context.Context, plan verifyPlan) error {
 	resolved := ""
 	resolveGateModel := func(ctx context.Context) string {
 		if resolved == "" {
-			pick, rep := resolveDecisionModel(ctx, d.Registry, o.warnOrchestratorPin,
-				o.tc.ModelOrchestrator, cfg.PayloadModel, cfg.DefaultModel, o.excludedModels())
-
-			if pick.OK {
-				o.noteShortfall(ctx, "review gate", "", pick, rep)
-			}
-
-			resolved = pick.Model
+			resolved = o.emitOrchestratorModel(ctx, "review gate")
 		}
 
 		return resolved
@@ -1480,7 +1472,7 @@ func (o *run) runSpecialists(ctx context.Context, authoritative bool) (string, e
 			res.Result, specs[i].Model, "main", 0, "role", res.Role)
 
 		// The seat keeps its truncated section this round; the blacklist and
-		// exclusion keep its model off later panels and the decision model. A
+		// exclusion keep its model off later panels and the orchestrator seats. A
 		// pin seats its model whatever the exclusion set holds, so a model
 		// already excluded is not recovered again. The cap is advisory here: no
 		// seat re-runs, and the exclusion holds either way.
@@ -1821,24 +1813,15 @@ func (o *run) synthesize(ctx context.Context, findings string, round int, author
 	return verdict{}, fmt.Errorf("verdict parse failed after repair: %w", lastErr)
 }
 
-// synthesisModel resolves the decision model synthesis runs on, skipping the
-// models excluded this run.
+// synthesisModel resolves the orchestrator model synthesis runs on, skipping
+// the models excluded this run.
 func (o *run) synthesisModel(ctx context.Context) string {
-	d := o.d
-
-	pick, rep := resolveDecisionModel(ctx, d.Registry, o.warnOrchestratorPin,
-		o.tc.ModelOrchestrator, d.Cfg.PayloadModel, d.Cfg.DefaultModel, o.excludedModels())
-
-	if pick.OK {
-		o.noteShortfall(ctx, "review synthesis", "", pick, rep)
-	}
-
-	return pick.Model
+	return o.emitOrchestratorModel(ctx, "review synthesis")
 }
 
 // synthesisRun runs one synthesis call on model and accounts for its spend.
 func (o *run) synthesisRun(ctx context.Context, task, model string) (harness.Result, error) {
-	res, dur, err := o.runModelSynthesis(ctx, o.d.ReadTools, task, model, "")
+	res, dur, err := o.runModelSynthesis(ctx, o.d.ReadTools, task, model, o.orchestratorEffort())
 
 	o.spendAndReport(ctx, o.ledger, o.d.Cfg.CardID, "review: report synthesis usage failed", res, model, "main", dur)
 

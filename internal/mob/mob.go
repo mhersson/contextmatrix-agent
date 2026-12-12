@@ -96,7 +96,7 @@ type GuestSeat struct {
 type SeatRunner func(ctx context.Context, seat SeatConfig, history []Turn, prompt string) (string, float64, error)
 
 // ModeratorRunner executes one moderator model call (convergence classify,
-// synthesis) on the decision model. Returns the output text, the resolved
+// synthesis) on the orchestrator model. Returns the output text, the resolved
 // model slug the call ran on, and USD cost.
 type ModeratorRunner func(ctx context.Context, prompt string) (text, model string, cost float64, err error)
 
