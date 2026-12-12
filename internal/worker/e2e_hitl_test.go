@@ -334,7 +334,7 @@ func TestE2EHITLPromoteMidRunCompletesAutonomously(t *testing.T) {
 	// The card branch is pushed by execute, so branch assertions alone cannot
 	// tell a completed run from one that parked in review. The persisted phase
 	// order can: it has to reach the end of the FSM.
-	assert.Equal(t, []string{"plan", "execute", "judge", "document", "review", "integrate", "pr_gates", "done"}, ops.phases,
+	assert.Equal(t, []string{"plan", "execute", "document", "review", "integrate", "pr_gates", "done"}, ops.phases,
 		"the promoted run drives the whole FSM, review included")
 	assert.Equal(t, 1, ops.count("StartReview"), "the review panel actually convened")
 	assertRealSelectorSeats(t, ops)

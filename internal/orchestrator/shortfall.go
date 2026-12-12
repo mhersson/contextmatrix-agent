@@ -15,7 +15,7 @@ import (
 // `selector: pick` line unconditionally, a `selector: pool` line when the pick
 // consulted a rung, then - below the bar it asked for - a warning, a state
 // change and one card line, deduped per (phase, role, requested -> met). Takes
-// shortfallMu, never selMu: the Best-of-N resolver holds selMu and would deadlock.
+// shortfallMu, never selMu.
 func (o *run) noteShortfall(ctx context.Context, phase, subtaskID string, p registry.Pick, rep registry.SelectionReport) {
 	// Unconditional, and above every gate below: the transcript records what
 	// ran, not only what fell short, and the shortfall dedupe must never
@@ -34,15 +34,10 @@ func (o *run) noteShortfall(ctx context.Context, phase, subtaskID string, p regi
 		return
 	}
 
-	// An operator pin is a choice, not a shortfall of the search, so it never
-	// gets the "no model clears the bar" wording: the selector never looked.
-	// A pin the registry MEASURED still has a true fact to report, that its
-	// own prior does not clear the bar the phase asked for, and gets its own
-	// wording below. The pins this package synthesizes carry no prior at all,
-	// so there is nothing to say about them beyond the trace above; whether
-	// such a pin resolves is a separate advisory.
-	pinned := p.Source == registry.SourcePinned
-	if pinned && !p.HasPrior {
+	// An operator pin is a choice, not a shortfall of the search: the selector
+	// never looked, and a pin carries no measured prior, so there is nothing to
+	// say beyond the trace above. Whether a pin resolves is a separate advisory.
+	if p.Source == registry.SourcePinned {
 		return
 	}
 
@@ -56,12 +51,6 @@ func (o *run) noteShortfall(ctx context.Context, phase, subtaskID string, p regi
 
 	line := fmt.Sprintf("%s: no model clears the %s bar (%.2f) for role %s - selected %s at %s (%s)",
 		phase, p.RequestedTier, p.RequestedBar, p.Role, p.Model, met, priorClause(p))
-
-	if pinned {
-		warning = "the pinned model does not clear the requested tier bar"
-		line = fmt.Sprintf("%s: the pinned model %s does not clear the %s bar (%.2f) - it met %s (%s)",
-			phase, p.Model, p.RequestedTier, p.RequestedBar, met, priorClause(p))
-	}
 
 	slog.Warn("tier bar unreachable; selection fell short",
 		"card_id", o.d.Cfg.CardID, "phase", phase, "role", string(p.Role),
@@ -143,8 +132,7 @@ func metTierLabel(p registry.Pick) string {
 }
 
 // firstNote reports whether key has not been noted yet on this run, marking it
-// noted. Safe from concurrent goroutines: the Best-of-N fan-out advises from
-// parallel candidates.
+// noted. Safe from concurrent goroutines.
 func (o *run) firstNote(key string) bool {
 	o.shortfallMu.Lock()
 	defer o.shortfallMu.Unlock()

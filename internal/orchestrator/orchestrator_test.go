@@ -475,7 +475,7 @@ func TestMaxTurnsLogMessagePhaseAware(t *testing.T) {
 		`turn cap reached on model "anthropic/claude-x" after 25 turns - parking work; narrow the card's scope`,
 		planMsg)
 
-	for _, phase := range []string{"execute", "judge", "document", "review", "integrate"} {
+	for _, phase := range []string{"execute", "document", "review", "integrate"} {
 		msg := maxTurnsLogMessage(phase, mte)
 		assert.Equal(t,
 			`turn cap reached on model "anthropic/claude-x" after 25 turns - parking work; raise CMX_MAX_TURNS or split the subtask`,
@@ -484,7 +484,37 @@ func TestMaxTurnsLogMessagePhaseAware(t *testing.T) {
 }
 
 func TestPhaseOrderPlacesDocumentBetweenExecuteAndReview(t *testing.T) {
-	assert.Equal(t, []string{"plan", "execute", "judge", "document", "review", "integrate", "pr_gates", "done"}, phaseOrder)
+	assert.Equal(t, []string{"plan", "execute", "document", "review", "integrate", "pr_gates", "done"}, phaseOrder)
+}
+
+// TestStoredJudgePhaseResumesAtExecute: older agents persisted a judge phase
+// between execute and document, so a card stored there must resume - at
+// execute, walking every phase after it.
+func TestStoredJudgePhaseResumesAtExecute(t *testing.T) {
+	ops := &fakeOps{taskContext: cmclient.TaskContext{Phase: "judge"}}
+	d := Deps{Ops: ops, Git: &fakeGit{}, Cfg: Config{CardID: "CARD-1", Branch: "cm/card-1", BaseBranch: "main"}}
+	o := newRun(t.Context(), d, ops.taskContext)
+
+	var order []string
+
+	mk := func(name string) phaseFn {
+		return func(context.Context) error {
+			order = append(order, name)
+
+			return nil
+		}
+	}
+
+	o.planFn = mk("plan")
+	o.executeFn = mk("execute")
+	o.documentFn = mk("document")
+	o.reviewFn = mk("review")
+	o.integrateFn = mk("integrate")
+	o.prGatesFn = mk("pr_gates")
+	o.doneFn = mk("done")
+
+	require.NoError(t, o.execute(context.Background()))
+	assert.Equal(t, []string{"execute", "document", "review", "integrate", "pr_gates", "done"}, order)
 }
 
 func TestRunWalksDocumentBetweenExecuteAndReview(t *testing.T) {

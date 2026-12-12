@@ -606,48 +606,6 @@ func (c *Client) ReportParked(ctx context.Context, cardID, reason, window string
 	return err
 }
 
-// ModelOutcome is one model's terminal result on a card, reported via
-// ReportModelOutcomes: one row per Best-of-N candidate (win/loss/failed,
-// NCandidates > 1, JudgeModel set, keyed on the parent card), or a single row
-// for a solo run's completion or turn-cap outcome (win/failed, NCandidates
-// always 1, JudgeModel empty, keyed on the subtask card).
-type ModelOutcome struct {
-	Model       string  `json:"model"`
-	Result      string  `json:"result"` // win | loss | failed
-	VerifyPass  bool    `json:"verify_pass"`
-	CostUSD     float64 `json:"cost_usd"`
-	NCandidates int     `json:"n_candidates"`
-	JudgeModel  string  `json:"judge_model,omitempty"`
-}
-
-// ReportModelOutcomes records model results on cardID via the
-// report_model_outcome tool - a Best-of-N judge's per-candidate rollup on the
-// parent card, or a solo run's single terminal outcome on the subtask card.
-func (c *Client) ReportModelOutcomes(ctx context.Context, cardID string, outcomes []ModelOutcome) error {
-	rows := make([]map[string]any, 0, len(outcomes))
-	for _, o := range outcomes {
-		row := map[string]any{
-			"model":        o.Model,
-			"result":       o.Result,
-			"verify_pass":  o.VerifyPass,
-			"cost_usd":     o.CostUSD,
-			"n_candidates": o.NCandidates,
-		}
-		if o.JudgeModel != "" {
-			row["judge_model"] = o.JudgeModel
-		}
-
-		rows = append(rows, row)
-	}
-
-	_, err := c.call(ctx, "report_model_outcome", map[string]any{
-		"card_id":  cardID,
-		"outcomes": rows,
-	})
-
-	return err
-}
-
 // activityLogByteCap mirrors the server's activity-log field limit of 2000
 // bytes. The server counts bytes, not runes, so truncation must not split a
 // multi-byte UTF-8 character.

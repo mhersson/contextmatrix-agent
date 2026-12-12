@@ -65,10 +65,10 @@ const verifyFailedPrefix = "verify command failed: "
 
 // verifyFailedFindings is the finding text a failed verify gate hands its fix
 // run: the command that failed, then the redacted excerpt of what it printed.
-// The "(tail)" label matches judge.go's identical evidence, so the coder knows
-// the block starts mid-output rather than at the command's start. Shared by
-// both gates that can fail - the review round and the pre-commit gate - so the
-// coder sees one framing whichever one caught the failure.
+// The "(tail)" label tells the coder the block starts mid-output rather than at
+// the command's start. Shared by both gates that can fail - the review round
+// and the pre-commit gate - so the coder sees one framing whichever one caught
+// the failure.
 func verifyFailedFindings(plan verifyPlan, output string) string {
 	return verifyFailedPrefix + plan.Display + "\n\nVerify output (tail):\n\n" + verifyFailureExcerpt(output)
 }

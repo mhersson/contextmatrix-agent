@@ -16,8 +16,8 @@ import (
 // so its dedupe window matches the run's lifetime rather than the process's:
 // readOnlyToolsWithRoots backs two Deps fields built from one declaration,
 // and PlanTools / WriteToolsForDir are closures the orchestrator can invoke
-// again later in the same run. Best-of-N candidates build their registries
-// concurrently (see runCandidate), so the mutex is required, not defensive.
+// again later in the same run. The mutex keeps it safe from concurrent
+// registry builds.
 type ReadRootsLog struct {
 	mu     sync.Mutex
 	logged map[string]struct{}

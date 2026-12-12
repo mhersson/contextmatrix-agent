@@ -119,11 +119,6 @@ type fakeOps struct {
 	// call so integrate tests can assert the PR URL flowing through.
 	reportPushURLs []string
 
-	// ReportModelOutcomes scripting: reportOutcomes captures each call's outcome
-	// rows (index-aligned to call order); reportOutcomesErr fails every call.
-	reportOutcomes    [][]cmclient.ModelOutcome
-	reportOutcomesErr error
-
 	// ReportUsage scripting: usageReports captures the full report on each call
 	// so tests can assert the used-model fallback and the phase/step/duration
 	// telemetry; reportUsageErr fails every call; reportUsageTotal is returned
@@ -479,40 +474,6 @@ func (f *fakeOps) ReleaseCard(_ context.Context, cardID string) error {
 	return f.releaseCardErr
 }
 
-// ReportModelOutcomes enforces CM's row contract (mirroring
-// internal/opstore/sqlite/outcomes.go's RecordModelOutcomes validation, post
-// the solo-outcome relaxation to n_candidates >= 1) so a caller that ever
-// assembles a malformed row fails the test right here instead of the fake
-// silently accepting it: model must be non-empty, result one of
-// win/loss/failed, n_candidates >= 1. A violation is returned as an error
-// WITHOUT recording the batch, matching the real store's all-or-nothing
-// transaction - so even a best-effort caller that only warns on the error
-// leaves no row behind for reportOutcomes assertions to see, and the test
-// fails on the missing row.
-func (f *fakeOps) ReportModelOutcomes(_ context.Context, cardID string, outcomes []cmclient.ModelOutcome) error {
-	for i, o := range outcomes {
-		if o.Model == "" {
-			return fmt.Errorf("fakeOps.ReportModelOutcomes: row %d: model required", i)
-		}
-
-		if o.Result != "win" && o.Result != "loss" && o.Result != "failed" {
-			return fmt.Errorf("fakeOps.ReportModelOutcomes: row %d: invalid result %q", i, o.Result)
-		}
-
-		if o.NCandidates < 1 {
-			return fmt.Errorf("fakeOps.ReportModelOutcomes: row %d: n_candidates must be >= 1, got %d", i, o.NCandidates)
-		}
-	}
-
-	f.mu.Lock()
-	f.reportOutcomes = append(f.reportOutcomes, outcomes)
-	f.mu.Unlock()
-
-	f.record("ReportModelOutcomes:" + cardID)
-
-	return f.reportOutcomesErr
-}
-
 // compile-time assertion that the fake satisfies the consumer interface.
 var _ Ops = (*fakeOps)(nil)
 
@@ -596,24 +557,11 @@ type fakeGit struct {
 	headErrs  []error
 	headCalls int
 
-	// Worktree/branch lifecycle scripting (Best-of-N candidate fan-out):
-	// worktreeErr fails AddWorktree and RemoveWorktree; deleteBranchErr fails
-	// DeleteBranch; hardResetErr fails HardReset; mixedResetErr fails
-	// MixedReset. removedWorktrees, deletedBranches, and hardResetRefs capture
-	// each call's argument, in order.
-	worktreeErr      error
-	deleteBranchErr  error
-	hardResetErr     error
-	mixedResetErr    error
-	removedWorktrees []string
-	deletedBranches  []string
-	hardResetRefs    []string
-
-	// AddInfoExclude scripting: infoExcludes captures each pattern passed so
-	// fan-out tests can assert the candidate-worktree exclude was written;
-	// infoExcludeErr fails every call.
-	infoExcludes   []string
-	infoExcludeErr error
+	// Reset scripting: hardResetErr fails HardReset; mixedResetErr fails
+	// MixedReset. hardResetRefs captures each HardReset ref, in order.
+	hardResetErr  error
+	mixedResetErr error
+	hardResetRefs []string
 
 	// UntrackedFiles scripting: untrackedFiles holds successive listings by
 	// call ordinal, the last one repeating; untrackedErrs fails ONE listing by
@@ -803,32 +751,6 @@ func (g *fakeGit) Diff(_ context.Context, base string) (string, error) {
 	return g.diffValue, nil
 }
 
-func (g *fakeGit) AddWorktree(_ context.Context, path, branch, startRef string) error {
-	g.record("AddWorktree:" + branch)
-
-	return g.worktreeErr
-}
-
-func (g *fakeGit) RemoveWorktree(_ context.Context, path string) error {
-	g.mu.Lock()
-	g.removedWorktrees = append(g.removedWorktrees, path)
-	g.mu.Unlock()
-
-	g.record("RemoveWorktree:" + path)
-
-	return g.worktreeErr
-}
-
-func (g *fakeGit) DeleteBranch(_ context.Context, name string) error {
-	g.mu.Lock()
-	g.deletedBranches = append(g.deletedBranches, name)
-	g.mu.Unlock()
-
-	g.record("DeleteBranch:" + name)
-
-	return g.deleteBranchErr
-}
-
 func (g *fakeGit) HardReset(_ context.Context, ref string) error {
 	g.mu.Lock()
 	g.hardResetRefs = append(g.hardResetRefs, ref)
@@ -849,12 +771,6 @@ func (g *fakeGit) DiffStat(_ context.Context, base string) (string, error) {
 	g.record("DiffStat")
 
 	return "", nil
-}
-
-func (g *fakeGit) DisableAutoGC(_ context.Context) error {
-	g.record("DisableAutoGC")
-
-	return nil
 }
 
 // WorktreeState returns the scripted fingerprints in order, repeating the last
@@ -880,16 +796,6 @@ func (g *fakeGit) WorktreeState(context.Context) (string, error) {
 	}
 
 	return state, nil
-}
-
-func (g *fakeGit) AddInfoExclude(_ context.Context, pattern string) error {
-	g.mu.Lock()
-	g.infoExcludes = append(g.infoExcludes, pattern)
-	g.mu.Unlock()
-
-	g.record("AddInfoExclude:" + pattern)
-
-	return g.infoExcludeErr
 }
 
 func (g *fakeGit) UntrackedFiles(context.Context) ([]string, error) {
@@ -924,6 +830,19 @@ func (g *fakeGit) RemoveFiles(_ context.Context, paths []string) error {
 
 // compile-time assertion that the fake satisfies the consumer interface.
 var _ GitOps = (*fakeGit)(nil)
+
+// diffGit is a fakeGit whose Diff returns a preset string, so a test controls
+// the diff a phase reads. DiffStat is left to the embedded fake (returns "").
+type diffGit struct {
+	*fakeGit
+	diff string
+}
+
+func (g *diffGit) Diff(ctx context.Context, base string) (string, error) {
+	_, _ = g.fakeGit.Diff(ctx, base) // record the call + base on the embedded fake
+
+	return g.diff, nil
+}
 
 // planLLM is a scripted llm.LLM for the orchestrator phase tests. It returns
 // the queued responses in order (each as a single no-tool-call assistant turn
@@ -1084,48 +1003,9 @@ func planTestRegistry() *registry.Registry {
 	return registry.NewRegistryFromParts(planTestCatalog(), registry.Priors{}, nil, nil, "default/model")
 }
 
-// priorTestRegistry builds a registry whose only laddered candidate is
-// "default/model", carrying coderPrior for the coder role. It is what lets a
-// test decide whether a subtask's selection lands AT the tier it asked for or
-// gets walked down below it: a prior above the complex bar (0.82) is picked at
-// complex, one between the simple bar (0.50) and the moderate bar (0.76) is
-// picked at simple whatever was requested.
-//
-// The slug matches planTestRegistry's capable default deliberately, so the
-// fixtures differ only in what the model is WORTH, never in which model runs.
-func priorTestRegistry(coderPrior float64) *registry.Registry {
-	return registry.NewRegistryFromParts(
-		planTestCatalog(),
-		registry.Priors{Models: map[string]registry.PriorEntry{
-			"default/model": {Coder: &coderPrior, Reviewer: &coderPrior},
-		}},
-		nil, nil, "default/model")
-}
-
-// atBarPick is a selection that got exactly the tier it asked for - the normal
-// case, and what every fixture that is not ABOUT the bar wants, since a zero
-// Pick would be neither at bar nor below it.
-func atBarPick(model string) registry.Pick {
-	return registry.Pick{
-		Model:         model,
-		Role:          registry.RoleCoder,
-		RequestedTier: registry.TierComplex,
-		MetTier:       registry.TierComplex,
-		Prior:         0.9,
-		HasPrior:      true,
-		Source:        registry.SourceAuto,
-		OK:            true,
-	}
-}
-
-// belowBarPick is a selection the ladder walked DOWN because the requested
-// rung had nothing: the model runs work it is not rated for.
-func belowBarPick(model string) registry.Pick {
-	p := atBarPick(model)
-	p.MetTier = registry.TierSimple
-	p.Prior = 0.7
-
-	return p
+// coderPrior builds a PriorEntry with only the coder role scored.
+func coderPrior(v float64) registry.PriorEntry {
+	return registry.PriorEntry{Coder: &v}
 }
 
 // isolateVerify pins a run's verify plan to a resolved skip and marks the

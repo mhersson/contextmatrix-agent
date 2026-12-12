@@ -385,30 +385,6 @@ func TestDiscussionPanelSelectionsReachTheTranscript(t *testing.T) {
 	}
 }
 
-// TestJudgeSelectionReachesTheTranscript covers the Best-of-N judge, the pick
-// that decides which branch ships.
-func TestJudgeSelectionReachesTheTranscript(t *testing.T) {
-	var transcript bytes.Buffer
-
-	client := &planLLM{responses: []llm.Response{
-		stopResp(`{"winner": 1, "ranking": [1, 2], "rationale": "c1 wins.", "notes": []}`, 0.02),
-	}}
-	cands := []*candidate{
-		judgeCandidate(1, "alpha/coder", "dir-c1", "DIFF_ONE"),
-		judgeCandidate(2, "beta/coder", "dir-c2", "DIFF_TWO"),
-	}
-	o := newJudgeRun(t, &fakeOps{}, &fakeGit{}, client, cands, map[string]bool{"dir-c1": true, "dir-c2": true})
-	o.d.Registry = twoCoderRegistry()
-	o.d.Emit = events.NewEmitter(nil, &transcript)
-
-	require.NoError(t, runJudge(context.Background(), o))
-
-	sels := selectionsForPhase(modelSelections(t, &transcript), "best-of-n judge")
-	require.Len(t, sels, 1)
-	assert.Equal(t, o.judgeModel, sels[0].Model)
-	assert.Equal(t, "complex", sels[0].TierRequested)
-}
-
 // TestReviewGateSelectionIsRecordedWhenTheGateModelRuns pairs with the promoted
 // case below: a human turn reaches the classification model, so the phase
 // records the one selection that ran.
@@ -486,61 +462,6 @@ func TestVerifyProposeSelectionReachesTheTranscript(t *testing.T) {
 	assert.Empty(t, sels[0].Subtask)
 }
 
-// TestFanoutCandidateSelectionsReachTheTranscript covers the Best-of-N seat
-// selection: one event per candidate, so the fan-out's model spread is
-// countable from the transcript.
-func TestFanoutCandidateSelectionsReachTheTranscript(t *testing.T) {
-	var transcript bytes.Buffer
-
-	d, _, _ := fanoutDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, 3)
-	d.Emit = events.NewEmitter(nil, &transcript)
-
-	o := newFanoutRun(t, d, []subtaskRef{{ID: "SUB-1", Title: "First", Sizing: seedSizing("simple")}}, 0)
-
-	require.NoError(t, o.runFanout(context.Background()))
-
-	sels := modelSelections(t, &transcript)
-	for i := 1; i <= 3; i++ {
-		seat := selectionsForPhase(sels, candidatePhase(i))
-		require.Len(t, seat, 1, "candidate %d records its seat selection", i)
-		assert.Equal(t, "moderate", seat[0].TierRequested, "the fan-out seats on the card tier")
-		assert.Empty(t, seat[0].Subtask, "the seat is chosen before any subtask runs")
-	}
-}
-
-// TestCandidateRepickRecordsTheSubtaskItRepickedFor covers the third unnamed
-// site. A candidate whose model proves harness-incapable re-picks mid-run, and
-// the replacement selection names the subtask it will run: without it the
-// transcript shows a second model for the candidate with no way to place it.
-func TestCandidateRepickRecordsTheSubtaskItRepickedFor(t *testing.T) {
-	var transcript bytes.Buffer
-
-	client := &modelAwareLLM{incapable: map[string]bool{"solo/coder": true}}
-	d, _, _ := fanoutDeps(t, &fakeOps{}, &fakeGit{}, client, 1)
-	d.Registry = registry.NewRegistryFromParts(
-		llm.Catalog{
-			{ID: "solo/coder", ContextLength: 200000, SupportedParameters: []string{"tools"}, PromptPricePerTok: 1e-6},
-			{ID: "capgood/default", ContextLength: 200000, SupportedParameters: []string{"tools"}},
-		},
-		registry.Priors{Models: map[string]registry.PriorEntry{"solo/coder": coderPrior(0.9)}},
-		nil, nil, "capgood/default",
-	)
-	d.Emit = events.NewEmitter(nil, &transcript)
-
-	o := newFanoutRun(t, d, []subtaskRef{{ID: "SUB-1", Title: "First", Sizing: seedSizing("moderate")}}, 0)
-
-	require.NoError(t, o.runFanout(context.Background()))
-
-	sels := selectionsForPhase(modelSelections(t, &transcript), candidatePhase(1))
-	require.Len(t, sels, 2, "the seat selection, then the re-pick after the incapable model")
-
-	assert.Equal(t, "solo/coder", sels[0].Model)
-	assert.Empty(t, sels[0].Subtask, "the seat is chosen before any subtask runs")
-
-	assert.Equal(t, "capgood/default", sels[1].Model, "the re-pick names the replacement")
-	assert.Equal(t, "SUB-1", sels[1].Subtask, "and the subtask that replacement runs")
-}
-
 // TestEmitOrchestratorModelSelectionProvenance is a focused unit test covering
 // the full provenance matrix of emitOrchestratorModelSelection: a catalog-
 // resolvable pin, an unresolvable pin falling back to the payload default,
@@ -616,51 +537,4 @@ func TestEmitOrchestratorModelSelectionProvenance(t *testing.T) {
 			assert.Equal(t, tt.wantMetTier, sels[0].MetTier, "met tier reflects an off-ladder pick")
 		})
 	}
-}
-
-// TestWalkedDownExcludesOffLadderPicksByDesign states the rule in one place,
-// over the whole source space, rather than leaving it inferable only from the
-// two recording sites that consume it.
-//
-// The name is the point: pins and the capable default are not exceptions
-// carved out of a below-bar test, they are picks the ladder never walked. Both
-// report BelowBar, so a reader who assumes the two are the same thing will
-// "simplify" this predicate into a silent stop on outcome recording for every
-// pinned and every fallback run.
-func TestWalkedDownExcludesOffLadderPicksByDesign(t *testing.T) {
-	pick := func(src registry.PickSource, met registry.Tier) registry.Pick {
-		return registry.Pick{
-			Role:          registry.RoleCoder,
-			RequestedTier: registry.TierComplex,
-			MetTier:       met,
-			Source:        src,
-			OK:            true,
-		}
-	}
-
-	tests := []struct {
-		name string
-		p    registry.Pick
-		want bool
-	}{
-		{"a ladder pick that got its rung was not walked down", pick(registry.SourceAuto, registry.TierComplex), false},
-		{"a ladder pick served a rung lower was walked down", pick(registry.SourceAuto, registry.TierSimple), true},
-		{"a ladder pick that cleared nothing was walked down", pick(registry.SourceAuto, ""), true},
-		{"a favorite at its rung was not walked down", pick(registry.SourceFavorite, registry.TierComplex), false},
-		{"a favorite served a rung lower was walked down", pick(registry.SourceFavorite, registry.TierSimple), true},
-		// The two off-ladder sources. Both report BelowBar; neither was
-		// walked down, because the ladder is not what chose them.
-		{"a pin is intent, so the selector never walked", pick(registry.SourcePinned, ""), false},
-		{"the capable default sits in no rung to be walked down from", pick(registry.SourceDefault, ""), false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, walkedDown(tt.p))
-		})
-	}
-
-	// A refusal (OK false) never reaches a recording site - there is no model
-	// to charge - but it must not read as a walk-down if one ever does.
-	assert.False(t, walkedDown(registry.Pick{RequestedTier: registry.TierComplex, Source: registry.SourceAuto}))
 }

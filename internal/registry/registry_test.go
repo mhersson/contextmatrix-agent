@@ -6,7 +6,6 @@ import (
 	"github.com/mhersson/contextmatrix-harness/llm"
 	"github.com/mhersson/contextmatrix-protocol/selection"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 // entry builds a tool-capable CatalogEntry from prices given in dollars per
@@ -87,14 +86,6 @@ func TestNewRegistryFromPartsNilRolePriorIsUnmeasured(t *testing.T) {
 	got = r.SelectByComplexity(in)
 	assert.Equal(t, "capable/default", got.Model, "with the only scored reviewer excluded the walk falls to the default")
 	assert.False(t, got.HasPrior)
-
-	// A pin is measured, not asserted: pinning the unscored model as a
-	// reviewer reports no prior and clears no tier.
-	seats := r.SelectCandidateModelsReport(SelectInput{Role: RoleReviewer, Tier: TierSimple}, 1, "only/coder")
-	require.Len(t, seats, 1)
-	assert.False(t, seats[0].Pick.HasPrior, "a nil prior must not come back as a measured 0")
-	assert.InDelta(t, 0.0, seats[0].Pick.Prior, 1e-9)
-	assert.Empty(t, seats[0].Pick.MetTier)
 
 	// The coder reading of the same model is untouched.
 	got = r.SelectByComplexity(SelectInput{Role: RoleCoder, Tier: TierSimple})

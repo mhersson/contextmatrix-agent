@@ -16,7 +16,7 @@ const sizingObservationKind = "sizing_observation"
 // sizingObs is one coder attempt's measurement.
 type sizingObs struct {
 	Phase  string
-	Solver string // solo | candidate | fix
+	Solver string // solo | fix
 	// Subtask is the unit this attempt ran on: the subtask a coder attempt
 	// implemented, or the one a pre-commit verify fix repaired. Empty for a
 	// card-scoped fix round, which addresses findings across the whole card.

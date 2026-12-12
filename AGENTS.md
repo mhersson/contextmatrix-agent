@@ -49,7 +49,7 @@ internal/config/     → koanf config; Config (harness) and ServiceConfig (serve
 internal/registry/   → adapter over contextmatrix-protocol/selection: FromSelection builds the shared selector from the run payload (candidates, priors, favorites, blacklist, per-role tier ladders, price headroom); reachability and pool logging stay agent-side
 
 # Autonomous executor - the FSM and its container lifecycle
-internal/orchestrator/ → hand-written FSM plan → execute → judge → document → review → integrate → pr_gates → done; phase persistence; git finalize
+internal/orchestrator/ → hand-written FSM plan → execute → document → review → integrate → pr_gates → done; phase persistence; git finalize
 internal/modelexec/   → the model executors behind orchestrator.Executor: Harness forwards to harness.Run / SpawnSubagents over the run's LLM client; Claude runs contextmatrix-vendorkit's `claudecode.Run` (the `claude` binary on the operator's subscription; worker images install 2.1.322, the release vendorkit tested), selected for `claude_code` runs
 internal/mob/          → A2A mob-session engine: seats, moderator, loopback JSON-RPC server, transcripts - discussions for plan/review/execute checkpoints
 internal/verifyexec/   → verify-command probing + bounded exec; used by cli run and the orchestrator verify gate
@@ -206,7 +206,7 @@ file only - never via flags or committed YAML.
 Summaries only - full detail lives in the reference documents above.
 
 1. **Orchestrator phases.**
-   `plan → execute → judge → document → review → integrate → pr_gates → done`.
+   `plan → execute → document → review → integrate → pr_gates → done`.
    The current phase is persisted to the card via MCP before each phase;
    persisted phase + an incrementally pushed branch give crash-resume.
 2. **Git workflow.** One commit per subtask; push after every subtask and every
@@ -219,9 +219,8 @@ Summaries only - full detail lives in the reference documents above.
    allowed outside the card-branch guard.
 3. **One container per top-level card.** On the harness all subagents run in-process
    on one shared workspace (in `claude_code` mode each run is a `claude` process
-   in the same container); the main solver writes sequentially, Best-of-N candidates
-   write concurrently in isolated worktrees, and review panels and mob seats
-   are read-only fan-outs.
+   in the same container); the main solver writes sequentially, and review
+   panels and mob seats are read-only fan-outs.
 4. **Review = 3 specialists** (one generic reviewer on a POC card without
    mob review) behind a spec/test gate, looping to the
    `review_attempts` cap (default 3, range 1-6). The synthesis verdict is
@@ -262,9 +261,9 @@ Summaries only - full detail lives in the reference documents above.
     body), and `unreachable_criteria` (review verifies each claim and exempts
     VERIFIED ones from the verdict).
 14. **Repo grounding.** The workspace root's `AGENTS.md`/`CLAUDE.md` is
-    injected verbatim into the model-driven phases (all but the Best-of-N
-    judge and the integrate PR-body call); nested instruction files are
-    enumerated as paths only, never embedded.
+    injected verbatim into the model-driven phases (all but the integrate
+    PR-body call); nested instruction files are enumerated as paths only,
+    never embedded.
 15. **POC projects.** `TriggerPayload.POC` → `CM_POC` → `Config.POC`, read
     once per run. Every POC card asks for main-behaviour tests only; without
     mob review it also gets one generic reviewer, blockers-only fix requests

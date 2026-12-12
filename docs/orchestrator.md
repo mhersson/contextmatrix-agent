@@ -8,17 +8,15 @@ clone/claim/finalize lifecycle around it.
 
 ## Phases
 
-`plan → execute → judge → document → review → integrate → pr_gates → done`, in
-`phaseOrder`. `judge` picks the Best-of-N winner and is a no-op for normal
-single-solver runs. `pr_gates` holds a gated card in review until the PR's
+`plan → execute → document → review → integrate → pr_gates → done`, in
+`phaseOrder`. `pr_gates` holds a gated card in review until the PR's
 Copilot review is addressed and/or CI is green - full behavior in
 [`pr-gates.md`](pr-gates.md).
 
 The current phase is persisted to the card via MCP before each phase,
 orthogonal to board state. Persisted phase plus an incrementally pushed branch
 give crash-resume: a fresh container re-clones and re-enters at the stored
-phase. A run parked at `judge` re-enters at `execute`, since judge state is
-container-local. CM launches a card only from `todo`, so a run that re-enters
+phase. CM launches a card only from `todo`, so a run that re-enters
 at `integrate` or `pr_gates` with the card outside `review` first moves it back
 there with `start_review`; on the default board only `review` may move to
 `done`.
@@ -82,8 +80,7 @@ bytes runs on `cm/<card-id>-<KEY>` instead, for example
 a branch to an issue only on an uppercase key; any other source or key keeps the
 plain name. The name derives only from the immutable card ID and source, so
 every run of a card, resumed or not, uses the same branch. The worker cuts it
-after reading the card context, and the FSM never re-derives it. Best-of-N
-candidates branch as `<card branch>-cK` and are never pushed.
+after reading the card context, and the FSM never re-derives it.
 
 A playbook run arrives with `CM_CREATE_BASE_BRANCH=true`. When its base branch
 is missing on the remote, the worker clones `CM_BASE_BRANCH_FROM` (or the
@@ -97,9 +94,8 @@ before and never moved.
 
 All subagents - subtask workers and reviewers - run inside that one container on
 one shared workspace (in-process in endpoint mode, each as a `claude` process in
-claude_code mode). The main solver writes sequentially, Best-of-N candidates
-write concurrently in isolated worktrees, and review panels and mob seats are
-read-only fan-outs.
+claude_code mode). The main solver writes sequentially, and review panels and
+mob seats are read-only fan-outs.
 
 The container's output is the serve-side idle watchdog's proof of life. While
 a model turn streams text or reasoning, the run emits a `model_progress` event
@@ -332,7 +328,7 @@ it started with, and the next run of any card picks up a change.
 A card in a project flagged as a proof of concept runs with `Config.POC` set.
 The flag lowers the review and test bar and nothing else: models and tiers,
 the budget, turn limits, the review attempts cap, the verify gates, the
-document phase, Best-of-N, mob checkpoints and `pr_gates` run as on any card.
+document phase, mob checkpoints and `pr_gates` run as on any card.
 A POC card still has to work: the verify gate still gates every round.
 
 A POC card without mob review (`pocReview`: `Config.POC` set and
@@ -373,11 +369,11 @@ card that reaches review again is re-reviewed rather than adopting the POC
 verdict. A card already past review resumes where it stopped.
 
 Every POC card, mob review or not, narrows what tests are asked for
-(`pocTestScope`): the planner, the plan moderator and the subtask coder
-(Best-of-N candidates included) are told to test the main behaviour the card
-names and add no edge-case, error-path or coverage tests an acceptance
-criterion does not require, overriding any task skill's push for more. Fix
-rounds address their findings as written.
+(`pocTestScope`): the planner, the plan moderator and the subtask coder are
+told to test the main behaviour the card names and add no edge-case,
+error-path or coverage tests an acceptance criterion does not require,
+overriding any task skill's push for more. Fix rounds address their findings
+as written.
 
 ## Context bounds
 
@@ -499,10 +495,9 @@ Lost in this mode:
 
 Claude Code mode enforces no card budget, since the subscription is not billed
 per token. `CMX_MAX_CARD_COST` sets no ceiling: no run gets a
-`--max-budget-usd` cap, a Best-of-N card runs its configured N candidates, and
-mob discussions and the review specialists draw on no budget share. The usage
-limit (below), each phase's turn cap and the container timeout bound a run
-instead.
+`--max-budget-usd` cap, and mob discussions and the review specialists draw on
+no budget share. The usage limit (below), each phase's turn cap and the
+container timeout bound a run instead.
 
 ### Mob sessions
 
@@ -584,7 +579,7 @@ the move failed, the state the card stayed in. A review round can park this way
 after the card entered review, which the default board refuses to move straight
 to `blocked`, so a card in review goes by way of `in_progress`; when the board
 refuses `blocked` from there too, the card returns to `review`. This is an
-environmental park, not a model failure - no outcome/blacklist reporting.
+environmental park, not a model failure - no blacklist reporting.
 
 Every code-resolved outcome - a command, the unverified skip, or the park - is
 also upserted as a `## Verify Command` section on the card body, so the card
@@ -736,7 +731,7 @@ files (`discoverGrounding`), formats a `REPO GROUNDING` block once
 model-driven phases - plan, diagnose, brainstorm, coder, fix, specialist,
 synthesis, document, the checkpoint discussions, Copilot triage and
 verify-propose - inject the cached block; there is no per-phase re-scan. The
-Best-of-N judge and the integrate PR-body call do not.
+integrate PR-body call does not.
 
 Two tiers, so a committed third-party tree can never masquerade as the repo's
 own rules:

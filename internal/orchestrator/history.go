@@ -499,7 +499,7 @@ var agentSectionHeadings = []string{
 	"Plan",
 	"Discussion",
 	"Execute Discussions",
-	"Best-of-N Report",
+	"Best-of-N Report", // written by older versions; old card bodies still carry it
 	"Verify Command",
 	"Review Approval",
 	"Review Parked",

@@ -97,3 +97,21 @@ func (l *Ledger) Spent() float64 {
 
 	return l.effectiveLocked()
 }
+
+// effectiveCeiling adds the mob session discussion term to the run's budget
+// ceiling (BudgetFactor x MaxCardCost - discussions are read-only talk, far
+// cheaper than implementations). Deterministic from the card fields, so
+// resumes recompute it. With mob off it is MaxCardCost.
+func effectiveCeiling(cfg Config) float64 {
+	if cfg.MaxCardCost <= 0 {
+		return cfg.MaxCardCost
+	}
+
+	base := cfg.MaxCardCost
+
+	if cfg.Mob.enabled() {
+		base += cfg.MaxCardCost * cfg.Mob.BudgetFactor
+	}
+
+	return base
+}

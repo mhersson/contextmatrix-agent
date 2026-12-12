@@ -287,11 +287,6 @@ func specFromEnv() (worker.RunSpec, error) {
 		return worker.RunSpec{}, err
 	}
 
-	bestOfN, err := envInt("CM_BEST_OF_N", 0)
-	if err != nil {
-		return worker.RunSpec{}, err
-	}
-
 	mobParticipants, err := envInt("CM_MOB_PARTICIPANTS", 0)
 	if err != nil {
 		return worker.RunSpec{}, err
@@ -411,7 +406,6 @@ func specFromEnv() (worker.RunSpec, error) {
 		Interactive:               os.Getenv("CM_INTERACTIVE") == "true",
 		MaxCapability:             os.Getenv("CM_MAX_CAPABILITY") == "true",
 		POC:                       os.Getenv("CM_POC") == "true",
-		BestOfN:                   bestOfN,
 		Attempt:                   attemptOrdinal,
 		Mob:                       mobSpec,
 		BashTimeoutMax:            bashTimeoutMax,

@@ -2340,50 +2340,19 @@ func TestBuildLaunchSpec_POCEnv(t *testing.T) {
 	})
 }
 
-// TestBuildLaunchSpec_BestOfN pins the CM_BEST_OF_N env emission and pids-limit
-// scaling: BestOfN > 1 emits the env var and multiplies PidsLimit by N;
-// BestOfN <= 1 (the default) emits nothing and leaves PidsLimit unchanged. The
-// memory limit is intentionally left alone here - candidate verifies run
-// serially in the judge phase.
-func TestBuildLaunchSpec_BestOfN(t *testing.T) {
-	newServerWithPids := func(pids int64) *Server {
-		return NewServer(Config{
-			APIKey:    "k",
-			Executor:  &fakeExecutor{},
-			Tracker:   executor.NewTracker(1),
-			LaunchEnv: LaunchEnv{BaseImage: "img", MCPURL: "http://mcp", PidsLimit: pids},
-		})
-	}
-
-	t.Run("emits env and scales pids when greater than 1", func(t *testing.T) {
-		s := newServerWithPids(128)
-
-		spec := s.buildLaunchSpec(protocol.TriggerPayload{CardID: "C1", Project: "p", BestOfN: 3}, "corr", "")
-
-		assert.Contains(t, spec.Env, "CM_BEST_OF_N=3")
-		assert.Equal(t, int64(384), spec.PidsLimit, "pids limit must scale by N")
+// TestBuildLaunchSpec_PassesThePidsLimit: the serve config's per-container
+// pids cap reaches the launch spec unchanged.
+func TestBuildLaunchSpec_PassesThePidsLimit(t *testing.T) {
+	s := NewServer(Config{
+		APIKey:    "k",
+		Executor:  &fakeExecutor{},
+		Tracker:   executor.NewTracker(1),
+		LaunchEnv: LaunchEnv{BaseImage: "img", MCPURL: "http://mcp", PidsLimit: 128},
 	})
 
-	t.Run("omits env and leaves pids unchanged when zero", func(t *testing.T) {
-		s := newServerWithPids(128)
+	spec := s.buildLaunchSpec(protocol.TriggerPayload{CardID: "C1", Project: "p"}, "corr", "")
 
-		spec := s.buildLaunchSpec(protocol.TriggerPayload{CardID: "C1", Project: "p", BestOfN: 0}, "corr", "")
-
-		for _, e := range spec.Env {
-			assert.NotContains(t, e, "CM_BEST_OF_N", "BestOfN 0 must not emit the env var")
-		}
-
-		assert.Equal(t, int64(128), spec.PidsLimit)
-	})
-
-	t.Run("does not scale an unset (zero) pids limit", func(t *testing.T) {
-		s := newServerWithPids(0)
-
-		spec := s.buildLaunchSpec(protocol.TriggerPayload{CardID: "C1", Project: "p", BestOfN: 3}, "corr", "")
-
-		assert.Contains(t, spec.Env, "CM_BEST_OF_N=3")
-		assert.Equal(t, int64(0), spec.PidsLimit, "an unset pids limit (uncapped) must stay unset")
-	})
+	assert.Equal(t, int64(128), spec.PidsLimit)
 }
 
 // ---- CM-provisioned credentials -----------------------------------------------
@@ -2892,9 +2861,9 @@ func TestTrigger_RejectsAndReportsFailedWhenNoCredentialSourceAtAll(t *testing.T
 	assert.Empty(t, h.exec.launchedSpecs(), "no container launch when the payload provisions nothing")
 }
 
-// TestBuildLaunchSpec_Mob pins the CM_MOB_* env emission, mirroring the
-// Best-of-N pattern: scalar knobs ride plain env; guest specs (bearer tokens
-// inside) never do - they travel only via the per-run secrets file.
+// TestBuildLaunchSpec_Mob pins the CM_MOB_* env emission: scalar knobs ride
+// plain env; guest specs (bearer tokens inside) never do - they travel only via
+// the per-run secrets file.
 func TestBuildLaunchSpec_Mob(t *testing.T) {
 	newServer := func() *Server {
 		return NewServer(Config{

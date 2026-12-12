@@ -59,7 +59,7 @@ the admin page.
 
 ## Vendor diversity on multi-seat picks
 
-Review panels, mob discussions, and Best-of-N add a soft vendor-diversity
+Review panels and mob discussions add a soft vendor-diversity
 preference: each seat first considers only vendors not yet seated, with the
 price band re-anchored on that subset - so a diverse seat may cost more than
 the vendor-blind pick. When no unseated-vendor candidate qualifies, the seat
@@ -123,8 +123,8 @@ seats already seated. Exactly one pool line per pick; a pin or an off-ladder
 capable-default pick consulted no rung and produces no pool line.
 
 The line is emitted alongside every pick that went through the rung ladder:
-coder, fix coder, judge, mob discussion seats, mob moderator, plan and review
-decision floors, review panel seats, Best-of-N candidates, and verify-propose.
+coder, fix coder, mob discussion seats, mob moderator, plan and review decision
+floors, review panel seats, and verify-propose.
 The one ladder consult whose pool is not logged is the decision floor's
 below-bar proposal: the operator's configured model keeps the seat, so logging
 the discarded proposal's pool beside its pick line would misattribute the pool

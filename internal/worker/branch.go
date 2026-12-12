@@ -7,8 +7,8 @@ import (
 	"github.com/mhersson/contextmatrix-agent/internal/cmclient"
 )
 
-// cardBranchPrefix is the namespace every card branch lives in; the push and
-// delete guards refuse to rewrite or delete anything outside it.
+// cardBranchPrefix is the namespace every card branch lives in; the force-push
+// guard refuses to rewrite anything outside it.
 const cardBranchPrefix = "cm/"
 
 // jiraSourceSystem is the source system CM's Jira import records on a card.
