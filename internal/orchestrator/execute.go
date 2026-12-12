@@ -632,7 +632,7 @@ func (o *run) runCoderWith(ctx context.Context, sc *solverCtx, sub subtaskRef, p
 		d.logCard(ctx, "coder model %s selected for subtask %q (bar=%s, turns=%s)",
 			model, sub.Title, sub.Sizing.Bar, budgetLabel(sub.Sizing.Budget))
 
-		res, dur, err := o.runModelCoder(ctx, sc.scope(), sc.tools, prompt, model, coderWrapUpMessage, sub.Sizing.Budget)
+		res, dur, err := o.runModelCoder(ctx, sc.scope(), sc.tools, prompt, model, "", coderWrapUpMessage, sub.Sizing.Budget)
 
 		// Record the resolved coder slug so the review panel excludes it: a capable
 		// model must not review its own code. This runs BEFORE the incapable check

@@ -189,7 +189,7 @@ func TestRunModelSignalsProgressDuringReasoningTurn(t *testing.T) {
 	o.progress.now = clock.now
 	client.clock = clock
 
-	_, _, err := o.runModel(context.Background(), d.ReadTools, "think hard", "default/model")
+	_, _, err := o.runModel(context.Background(), d.ReadTools, "think hard", "default/model", "")
 	require.NoError(t, err)
 
 	assert.Len(t, progressLines(t, client.midTurn), 3,

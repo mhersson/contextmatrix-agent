@@ -127,15 +127,15 @@ func ReasoningRaw(effort string) json.RawMessage {
 // normalizes a context_limit/incapable result, or a final reply cut at the token
 // limit at the context hard stop, into a typed error. The returned duration is
 // the wall time of the harness step, threaded to spendAndReport.
-func (o *run) runModel(ctx context.Context, reg *tools.Registry, prompt, model string) (harness.Result, time.Duration, error) {
-	return o.runModelCfg(ctx, o.mainScope(), reg, prompt, model, o.harnessConfig(model))
+func (o *run) runModel(ctx context.Context, reg *tools.Registry, prompt, model, effort string) (harness.Result, time.Duration, error) {
+	return o.runModelCfg(ctx, o.mainScope(), reg, prompt, model, effort, o.harnessConfig(model))
 }
 
 // runModelCfg is the phase-run choke point wrapping execRun. It times the
 // call and returns the wall-clock duration alongside the result so every caller
 // can report it to CM by return value - never via a shared field on run, which
 // a concurrent caller would race on.
-func (o *run) runModelCfg(ctx context.Context, scope runScope, reg *tools.Registry, prompt, model string, cfg harness.Config) (harness.Result, time.Duration, error) {
+func (o *run) runModelCfg(ctx context.Context, scope runScope, reg *tools.Registry, prompt, model, effort string, cfg harness.Config) (harness.Result, time.Duration, error) {
 	client := &lastReplyClient{LLM: o.d.Client}
 
 	start := time.Now()
@@ -146,6 +146,7 @@ func (o *run) runModelCfg(ctx context.Context, scope runScope, reg *tools.Regist
 		Task:     prompt,
 		Config:   cfg,
 		Dir:      scope.dir,
+		Effort:   effort,
 	})
 	dur := time.Since(start)
 
@@ -365,13 +366,13 @@ func copilotTriageTurnCap(base int) int {
 // replaced by the synthesis phase cap and the emit-now wrap-up nudge, so an
 // over-investigating synthesizer is steered into emitting its verdict instead
 // of dying at the cap with the verdict unwritten.
-func (o *run) runModelSynthesis(ctx context.Context, reg *tools.Registry, prompt, model string) (harness.Result, time.Duration, error) {
+func (o *run) runModelSynthesis(ctx context.Context, reg *tools.Registry, prompt, model, effort string) (harness.Result, time.Duration, error) {
 	cfg := o.harnessConfig(model)
 	cfg.WrapUpTurns = synthesisWrapUpTurns
 	cfg.WrapUpMessage = synthesisWrapUpMessage
 	cfg.MaxTurns = synthesisTurnCap(cfg.MaxTurns)
 
-	return o.runModelCfg(ctx, o.mainScope(), reg, prompt, model, cfg)
+	return o.runModelCfg(ctx, o.mainScope(), reg, prompt, model, effort, cfg)
 }
 
 // coderBatchNudgeTurns arms the harness batching nudge for the coder family:
@@ -385,12 +386,12 @@ const coderBatchNudgeTurns = 3
 // wrapUpTurns turns remain before the cap, the harness injects msg once as a
 // fresh user message. Used by the document run; the coder and fix runs use
 // runModelCoder, which layers a laddered turn budget on the same nudge.
-func (o *run) runModelWrapUp(ctx context.Context, reg *tools.Registry, prompt, model, msg string) (harness.Result, time.Duration, error) {
+func (o *run) runModelWrapUp(ctx context.Context, reg *tools.Registry, prompt, model, effort, msg string) (harness.Result, time.Duration, error) {
 	cfg := o.harnessConfig(model)
 	cfg.WrapUpTurns = wrapUpTurns
 	cfg.WrapUpMessage = msg
 
-	return o.runModelCfg(ctx, o.mainScope(), reg, prompt, model, cfg)
+	return o.runModelCfg(ctx, o.mainScope(), reg, prompt, model, effort, cfg)
 }
 
 // runModelCoder is runModelWrapUp with a laddered turn budget and the batching
@@ -409,7 +410,7 @@ func (o *run) runModelWrapUp(ctx context.Context, reg *tools.Registry, prompt, m
 // Used by the execute-phase coder and the review-phase fix run - both laddered
 // coder work. document.go keeps runModelWrapUp: its work carries no sizing and
 // is not read-heavy.
-func (o *run) runModelCoder(ctx context.Context, scope runScope, reg *tools.Registry, prompt, model string,
+func (o *run) runModelCoder(ctx context.Context, scope runScope, reg *tools.Registry, prompt, model, effort string,
 	msg func(int) string, budget int,
 ) (harness.Result, time.Duration, error) {
 	cfg := o.harnessConfig(model)
@@ -425,7 +426,7 @@ func (o *run) runModelCoder(ctx context.Context, scope runScope, reg *tools.Regi
 	// mode). This is the first net; the verify-gated salvage remains the second.
 	cfg.GraceTurn = true
 
-	return o.runModelCfg(ctx, scope, reg, prompt, model, cfg)
+	return o.runModelCfg(ctx, scope, reg, prompt, model, effort, cfg)
 }
 
 // runModelPlan is the planner's model call. Unlike the coder phases, the planner
@@ -435,14 +436,14 @@ func (o *run) runModelCoder(ctx context.Context, scope runScope, reg *tools.Regi
 // Both the first attempt and the repair turn get a bounded budget
 // (planTurnCap): the repair is tighter still, because the model already had a
 // full exploration pass and must re-emit a valid plan, not start over.
-func (o *run) runModelPlan(ctx context.Context, reg *tools.Registry, prompt, model string, images []llm.ImageURL, repair bool) (harness.Result, time.Duration, error) {
+func (o *run) runModelPlan(ctx context.Context, reg *tools.Registry, prompt, model, effort string, images []llm.ImageURL, repair bool) (harness.Result, time.Duration, error) {
 	cfg := o.harnessConfig(model)
 	cfg.TaskImages = images
 	cfg.WrapUpTurns = wrapUpTurns
 	cfg.WrapUpMessage = planWrapUpMessage
 	cfg.MaxTurns = planTurnCap(cfg.MaxTurns, repair)
 
-	return o.runModelCfg(ctx, o.mainScope(), reg, prompt, model, cfg)
+	return o.runModelCfg(ctx, o.mainScope(), reg, prompt, model, effort, cfg)
 }
 
 // runModelDiagnose is the diagnosis phase's model call. Like the planner it
@@ -453,14 +454,14 @@ func (o *run) runModelPlan(ctx context.Context, reg *tools.Registry, prompt, mod
 // which is read-only and registers none - exactly like the planner's
 // registry, which omits the field for the same reason. Setting it here would
 // be inert configuration, not an extra guard.
-func (o *run) runModelDiagnose(ctx context.Context, reg *tools.Registry, prompt, model string, images []llm.ImageURL) (harness.Result, time.Duration, error) {
+func (o *run) runModelDiagnose(ctx context.Context, reg *tools.Registry, prompt, model, effort string, images []llm.ImageURL) (harness.Result, time.Duration, error) {
 	cfg := o.harnessConfig(model)
 	cfg.TaskImages = images
 	cfg.WrapUpTurns = wrapUpTurns
 	cfg.WrapUpMessage = diagnoseWrapUpMessage
 	cfg.MaxTurns = diagnoseTurnCap(cfg.MaxTurns)
 
-	return o.runModelCfg(ctx, o.mainScope(), reg, prompt, model, cfg)
+	return o.runModelCfg(ctx, o.mainScope(), reg, prompt, model, effort, cfg)
 }
 
 // runModelTriage is the Copilot triage call's model wrapper: the flat base is
@@ -470,11 +471,11 @@ func (o *run) runModelDiagnose(ctx context.Context, reg *tools.Registry, prompt,
 // grace call when the registry carries a Terminal tool (see the harness's
 // graceFinish), and the triage runs on d.ReadTools, which is read-only and
 // registers none - the same reason runModelDiagnose omits it.
-func (o *run) runModelTriage(ctx context.Context, reg *tools.Registry, prompt, model string) (harness.Result, time.Duration, error) {
+func (o *run) runModelTriage(ctx context.Context, reg *tools.Registry, prompt, model, effort string) (harness.Result, time.Duration, error) {
 	cfg := o.harnessConfig(model)
 	cfg.WrapUpTurns = wrapUpTurns
 	cfg.WrapUpMessage = copilotTriageWrapUpMessage
 	cfg.MaxTurns = copilotTriageTurnCap(cfg.MaxTurns)
 
-	return o.runModelCfg(ctx, o.mainScope(), reg, prompt, model, cfg)
+	return o.runModelCfg(ctx, o.mainScope(), reg, prompt, model, effort, cfg)
 }

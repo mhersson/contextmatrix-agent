@@ -1229,7 +1229,7 @@ func (o *run) triageCopilot(
 	task := fmt.Sprintf(copilotTriagePrompt, o.grounding, o.tc.Title, o.taskDescription,
 		copilotReviewSummary(review), formatCopilotComments(comments))
 
-	res, dur, err := o.runModelTriage(ctx, d.ReadTools, task, model)
+	res, dur, err := o.runModelTriage(ctx, d.ReadTools, task, model, "")
 
 	o.spendAndReport(ctx, o.ledger, cfg.CardID, "pr_gates: report Copilot triage usage failed",
 		res, model, "main", dur)

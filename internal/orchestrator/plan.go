@@ -675,7 +675,7 @@ func (o *run) runDiagnose(ctx context.Context, model func(context.Context) strin
 
 	slug := model(ctx)
 
-	res, dur, err := o.runModelDiagnose(ctx, d.ReadTools, task, slug, o.taskImages)
+	res, dur, err := o.runModelDiagnose(ctx, d.ReadTools, task, slug, "", o.taskImages)
 
 	o.spendAndReport(ctx, o.ledger, cfg.CardID, "plan: report diagnose usage failed", res, slug, "main", dur)
 
@@ -767,7 +767,7 @@ func (o *run) draftPlan(ctx context.Context, model func(context.Context) string,
 
 		slug := model(ctx)
 
-		res, dur, err := o.runModelPlan(ctx, reg, task, slug, o.taskImages, attempt > 0)
+		res, dur, err := o.runModelPlan(ctx, reg, task, slug, "", o.taskImages, attempt > 0)
 
 		o.spendAndReport(ctx, o.ledger, cfg.CardID, "plan: report usage failed", res, slug, "main", dur)
 
@@ -834,7 +834,7 @@ func (o *run) reviseTestSplit(
 		o.pocTestScope("\n- "), o.tc.Title, o.plannerDescription(), diagBlock, dsnBlock, resume, fbBlock,
 		testSplitRevisionBlock(title, prev))
 
-	res, dur, err := o.runModelPlan(ctx, reg, task, model, o.taskImages, true)
+	res, dur, err := o.runModelPlan(ctx, reg, task, model, "", o.taskImages, true)
 
 	o.spendAndReport(ctx, o.ledger, cfg.CardID, "plan: report usage failed", res, model, "main", dur)
 

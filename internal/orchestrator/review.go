@@ -1838,7 +1838,7 @@ func (o *run) synthesisModel(ctx context.Context) string {
 
 // synthesisRun runs one synthesis call on model and accounts for its spend.
 func (o *run) synthesisRun(ctx context.Context, task, model string) (harness.Result, error) {
-	res, dur, err := o.runModelSynthesis(ctx, o.d.ReadTools, task, model)
+	res, dur, err := o.runModelSynthesis(ctx, o.d.ReadTools, task, model, "")
 
 	o.spendAndReport(ctx, o.ledger, o.d.Cfg.CardID, "review: report synthesis usage failed", res, model, "main", dur)
 
@@ -1957,7 +1957,7 @@ func (o *run) runFixModel(ctx context.Context, prompt string, req fixRequest) (s
 				fs.Bar, model, priorClause(p))
 		}
 
-		res, dur, err := o.runModelCoder(ctx, o.mainScope(), d.WriteTools, prompt, model, fixWrapUpMessage, fs.Budget)
+		res, dur, err := o.runModelCoder(ctx, o.mainScope(), d.WriteTools, prompt, model, "", fixWrapUpMessage, fs.Budget)
 
 		o.spendAndReport(ctx, o.ledger, cfg.CardID, "review: report fix usage failed", res, model, "main", dur)
 

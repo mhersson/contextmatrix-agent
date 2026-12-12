@@ -115,7 +115,7 @@ func TestMaxCostStopParksOnTheBudget(t *testing.T) {
 	o := execTestRun(true, rec)
 	o.ledger = NewLedger(1, 0)
 
-	_, _, err := o.runModel(t.Context(), nil, "t", "m")
+	_, _, err := o.runModel(t.Context(), nil, "t", "m", "")
 	be, ok := errors.AsType[*BudgetExceededError](err)
 	require.True(t, ok, "err=%v", err)
 	assert.InDelta(t, 1.0, be.Spent, 1e-9)
@@ -127,11 +127,61 @@ func TestMaxCostStopNamesTheScopeLedger(t *testing.T) {
 	o := execTestRun(true, rec)
 	o.ledger = NewLedger(10, 9.5)
 
-	_, _, err := o.runModelCfg(t.Context(), runScope{ledger: NewLedger(5, 0)}, nil, "t", "m", harness.Config{})
+	_, _, err := o.runModelCfg(t.Context(), runScope{ledger: NewLedger(5, 0)}, nil, "t", "m", "", harness.Config{})
 	be, ok := errors.AsType[*BudgetExceededError](err)
 	require.True(t, ok, "err=%v", err)
 	assert.InDelta(t, 0.5, be.Spent, 1e-9)
 	assert.InDelta(t, 5.0, be.Max, 1e-9)
+}
+
+func TestRunModelVariantsCarryTheEffort(t *testing.T) {
+	type runFunc = func(o *run, effort string) (harness.Result, time.Duration, error)
+
+	ctx := t.Context()
+	msg := func(int) string { return "" }
+	tests := []struct {
+		name string
+		call runFunc
+	}{
+		{"runModel", func(o *run, e string) (harness.Result, time.Duration, error) {
+			return o.runModel(ctx, nil, "t", "m", e)
+		}},
+		{"runModelCfg", func(o *run, e string) (harness.Result, time.Duration, error) {
+			return o.runModelCfg(ctx, o.mainScope(), nil, "t", "m", e, harness.Config{})
+		}},
+		{"runModelSynthesis", func(o *run, e string) (harness.Result, time.Duration, error) {
+			return o.runModelSynthesis(ctx, nil, "t", "m", e)
+		}},
+		{"runModelWrapUp", func(o *run, e string) (harness.Result, time.Duration, error) {
+			return o.runModelWrapUp(ctx, nil, "t", "m", e, "wrap")
+		}},
+		{"runModelCoder", func(o *run, e string) (harness.Result, time.Duration, error) {
+			return o.runModelCoder(ctx, o.mainScope(), nil, "t", "m", e, msg, 0)
+		}},
+		{"runModelPlan", func(o *run, e string) (harness.Result, time.Duration, error) {
+			return o.runModelPlan(ctx, nil, "t", "m", e, nil, false)
+		}},
+		{"runModelDiagnose", func(o *run, e string) (harness.Result, time.Duration, error) {
+			return o.runModelDiagnose(ctx, nil, "t", "m", e, nil)
+		}},
+		{"runModelTriage", func(o *run, e string) (harness.Result, time.Duration, error) {
+			return o.runModelTriage(ctx, nil, "t", "m", e)
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, effort := range []string{"high", "low"} {
+				rec := &recordingExec{}
+				o := execTestRun(true, rec)
+
+				_, _, err := tt.call(o, effort)
+				require.NoError(t, err)
+				require.Len(t, rec.runs, 1)
+				assert.Equal(t, effort, rec.runs[0].Effort)
+			}
+		})
+	}
 }
 
 func TestClaudeCodeRunsKeepNoCardCeiling(t *testing.T) {

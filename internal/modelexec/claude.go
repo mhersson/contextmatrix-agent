@@ -26,7 +26,7 @@ type ClaudeConfig struct {
 	// plus the passthrough variables and the bash timeout mapping (see ClaudeEnv). A nil Env leaves the child
 	// without PATH, so production always passes ClaudeEnv(...).
 	Env    []string
-	Effort string // the claude_code endpoint's effort; NewClaude passes it through claudecode.NormalizeEffort
+	Effort string // the claude_code endpoint's effort, for runs whose request sets none or a level Claude Code rejects; NewClaude passes it through claudecode.NormalizeEffort
 	// Home is Spec.Home of every run; "" = os.UserHomeDir(). It is the worker
 	// user's real HOME, not a temp dir: the commands the Bash tool runs inherit
 	// it, and a temp HOME would hide git's global config (credential helper),
@@ -170,7 +170,7 @@ func (c *Claude) Run(ctx context.Context, req orchestrator.RunRequest) (harness.
 		Tools:              bridged,
 		MaxTurns:           req.Config.MaxTurns,
 		MaxBudgetUSD:       req.Config.MaxCostUSD,
-		Effort:             c.effort,
+		Effort:             c.runEffort(req.Effort),
 		SessionID:          req.SessionID,
 		Resume:             req.Resume,
 		Emitter:            req.Emit,
@@ -191,6 +191,20 @@ func (c *Claude) Run(ctx context.Context, req orchestrator.RunRequest) (harness.
 	}
 
 	return res, nil
+}
+
+// runEffort is the request's effort when Claude Code accepts it, else the
+// executor's own.
+func (c *Claude) runEffort(e string) string {
+	if n := claudecode.NormalizeEffort(e); n != "" {
+		return n
+	}
+
+	if strings.TrimSpace(e) != "" {
+		slog.Warn("claude executor: run effort not accepted by Claude Code, using the configured one", "effort", e, "using", c.effort)
+	}
+
+	return c.effort
 }
 
 // wrapBridged redacts and caps the output of every bridged tool: the bridge
@@ -293,6 +307,7 @@ func (c *Claude) SpawnSubagents(ctx context.Context, req orchestrator.FanoutRequ
 				Emit:     req.Emit,
 				Task:     spec.Prompt,
 				Dir:      req.Root,
+				Effort:   req.Effort,
 				Config: harness.Config{
 					Model:              model,
 					MaxTurns:           spec.MaxTurns,

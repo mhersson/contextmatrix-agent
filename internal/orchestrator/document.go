@@ -56,7 +56,7 @@ func runDocument(ctx context.Context, o *run) error {
 	task := fmt.Sprintf(documentPrompt, o.skillEngage(), o.grounding, cfg.Workspace,
 		o.tc.Title, o.taskDescription, o.planOverview(), diff, o.verifyDocContext())
 
-	res, dur, err := o.runModelWrapUp(ctx, d.WriteTools, task, model, documentWrapUpMessage)
+	res, dur, err := o.runModelWrapUp(ctx, d.WriteTools, task, model, "", documentWrapUpMessage)
 
 	o.spendAndReport(ctx, o.ledger, cfg.CardID, "document: report usage failed", res, model, "main", dur)
 

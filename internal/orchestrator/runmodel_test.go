@@ -152,7 +152,7 @@ func TestRunModelNormalizesContextLimit(t *testing.T) {
 
 			o := newRun(t.Context(), d, ops.taskContext)
 
-			res, _, err := o.runModel(context.Background(), d.ReadTools, "do the thing", "default/model")
+			res, _, err := o.runModel(context.Background(), d.ReadTools, "do the thing", "default/model", "")
 
 			if tt.wantTrip {
 				require.Error(t, err, "context_limit must surface as an error")
@@ -237,7 +237,7 @@ func TestRunModelParksACutFinalReplyAtTheHardStop(t *testing.T) {
 			d.Cfg.Compaction = tt.compaction
 			o := newRun(t.Context(), d, ops.taskContext)
 
-			res, _, err := o.runModel(context.Background(), d.ReadTools, "do the thing", "default/model")
+			res, _, err := o.runModel(context.Background(), d.ReadTools, "do the thing", "default/model", "")
 
 			if !tt.wantPark {
 				require.NoError(t, err)
@@ -285,7 +285,7 @@ func TestRunModelNormalizesIncapable(t *testing.T) {
 
 	o := newRun(t.Context(), d, ops.taskContext)
 
-	res, _, err := o.runModel(context.Background(), d.ReadTools, "do the thing", "default/model")
+	res, _, err := o.runModel(context.Background(), d.ReadTools, "do the thing", "default/model", "")
 
 	require.Error(t, err, "incapable must surface as an error")
 
@@ -327,7 +327,7 @@ func TestRunModelNormalizesIncapableEmptyDetail(t *testing.T) {
 
 	o := newRun(t.Context(), d, ops.taskContext)
 
-	res, _, err := o.runModel(context.Background(), d.ReadTools, "do the thing", "default/model")
+	res, _, err := o.runModel(context.Background(), d.ReadTools, "do the thing", "default/model", "")
 
 	require.Error(t, err, "incapable must surface as an error")
 
@@ -357,7 +357,7 @@ func TestRunModelNormalizesMaxTurns(t *testing.T) {
 
 	o := newRun(t.Context(), d, ops.taskContext)
 
-	res, _, err := o.runModel(context.Background(), d.ReadTools, "do the thing", "default/model")
+	res, _, err := o.runModel(context.Background(), d.ReadTools, "do the thing", "default/model", "")
 
 	require.Error(t, err, "max_turns must surface as an error")
 
@@ -476,7 +476,7 @@ func TestRunModelPassesThroughNormalResult(t *testing.T) {
 
 	o := newRun(t.Context(), d, ops.taskContext)
 
-	res, _, err := o.runModel(context.Background(), d.ReadTools, "do the thing", "default/model")
+	res, _, err := o.runModel(context.Background(), d.ReadTools, "do the thing", "default/model", "")
 	require.NoError(t, err)
 	assert.Equal(t, "all good", res.Output)
 }
@@ -620,7 +620,7 @@ func TestRunModelRunsInTheMainWorkspace(t *testing.T) {
 	d.Cfg.Workspace = "/ws/main"
 	o := newRun(t.Context(), d, cmclient.TaskContext{})
 
-	_, _, err := o.runModel(t.Context(), d.ReadTools, "task", "m/1")
+	_, _, err := o.runModel(t.Context(), d.ReadTools, "task", "m/1", "")
 	require.NoError(t, err)
 	require.Len(t, rec.runs, 1)
 
@@ -641,7 +641,7 @@ func TestRunModelCoderRunsInTheGivenScope(t *testing.T) {
 	d.Cfg.Workspace = "/ws/main"
 	o := newRun(t.Context(), d, cmclient.TaskContext{})
 
-	_, _, err := o.runModelCoder(t.Context(), runScope{dir: "/ws/c2", ledger: NewLedger(0, 0)}, d.ReadTools, "p", "m/1", coderWrapUpMessage, 0)
+	_, _, err := o.runModelCoder(t.Context(), runScope{dir: "/ws/c2", ledger: NewLedger(0, 0)}, d.ReadTools, "p", "m/1", "", coderWrapUpMessage, 0)
 	require.NoError(t, err)
 	require.Len(t, rec.runs, 1)
 	assert.Equal(t, "/ws/c2", rec.runs[0].Dir)

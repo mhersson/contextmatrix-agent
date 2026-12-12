@@ -351,7 +351,7 @@ func TestClaudeSpawnSubagentsRunsOneRunPerSpec(t *testing.T) {
 
 		return harness.Result{Completed: true, Reason: "done", Output: s.Task}, nil
 	}}
-	c := newTestClaude(t, ClaudeConfig{}, f)
+	c := newTestClaude(t, ClaudeConfig{Effort: "high"}, f)
 
 	root := t.TempDir()
 	extra := stubTool{"extra"}
@@ -365,6 +365,7 @@ func TestClaudeSpawnSubagentsRunsOneRunPerSpec(t *testing.T) {
 		},
 		Opts:    harness.SubagentOpts{DefaultModel: "anthropic/claude-sonnet-5.5", ExtraReadOnlyTools: []tools.Tool{extra}},
 		OnDelta: func(llm.Delta) {},
+		Effort:  "low",
 	}
 
 	results, err := c.SpawnSubagents(t.Context(), req)
@@ -391,6 +392,7 @@ func TestClaudeSpawnSubagentsRunsOneRunPerSpec(t *testing.T) {
 		}
 
 		assert.NotNil(t, s.OnDelta)
+		assert.Equal(t, "low", s.Effort)
 	}
 }
 
@@ -497,6 +499,37 @@ func TestClaudeRunNormalizesEffort(t *testing.T) {
 	_, err = c3.Run(t.Context(), baseReq())
 	require.NoError(t, err)
 	assert.Empty(t, f3.recorded()[0].Effort, "no effort means no --effort")
+}
+
+func TestClaudeRunTakesTheRequestEffort(t *testing.T) {
+	tests := []struct {
+		name       string
+		configured string
+		request    string
+		want       string
+	}{
+		{"a request effort overrides the executor's", "high", "low", "low"},
+		{"a request effort is normalized", "high", " Max ", "max"},
+		{"a request effort applies without a configured one", "", "low", "low"},
+		{"an empty request effort keeps the executor's", "high", "", "high"},
+		{"an invalid request effort keeps the executor's", "high", "minimal", "high"},
+		{"an invalid request effort without a configured one is the CLI default", "", "turbo", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeRunner{}
+			c := newTestClaude(t, ClaudeConfig{Effort: tt.configured}, f)
+
+			req := baseReq()
+			req.Effort = tt.request
+
+			_, err := c.Run(t.Context(), req)
+			require.NoError(t, err)
+			require.Len(t, f.recorded(), 1)
+			assert.Equal(t, tt.want, f.recorded()[0].Effort)
+		})
+	}
 }
 
 func TestCheckClaudeCode(t *testing.T) {
