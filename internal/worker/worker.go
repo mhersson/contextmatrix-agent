@@ -111,7 +111,8 @@ type RunSpec struct {
 	// secrets file only (claude_code mode); redacted from run output.
 	LLMOAuthToken string
 	// LLMEffort is the claude_code endpoint's Claude Code --effort level, read
-	// from the secrets file only; empty sends no --effort.
+	// from the secrets file only; empty leaves runs without a row effort at
+	// Claude Code's default.
 	LLMEffort string
 	GitToken  string // from /run/cm-secrets/env via the secrets source; startup value, used for redaction and to gate credential injection
 

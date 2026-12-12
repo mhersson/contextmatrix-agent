@@ -98,7 +98,7 @@ func TestMeteredClientStopsAtTheCeiling(t *testing.T) {
 }
 
 func TestMeteredClientPricesByListing(t *testing.T) {
-	sel := &protocol.SelectionContext{Candidates: []protocol.CandidateModel{
+	sel := &protocol.SelectionContext{Models: []protocol.ModelInfo{
 		{Slug: "vendor/a", PromptPricePerTok: 1e-6, CompletionPricePerTok: 2e-6},
 	}}
 	next := &fakeLLM{resp: llm.Response{Usage: llm.Usage{PromptTokens: 10000, CompletionTokens: 0}}}

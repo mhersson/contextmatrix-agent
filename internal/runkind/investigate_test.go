@@ -252,6 +252,21 @@ func clonedInvestigation(t *testing.T, spec Spec) string {
 	return ws
 }
 
+// orchestratorRow is a selection whose orchestrator row is entries, with
+// "vendor/banned" blacklisted and every entry listed at a 200000 window.
+func orchestratorRow(entries ...string) *protocol.SelectionContext {
+	sel := &protocol.SelectionContext{
+		Rows:      &protocol.ModelRows{Orchestrator: protocol.ModelRow{Models: entries}},
+		Blacklist: []string{"vendor/banned"},
+	}
+
+	for _, e := range entries {
+		sel.Models = append(sel.Models, protocol.ModelInfo{Slug: e, ContextWindow: 200000})
+	}
+
+	return sel
+}
+
 func endpointDeps(ex *fakeExecutor) modelDeps {
 	return modelDeps{executor: ex, client: &fakeLLM{}, redact: func(s string) string { return s }}
 }
@@ -279,14 +294,7 @@ func resolvedDirs(t *testing.T, dirs ...string) []string {
 func TestInvestigateUsesReadOnlyToolsAndReports(t *testing.T) {
 	in := protocol.InvestigateInput{RunID: "abc-012-x1", Card: "---\nid: ABC-012\n---\nbody\n"}
 	spec := investigateSpec(t, bareRepo(t, nil), in)
-	spec.Selection = &protocol.SelectionContext{
-		Candidates: []protocol.CandidateModel{
-			{Slug: "vendor/judge", ContextWindow: 200000, ReviewerPrior: 0.95, CoderPrior: 0.95, PromptPricePerTok: 1e-6, CompletionPricePerTok: 2e-6},
-		},
-		Models: []protocol.ModelInfo{
-			{Slug: "vendor/judge", ContextWindow: 200000, PromptPricePerTok: 1e-6, CompletionPricePerTok: 2e-6},
-		},
-	}
+	spec.Selection = orchestratorRow("vendor/banned", "vendor/judge")
 	ws := clonedInvestigation(t, spec)
 
 	ex := &fakeExecutor{res: reported(`{"diagnosis":"d","cause":"model"}`)}
@@ -327,7 +335,7 @@ func TestInvestigateUsesReadOnlyToolsAndReports(t *testing.T) {
 	assert.ElementsMatch(t, roots, glob.(tools.GlobTool).ReadRoots().Effective)
 
 	cfg := ex.req.Config
-	assert.Equal(t, "vendor/judge", cfg.Model, "the decision model over the selection")
+	assert.Equal(t, "vendor/judge", cfg.Model, "the first usable orchestrator-row entry")
 	assert.Equal(t, 80, cfg.MaxTurns)
 	assert.Equal(t, 5, cfg.WrapUpTurns)
 	assert.True(t, cfg.GraceTurn)
@@ -345,6 +353,11 @@ func TestInvestigateOnClaudeCode(t *testing.T) {
 	in := protocol.InvestigateInput{Card: "card\n"}
 	spec := investigateSpec(t, bareRepo(t, nil), in)
 	spec.LLMType = protocol.LLMEndpointTypeClaudeCode
+	spec.LLMEffort = "low"
+	spec.Selection = &protocol.SelectionContext{
+		Rows:   &protocol.ModelRows{Orchestrator: protocol.ModelRow{Models: []string{"opus"}, Effort: "max"}},
+		Models: []protocol.ModelInfo{{Slug: "opus", ContextWindow: 1000000}},
+	}
 	ws := clonedInvestigation(t, spec)
 
 	window := cmclient.SubscriptionUsage{Window: "five_hour", Utilization: 0.4}
@@ -354,10 +367,116 @@ func TestInvestigateOnClaudeCode(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, protocol.DiagnosisEnvironment, got.Cause)
 	assert.InDelta(t, spec.MaxCostUSD, ex.req.Config.MaxCostUSD, 1e-12, "on Claude Code the binary holds the ceiling")
+	assert.Equal(t, "opus", ex.req.Config.Model)
+	assert.Equal(t, 1000000, ex.req.Config.ContextWindow)
+	assert.Equal(t, "max", ex.req.Effort, "the orchestrator row's effort, over the endpoint's")
 
 	require.Len(t, usage, 1)
 	assert.Equal(t, protocol.CostBasisSubscription, usage[0].CostBasis)
 	assert.Equal(t, []protocol.SubscriptionUsage{window}, usage[0].Subscription)
+}
+
+func TestInvestigatePromptStatesTheStrongerCoderFact(t *testing.T) {
+	prompt := func(stronger *bool) string {
+		return investigatePrompt("", "/ws", "/inputs", "/run.log", protocol.InvestigateInput{StrongerCoder: stronger}, "")
+	}
+
+	yes, no := true, false
+
+	assert.NotEqual(t, prompt(&yes), prompt(&no))
+	assert.Equal(t, prompt(&no), prompt(nil), "nil reads as false")
+}
+
+func TestClaudeConfigTakesTheEndpointEffort(t *testing.T) {
+	for _, effort := range []string{"low", ""} {
+		cfg := claudeConfig(Spec{LLMOAuthToken: "tok", LLMEffort: effort})
+		assert.Equal(t, effort, cfg.Effort)
+		assert.Equal(t, "tok", cfg.OAuthToken)
+	}
+}
+
+func TestModelConfigWalksTheOrchestratorRow(t *testing.T) {
+	row := func(effort string, entries ...string) *protocol.ModelRows {
+		return &protocol.ModelRows{Orchestrator: protocol.ModelRow{Models: entries, Effort: effort}}
+	}
+	listed := func(slugs ...string) []protocol.ModelInfo {
+		out := make([]protocol.ModelInfo, len(slugs))
+		for i, s := range slugs {
+			out[i] = protocol.ModelInfo{Slug: s, ContextWindow: 1000 * (i + 1)}
+		}
+
+		return out
+	}
+
+	tests := []struct {
+		name       string
+		claudeCode bool
+		sel        *protocol.SelectionContext
+		wantModel  string
+		wantWindow int
+		wantEffort string
+	}{
+		{
+			"the first entry runs", false,
+			&protocol.SelectionContext{Rows: row("", "vendor/a", "vendor/b"), Models: listed("vendor/a", "vendor/b")},
+			"vendor/a", 1000, "",
+		},
+		{
+			"a blacklisted entry is skipped on the endpoint", false,
+			&protocol.SelectionContext{Rows: row("", "vendor/a", "vendor/b"), Models: listed("vendor/a", "vendor/b"), Blacklist: []string{"vendor/a"}},
+			"vendor/b", 2000, "",
+		},
+		{
+			"an entry the model list lacks is skipped on the endpoint", false,
+			&protocol.SelectionContext{Rows: row("", "vendor/gone", "vendor/b"), Models: listed("vendor/x", "vendor/b")},
+			"vendor/b", 2000, "",
+		},
+		{
+			"no usable entry runs the default", false,
+			&protocol.SelectionContext{Rows: row("", "vendor/a"), Models: listed("vendor/a"), Blacklist: []string{"vendor/a"}},
+			"base/model", 0, "",
+		},
+		{
+			"an empty row runs the default", false,
+			&protocol.SelectionContext{Rows: row(""), Models: listed("base/model")},
+			"base/model", 1000, "",
+		},
+		{"no selection runs the default", false, nil, "base/model", 0, ""},
+		{
+			"the endpoint takes no row effort", false,
+			&protocol.SelectionContext{Rows: row("high", "vendor/a")},
+			"vendor/a", 0, "",
+		},
+		{
+			"Claude Code takes the row's effort", true,
+			&protocol.SelectionContext{Rows: row("max", "opus"), Models: listed("opus")},
+			"opus", 1000, "max",
+		},
+		{
+			"Claude Code ignores the blacklist", true,
+			&protocol.SelectionContext{Rows: row("", "opus"), Blacklist: []string{"opus"}},
+			"opus", 0, "",
+		},
+		{
+			"Claude Code without a row effort leaves the executor's", true,
+			&protocol.SelectionContext{Rows: row("", "sonnet")},
+			"sonnet", 0, "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			spec := Spec{Model: "base/model", Selection: tt.sel}
+			if tt.claudeCode {
+				spec.LLMType = protocol.LLMEndpointTypeClaudeCode
+			}
+
+			cfg, effort := modelConfig(spec, nil, 10)
+			assert.Equal(t, tt.wantModel, cfg.Model)
+			assert.Equal(t, tt.wantWindow, cfg.ContextWindow)
+			assert.Equal(t, tt.wantEffort, effort)
+		})
+	}
 }
 
 // scriptedLLM answers each request with the next of replies, then repeats the

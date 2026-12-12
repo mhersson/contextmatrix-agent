@@ -8,9 +8,11 @@ never names a model, and there is no measured-capability gate.
 ## Rows
 
 CM also sends each run a model row per role, the order in which the operator
-wants that role's models tried. The registry reads the rows and can walk them
-(`internal/registry/rows.go`), but no seat reads a row yet: every seat still
-picks as the sections below describe.
+wants that role's models tried. The registry reads the rows and walks them
+(`internal/registry/rows.go`). The run kinds `investigate` and `analyse` are
+the first seats on a row: they run the first usable orchestrator-row entry,
+else the channel default (`internal/runkind/model.go`). Every card-run seat
+still picks as the sections below describe.
 
 ### Row inputs
 
@@ -54,12 +56,15 @@ The channel default (the payload `model`, else the serve default, else the
 compiled-in default) runs when a role's row gives no model. The registry's
 check for it (`DefaultUsable`) skips it when it is excluded in this run or
 blacklisted (endpoint only), never as not served and never for its window; no
-seat calls that check yet. The coder and reviewer seats reach the default
+seat calls that check yet. The run kinds, the only seats that walk a row so
+far, have no refusal to fall back to and run the default even when it is
+excluded or blacklisted. The coder and reviewer seats reach the default
 through the tier selector (see Fallback and pins), which also bars it when its
 window cannot hold the work.
 
 On Claude Code a row may carry an `effort` level for its role; empty leaves the
-channel's effort. It is not applied yet: no seat reads a row.
+channel's effort. The run kinds run at the orchestrator row's effort; no
+card-run seat applies a row effort yet.
 
 ### Context windows
 

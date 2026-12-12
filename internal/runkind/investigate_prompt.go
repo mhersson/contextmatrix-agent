@@ -34,7 +34,8 @@ Find why the run stopped. The diagnosis is for a human: what stopped the run,
 the log lines that show it, and why the cause you choose fits. Choose exactly
 one cause:
 - card: the card is the problem, and a fix to it lets a rerun succeed.
-- model: the card is fine; it is rerun unchanged and the agent escalates.
+- model: the card is fine; it is rerun unchanged.
+  %s
 - environment: outside the card and the agent: credentials, network, the
   worker image.
 - ecosystem: a bug in ContextMatrix or the agent, or its generic prompts.
@@ -84,7 +85,17 @@ func investigatePrompt(grounding, workspace, inputs, runLog string, in protocol.
 			"The card has no subtasks among the inputs: leave retire_subtasks empty."),
 		inputsLine(filepath.Join(inputs, "siblings"), len(in.Siblings), "the not-yet-started cards of the same playbook run",
 			"There are no sibling cards: leave forward_to empty."),
-		runLog, stopLine(in.StopCause), verifyLine(in.Verify), findingKindsText)
+		runLog, stopLine(in.StopCause), verifyLine(in.Verify), rerunLine(in.StrongerCoder), findingKindsText)
+}
+
+// rerunLine states what a model rerun runs on. StrongerCoder is position-blind,
+// so true says a stronger coder may run, not that one will; nil reads as false.
+func rerunLine(strongerCoder *bool) string {
+	if strongerCoder != nil && *strongerCoder {
+		return "A rerun may reach a later, stronger coder of the card's coder row."
+	}
+
+	return "A rerun runs the same coder; it gets more turns only when the stopped run used up its turn cap."
 }
 
 func branchLine(branch string) string {

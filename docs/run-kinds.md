@@ -260,6 +260,13 @@ It reads:
   searched with `grep`, which has no context lines and prints whole matching
   lines, at most 200. Claude Code's built-in Read pages a large file with
   offset and limit.
+- `stronger_coder` from the input, which the prompt's `model` cause states:
+  true, a rerun may reach a later, stronger coder of the card's coder row;
+  false or absent, a rerun runs the same coder and gets more turns only when
+  the stopped run used up its turn cap (`rerunLine`,
+  `internal/runkind/investigate_prompt.go`).
+  ContextMatrix cannot see which coder-row entry the card ran on, so the
+  prompt never promises a stronger coder.
 - the repository at the base branch, and the card's work branch fetched into
   `refs/remotes/origin/`: `cm/<card id in lower case>` when the remote has it,
   else the one `cm/<card id in lower case>-<Jira key>` branch (`workBranch`, `internal/runkind/model_inputs.go`).
@@ -275,14 +282,16 @@ terminal `report_investigation` tool. There is no bash, edit or write. On
 Claude Code, `read` is the built-in Read, which is not confined to those roots,
 and the others are bridged.
 
-The model is the diagnose pass's decision floor (`orchestrator.DecisionModel`):
-the reviewer pick at the complex tier from the payload's selection when it
-meets its bar, else the base model: `CM_MODEL`, else `CMX_DEFAULT_MODEL`, else
-the built-in capable default. The executor is built as a card run's is: the
-harness over the metered client on an endpoint, the `claude` binary with the
-endpoint's effort on Claude Code. The run has an 80-turn cap (`modelConfig`). On an endpoint it
-also gets a wrap-up nudge 5 turns before the cap, one grace call for the
-report, the context window from the selection and the reasoning effort knob.
+The model is the first usable entry of the payload's orchestrator row
+(`modelConfig`): on the endpoint an entry that is blacklisted, or absent from a
+non-empty model list, is skipped. With no row, or no usable entry, it is the
+channel default: `CM_MODEL`, else `CMX_DEFAULT_MODEL`, else the built-in
+capable default. The executor is built as a card run's is: the harness over
+the metered client on an endpoint, the `claude` binary on Claude Code, where
+the run takes the orchestrator row's effort, else the endpoint's. The run has
+an 80-turn cap. On an endpoint it also gets a wrap-up nudge 5 turns before the
+cap, one grace call for the report, the context window from the payload's
+model list and the reasoning effort knob.
 The output of the harness tools, bridged ones included, is masked with the
 run's secrets and capped by the tool output knob.
 
@@ -348,8 +357,7 @@ It reads:
 
 Its tools, its model and its executor are investigate's, with the terminal tool
 `report_analysis` in place of `report_investigation` and a 40-turn cap; the
-wrap-up nudge, grace call, context window and output masking are the same. The
-model is the decision model (`orchestrator.DecisionModel`).
+wrap-up nudge, grace call, context window and output masking are the same.
 
 The result is `report_analysis`'s arguments, a `protocol.AnalyseResult`: the
 friction `findings`, which are `[]` when the run shows none. The tool refuses
@@ -428,7 +436,7 @@ A model run kind has no MCP key, so it cannot report usage to the card.
 wrapped (`meteredClient`, `internal/runkind/spend.go`) and checks the ceiling
 before every call; a breach ends the run without making the call. Each call is
 charged at the gateway's cost, else at the list price from the payload's
-selection candidates (`callCost`) when the call's model is listed, else the run
+model list (`callCost`) when the call's model is listed, else the run
 ends with cause `error`, so the ceiling never goes blind. A listed model with
 zero prices is free. A list-priced call charges cache tokens at the prompt
 price, an upper bound. On Claude Code there is no wrapper: the ceiling goes to
