@@ -613,7 +613,7 @@ func (o *run) runReviewHITL(ctx context.Context, plan verifyPlan) error {
 	resolved := ""
 	resolveGateModel := func(ctx context.Context) string {
 		if resolved == "" {
-			pick, rep := resolveDecisionModel(ctx, d.Registry, d.Emit, d.Ops, cfg.CardID,
+			pick, rep := resolveDecisionModel(ctx, d.Registry, o.warnOrchestratorPin,
 				o.tc.ModelOrchestrator, cfg.PayloadModel, cfg.DefaultModel, o.excludedModels())
 
 			if pick.OK {
@@ -1540,8 +1540,8 @@ func (o *run) specialistSection(ctx context.Context, res harness.SubagentResult)
 	return b.String()
 }
 
-// reviewPanel returns one seat per panel lens. An explicit, catalog-resolvable
-// reviewer pin overrides the entire panel: every seat runs on the pinned model,
+// reviewPanel returns one seat per panel lens. A reviewer pin that applies to
+// the run's channel overrides the entire panel: every seat runs on the pinned model,
 // and every seat after the first is flagged as a repeat so one model's opinion
 // cannot read as several agreeing ones. Otherwise the registry selects a
 // diverse panel for the requested tier (the card's, or the authoritative
@@ -1577,7 +1577,7 @@ func (o *run) reviewPanel(ctx context.Context, estTokens int, authoritative bool
 	}
 
 	if o.tc.ModelReviewer != "" {
-		o.warnUnresolvablePin(ctx, "reviewer", o.tc.ModelReviewer)
+		o.warnUnresolvablePin(ctx, "reviewer", o.tc.ModelReviewer, "")
 	}
 
 	in := registry.SelectInput{
@@ -1826,7 +1826,7 @@ func (o *run) synthesize(ctx context.Context, findings string, round int, author
 func (o *run) synthesisModel(ctx context.Context) string {
 	d := o.d
 
-	pick, rep := resolveDecisionModel(ctx, d.Registry, d.Emit, d.Ops, d.Cfg.CardID,
+	pick, rep := resolveDecisionModel(ctx, d.Registry, o.warnOrchestratorPin,
 		o.tc.ModelOrchestrator, d.Cfg.PayloadModel, d.Cfg.DefaultModel, o.excludedModels())
 
 	if pick.OK {
@@ -2202,7 +2202,7 @@ type fixPick struct {
 }
 
 // resolveFixModel picks the coder model for the fix run: the card's coder pin
-// when catalog-resolvable, else the best-value coder selection at this round's
+// when it applies to the run's channel, else the best-value coder selection at this round's
 // fix bar (see fixSizing). Once the bar has climbed, the pick also prefers a
 // vendor that has not failed this card - unless the request declines to
 // escalate, which opts a call site out of the whole correction, the vendor
@@ -2219,7 +2219,7 @@ func (o *run) resolveFixModel(ctx context.Context, req fixRequest) (fixPick, err
 	}
 
 	if o.tc.ModelCoder != "" {
-		o.warnUnresolvablePin(ctx, "coder", o.tc.ModelCoder)
+		o.warnUnresolvablePin(ctx, "coder", o.tc.ModelCoder, "")
 	}
 
 	in := registry.SelectInput{

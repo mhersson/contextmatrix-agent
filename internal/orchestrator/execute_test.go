@@ -659,7 +659,7 @@ func TestExecuteModelSelectionPin(t *testing.T) {
 	git := &fakeGit{committed: true}
 	llmFake := &planLLM{responses: []llm.Response{finishResp("feat: x", 0.01)}}
 	d := execTestDeps(ops, git, llmFake)
-	// The card pins a catalog-resolvable coder model.
+	// The card pins a coder model the run's model list holds.
 	tc := cmclient.TaskContext{Title: "Parent", Description: "body", ModelCoder: "pinned/model"}
 	d.Cfg.MaxCardCost = 0
 	o := newRun(t.Context(), d, tc)
@@ -1487,21 +1487,20 @@ func TestPrecommitVerifyEvidenceMovesTheAxisTheEvidenceIsAbout(t *testing.T) {
 }
 
 // TestBarRaiseUnderACoderPinNamesThePin proves the card log says when a bar
-// raise cannot change anything, and says nothing when it can. A pin the
-// catalog can serve wins over the ladder whatever bar is asked for, so naming
-// it is the difference between an operator seeing a correction and an operator
-// seeing a correction that will do nothing. A pin the catalog can NOT serve is
-// warned about and falls through to the laddered selection, which does honour
-// the raise - claiming otherwise would contradict the raise on the same card
-// log.
+// raise cannot change anything, and says nothing when it can. A pin that
+// applies wins over the ladder whatever bar is asked for, so naming it is the
+// difference between an operator seeing a correction and an operator seeing a
+// correction that will do nothing. A pin that does NOT apply is warned about
+// and falls through to the laddered selection, which does honour the raise -
+// claiming otherwise would contradict the raise on the same card log.
 func TestBarRaiseUnderACoderPinNamesThePin(t *testing.T) {
 	cases := map[string]struct {
 		pin       string
 		wantNamed bool
 	}{
-		"resolvable pin wins over the raise": {"pinned/model", true},   // IS in planTestCatalog
-		"unresolvable pin does not":          {"vendor/pinned", false}, // is NOT
-		"no pin at all":                      {"", false},
+		"a pin that applies wins over the raise": {"pinned/model", true},   // listed, via planTestCatalog
+		"a pin that does not apply does not":     {"vendor/pinned", false}, // not listed
+		"no pin at all":                          {"", false},
 	}
 
 	for name, tc := range cases {

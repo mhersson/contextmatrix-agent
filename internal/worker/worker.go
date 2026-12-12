@@ -86,7 +86,7 @@ type RunSpec struct {
 	CreateBaseBranch bool   // CM_CREATE_BASE_BRANCH ("true")
 	BaseBranchFrom   string // CM_BASE_BRANCH_FROM (optional)
 	Interactive      bool   // CM_INTERACTIVE ("true")
-	Model            string // CM_MODEL (optional; honored if catalog-resolvable; also the first-choice selector fallback in buildRegistry)
+	Model            string // CM_MODEL (optional; the channel default: the orchestrator fallback when no pin applies, which the decision phases floor, and the first-choice selector fallback in buildRegistry)
 
 	// Attempt is this container's ordinal for the card: 1 for the first run, 2
 	// for a container that replaced it, and so on (CMX_ATTEMPT). It is stamped
@@ -167,7 +167,7 @@ type RunSpec struct {
 	CompactionThreshold       float64 // CMX_COMPACTION_THRESHOLD; fraction of the context window (default 0.85)
 	CompactionKeepRecentTurns int     // CMX_COMPACTION_KEEP_RECENT_TURNS; recent messages kept verbatim (default 6)
 
-	DefaultModel    string // CMX_DEFAULT_MODEL; fallback when Model is absent/unresolvable
+	DefaultModel    string // CMX_DEFAULT_MODEL; fallback when Model is absent
 	ReasoningEffort string // CMX_REASONING_EFFORT, endpoint mode only; empty sends no effort: each model reasons at its own default
 	ReplayReasoning bool   // CMX_REPLAY_REASONING; exactly "true" turns replay on
 	Workspace       string // CMX_WORKSPACE; parent dir for the clone (default /home/user/workspace)

@@ -3,13 +3,16 @@
 // and reads the run's selection from CM's SelectionContext (FromSelection) or
 // from harness catalog parts in tests (NewRegistryFromParts): the per-role
 // model rows with the walk over them (rows.go), the model list that gives
-// context windows and pin membership, and the blacklist. It also holds the
-// shared tier selector from contextmatrix-protocol/selection for the seats
-// that still pick by tier; legacy.go converts its picks to the agent's, and
-// the per-role ladder fallback is the agent policy on top of it.
+// context windows and, on the endpoint, whether a card pin applies
+// (PinApplies), and the blacklist. It also holds the shared tier selector from
+// contextmatrix-protocol/selection for the seats that still pick by tier;
+// legacy.go converts its picks to the agent's, and the per-role ladder
+// fallback is the agent policy on top of it.
 package registry
 
 import (
+	"strings"
+
 	"github.com/mhersson/contextmatrix-harness/llm"
 	protocol "github.com/mhersson/contextmatrix-protocol"
 	"github.com/mhersson/contextmatrix-protocol/selection"
@@ -173,6 +176,29 @@ func (r *Registry) ContextWindow(model string) int {
 	info, _ := r.info(model)
 
 	return info.ContextWindow
+}
+
+// PinApplies reports whether a card pin applies to the run's channel. On Claude
+// Code the pin passes the Claude Code ID check, with no membership check. On
+// the endpoint it is in a non-empty model list; with an empty list (CM could not
+// load it) it applies unless it is a Claude Code form with no "/", which a
+// gateway is not sent. The in-run exclusion and the blacklist never bar a pin.
+// An empty pin or a nil registry applies nothing.
+func (r *Registry) PinApplies(pin string) bool {
+	if r == nil || pin == "" {
+		return false
+	}
+
+	_, claudeForm := ClaudeCodeModelID(pin)
+
+	switch {
+	case r.claudeCode:
+		return claudeForm
+	case len(r.models) > 0:
+		return r.Has(pin)
+	default:
+		return !claudeForm || strings.Contains(pin, "/")
+	}
 }
 
 func (r *Registry) info(model string) (protocol.ModelInfo, bool) {

@@ -398,6 +398,22 @@ func (f *fakeOps) loggedContains(sub string) bool {
 	return false
 }
 
+// loggedCount counts the AddLog messages that contain sub.
+func (f *fakeOps) loggedCount(sub string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	n := 0
+
+	for _, m := range f.logs {
+		if strings.Contains(m, sub) {
+			n++
+		}
+	}
+
+	return n
+}
+
 func (f *fakeOps) ReportUsage(_ context.Context, cardID string, u cmclient.UsageReport) (float64, error) {
 	f.mu.Lock()
 	f.usageReports = append(f.usageReports, u)

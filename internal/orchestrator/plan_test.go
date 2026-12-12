@@ -991,7 +991,7 @@ func TestPlanPhaseDiagnoseIncapableModelIsRecovered(t *testing.T) {
 
 	// The decision model the registry resolves first is incapable; the
 	// registry's next pick must answer the plan.
-	firstPick, _ := resolveDecisionModel(context.Background(), d.Registry, d.Emit, ops, "CARD-1",
+	firstPick, _ := resolveDecisionModel(context.Background(), d.Registry, nil,
 		"", d.Cfg.PayloadModel, d.Cfg.DefaultModel, nil)
 	first := firstPick.Model
 	llmFake := &modelAwareLLM{
@@ -1017,63 +1017,60 @@ func TestPlanPhaseDiagnoseIncapableModelIsRecovered(t *testing.T) {
 		"the new model differs from the first, so the re-selection path is logged; logs=%v", ops.recorded())
 }
 
+// pinReport is one call of a pinWarnFunc.
+type pinReport struct{ pinned, using string }
+
+// recordPinWarn returns a pinWarnFunc that records every report into got.
+func recordPinWarn(got *[]pinReport) pinWarnFunc {
+	return func(_ context.Context, pinned, using string) {
+		*got = append(*got, pinReport{pinned, using})
+	}
+}
+
 func TestResolveOrchestratorModel(t *testing.T) {
 	reg := planTestRegistry()
-	emit := events.NewEmitter(nil, nil)
 
-	t.Run("card pin honoured when catalog-resolvable", func(t *testing.T) {
-		ops := &fakeOps{}
-		got, src := resolveOrchestratorModel(context.Background(), reg, emit, ops, "CARD-1",
-			"pinned/model", "payload/model", "default/model")
-		assert.Equal(t, "pinned/model", got)
-		assert.Equal(t, registry.SourcePinned, src, "a resolvable pin reports pinned provenance")
-	})
+	tests := []struct {
+		name        string
+		pinned      string
+		payload     string
+		wantModel   string
+		wantSource  registry.PickSource
+		wantReports []pinReport
+	}{
+		{"a pin that applies is honoured", "pinned/model", "payload/model", "pinned/model", registry.SourcePinned, nil},
+		{
+			"a pin that does not apply falls back to the payload model and is reported", "ghost/model", "payload/model",
+			"payload/model", registry.SourceDefault,
+			[]pinReport{{"ghost/model", "payload/model"}},
+		},
+		{"no pin uses the payload model", "", "payload/model", "payload/model", registry.SourceDefault, nil},
+		{"no pin and no payload uses the serve default", "", "", "default/model", registry.SourceDefault, nil},
+	}
 
-	t.Run("unresolvable pin falls back to payload model with warning", func(t *testing.T) {
-		ops := &fakeOps{}
-		got, src := resolveOrchestratorModel(context.Background(), reg, emit, ops, "CARD-1",
-			"ghost/model", "payload/model", "default/model")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var reports []pinReport
+
+			got, src := resolveOrchestratorModel(context.Background(), reg, recordPinWarn(&reports),
+				tt.pinned, tt.payload, "default/model")
+
+			assert.Equal(t, tt.wantModel, got)
+			assert.Equal(t, tt.wantSource, src)
+			assert.Equal(t, tt.wantReports, reports)
+		})
+	}
+
+	t.Run("a nil warn reports nothing", func(t *testing.T) {
+		got, _ := resolveOrchestratorModel(context.Background(), reg, nil, "ghost/model", "payload/model", "default/model")
 		assert.Equal(t, "payload/model", got)
-		assert.Equal(t, registry.SourceDefault, src, "an unresolvable pin falls back to payload default")
-
-		// A warning note must be logged to the card - specifically an AddLog
-		// entry naming the unresolvable pin.
-		var addLogs []string
-
-		for _, c := range ops.recorded() {
-			if strings.HasPrefix(c, "AddLog:") {
-				addLogs = append(addLogs, c)
-			}
-		}
-
-		require.Len(t, addLogs, 1, "exactly one AddLog warning expected")
-		assert.Contains(t, addLogs[0], "ghost/model")
-		assert.Contains(t, addLogs[0], "payload/model")
-	})
-
-	t.Run("no pin uses payload model", func(t *testing.T) {
-		ops := &fakeOps{}
-		got, src := resolveOrchestratorModel(context.Background(), reg, emit, ops, "CARD-1",
-			"", "payload/model", "default/model")
-		assert.Equal(t, "payload/model", got)
-		assert.Equal(t, registry.SourceDefault, src)
-	})
-
-	t.Run("no pin no payload uses default", func(t *testing.T) {
-		ops := &fakeOps{}
-		got, src := resolveOrchestratorModel(context.Background(), reg, emit, ops, "CARD-1",
-			"", "", "default/model")
-		assert.Equal(t, "default/model", got)
-		assert.Equal(t, registry.SourceDefault, src)
 	})
 }
 
 func TestResolveDecisionModelFloorsWeakPayload(t *testing.T) {
 	reg := reviewerRegistry()
-	emit := events.NewEmitter(nil, nil)
-	ops := &fakeOps{}
 
-	got, _ := resolveDecisionModel(context.Background(), reg, emit, ops, "CARD-1",
+	got, _ := resolveDecisionModel(context.Background(), reg, nil,
 		"", "payload/model", "default/model", nil)
 
 	assert.Equal(t, "rev/alpha", got.Model)
@@ -1083,42 +1080,38 @@ func TestResolveDecisionModelFloorsWeakPayload(t *testing.T) {
 
 func TestResolveDecisionModelHonorsPin(t *testing.T) {
 	reg := reviewerRegistry()
-	emit := events.NewEmitter(nil, nil)
-	ops := &fakeOps{}
 
-	got, _ := resolveDecisionModel(context.Background(), reg, emit, ops, "CARD-1",
+	var reports []pinReport
+
+	got, _ := resolveDecisionModel(context.Background(), reg, recordPinWarn(&reports),
 		"pinned/model", "payload/model", "default/model", nil)
 
 	assert.Equal(t, "pinned/model", got.Model)
+	assert.Empty(t, reports, "a pin that applies is not reported")
 }
 
 func TestResolveDecisionModelUnresolvablePinFloorsAndWarns(t *testing.T) {
-	reg := reviewerRegistry()
-	emit := events.NewEmitter(nil, nil)
 	ops := &fakeOps{}
+	o := newReviewRun(reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, reviewerRegistry()), cmclient.TaskContext{}, 0)
 
-	got, _ := resolveDecisionModel(context.Background(), reg, emit, ops, "CARD-1",
-		"ghost/model", "payload/model", "default/model", nil)
+	for range 3 {
+		got, _ := resolveDecisionModel(context.Background(), o.d.Registry, o.warnOrchestratorPin,
+			"ghost/model", "payload/model", "default/model", nil)
 
-	assert.Equal(t, "rev/alpha", got.Model)
-
-	var addLogs []string
-
-	for _, c := range ops.recorded() {
-		if strings.HasPrefix(c, "AddLog:") {
-			addLogs = append(addLogs, c)
-		}
+		assert.Equal(t, "rev/alpha", got.Model)
 	}
 
-	require.Len(t, addLogs, 1)
-	assert.Contains(t, addLogs[0], "ghost/model")
+	assert.Equal(t, 1, ops.loggedCount("ghost/model"), "one note per run; logs=%v", ops.logs)
+
+	var reports []pinReport
+
+	_, _ = resolveDecisionModel(context.Background(), o.d.Registry, recordPinWarn(&reports),
+		"ghost/model", "payload/model", "default/model", nil)
+	assert.Equal(t, []pinReport{{"ghost/model", "rev/alpha"}}, reports, "the report names the model the floor runs")
 }
 
 func TestResolveDecisionModelNilRegistryFallsBack(t *testing.T) {
-	emit := events.NewEmitter(nil, nil)
-	ops := &fakeOps{}
-
-	got, _ := resolveDecisionModel(context.Background(), nil, emit, ops, "CARD-1",
+	got, _ := resolveDecisionModel(context.Background(), nil, nil,
 		"", "payload/model", "default/model", nil)
 
 	assert.Equal(t, "payload/model", got.Model)
@@ -1134,8 +1127,6 @@ func TestResolveDecisionModelNilRegistryFallsBack(t *testing.T) {
 // case, where the pick is measured but lands on a lower rung.
 func TestResolveDecisionModelKeepsBaseOverTheCapableDefault(t *testing.T) {
 	reg := registry.NewRegistryFromParts(reviewerCatalog(), registry.Priors{}, nil, nil, "default/model")
-	emit := events.NewEmitter(nil, nil)
-	ops := &fakeOps{}
 
 	// The gate is genuinely exercised: the selector does answer here, with the
 	// capable default, and that answer clears no configured bar.
@@ -1146,7 +1137,7 @@ func TestResolveDecisionModelKeepsBaseOverTheCapableDefault(t *testing.T) {
 	require.Empty(t, p.MetTier, "off the bottom of the ladder there is no met tier")
 	require.False(t, p.AtBar())
 
-	got, _ := resolveDecisionModel(context.Background(), reg, emit, ops, "CARD-1",
+	got, _ := resolveDecisionModel(context.Background(), reg, nil,
 		"", "payload/model", "default/model", nil)
 
 	assert.Equal(t, "payload/model", got.Model, "the operator's own orchestrator model survives a below-bar floor")
@@ -1889,8 +1880,8 @@ func TestResolveDecisionModelKeepsBaseWhenTheFloorFallsShort(t *testing.T) {
 					"strong/reviewer": {Reviewer: &tt.reviewer},
 				}}, nil, nil, "capable/default")
 
-			got, _ := resolveDecisionModel(context.Background(), reg, nil, &fakeOps{},
-				"CARD-1", "", "payload/default", "serve/fallback", nil)
+			got, _ := resolveDecisionModel(context.Background(), reg, nil,
+				"", "payload/default", "serve/fallback", nil)
 
 			assert.Equal(t, tt.wantModel, got.Model)
 		})

@@ -188,9 +188,9 @@ func TestPinnedCoderReportsPinSource(t *testing.T) {
 // collision that made the recorded runs unreadable - and the truth is that the
 // pin was rejected and the off-ladder default ran.
 //
-// The ladder variant of this collision is unconstructible: a slug the ladder
-// can select is by definition in the catalog, which is what makes a pin
-// resolvable, so a catalogued pin never reaches the selector at all.
+// The ladder variant of this collision is unconstructible here: in these
+// fixtures every candidate the ladder can select is also in the model list, so
+// a pin naming it applies and never reaches the selector at all.
 func TestFallbackEqualToThePinIsNotReportedAsAPin(t *testing.T) {
 	var transcript bytes.Buffer
 
@@ -329,8 +329,8 @@ func TestDecisionModelSelectionReachesTheTranscript(t *testing.T) {
 	d.Emit = events.NewEmitter(nil, &transcript)
 	o := newReviewRun(d, cmclient.TaskContext{}, 0)
 
-	pick, rep := resolveDecisionModel(context.Background(), d.Registry, d.Emit, d.Ops,
-		"CARD-1", "", "payload/model", "default/model", nil)
+	pick, rep := resolveDecisionModel(context.Background(), d.Registry, nil,
+		"", "payload/model", "default/model", nil)
 	require.True(t, pick.OK)
 	o.noteShortfall(context.Background(), "plan decision", "", pick, rep)
 
@@ -355,8 +355,8 @@ func TestDecisionModelBelowBarReportsTheFallback(t *testing.T) {
 	// No priors anywhere, so no candidate clears the complex bar and base wins.
 	reg := offCatalogDefaultRegistry("capable/default")
 
-	pick, rep := resolveDecisionModel(context.Background(), reg, d.Emit, d.Ops,
-		"CARD-1", "", "payload/model", "default/model", nil)
+	pick, rep := resolveDecisionModel(context.Background(), reg, nil,
+		"", "payload/model", "default/model", nil)
 	require.Equal(t, "payload/model", pick.Model)
 	o.noteShortfall(context.Background(), "review synthesis", "", pick, rep)
 
@@ -463,8 +463,8 @@ func TestVerifyProposeSelectionReachesTheTranscript(t *testing.T) {
 }
 
 // TestEmitOrchestratorModelSelectionProvenance is a focused unit test covering
-// the full provenance matrix of emitOrchestratorModelSelection: a catalog-
-// resolvable pin, an unresolvable pin falling back to the payload default,
+// the full provenance matrix of emitOrchestratorModelSelection: a pin that
+// applies, a pin that does not falling back to the payload default,
 // payload default alone, and serve-config fallback. Every case asserts the
 // resolved model, the source, and the tier_requested field.
 func TestEmitOrchestratorModelSelectionProvenance(t *testing.T) {
@@ -478,7 +478,7 @@ func TestEmitOrchestratorModelSelectionProvenance(t *testing.T) {
 		wantMetTier string
 	}{
 		{
-			name:        "catalog-resolvable pin",
+			name:        "a pin that applies",
 			pinned:      "pinned/model",
 			payload:     "payload/model",
 			fallback:    "default/model",
@@ -487,7 +487,7 @@ func TestEmitOrchestratorModelSelectionProvenance(t *testing.T) {
 			wantMetTier: "",
 		},
 		{
-			name:        "unresolvable pin falls back to payload",
+			name:        "a pin that does not apply falls back to payload",
 			pinned:      "ghost/model",
 			payload:     "payload/model",
 			fallback:    "default/model",
@@ -522,7 +522,7 @@ func TestEmitOrchestratorModelSelectionProvenance(t *testing.T) {
 			emit := events.NewEmitter(nil, &transcript)
 			reg := planTestRegistry()
 
-			model := emitOrchestratorModelSelection(context.Background(), reg, emit, &fakeOps{}, "CARD-1",
+			model := emitOrchestratorModelSelection(context.Background(), reg, emit, nil,
 				tt.pinned, tt.payload, tt.fallback, "off-ladder")
 
 			assert.Equal(t, tt.wantModel, model, "resolved model")

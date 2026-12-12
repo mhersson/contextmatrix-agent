@@ -61,12 +61,11 @@ window cannot hold the work.
 On Claude Code a row may carry an `effort` level for its role; empty leaves the
 channel's effort. It is not applied yet: no seat reads a row.
 
-### Context windows and pin membership
+### Context windows
 
-The registry's model lookups read `models`: a model's context window (the
-window a phase run, a run kind and reasoning replay use) and whether a card
-pin names a model the run can use. The key is the slug on the endpoint and the
-Claude Code ID on Claude Code, so a pin `anthropic/claude-opus-5.5` finds
+A model's context window (the window a phase run, a run kind and reasoning
+replay use) comes from `models`. The key is the slug on the endpoint and the
+Claude Code ID on Claude Code, so `anthropic/claude-opus-5.5` finds
 `claude-opus-5-5` and a form the Claude Code check rejects is never found. A
 tier pick still carries its candidate's window, which a review specialist runs
 with, and the tier selector's window filter below reads the candidates'
@@ -151,8 +150,22 @@ compiled-in `config.DefaultCapableModel`.
 
 Pins are consulted separately in the orchestrator and always override the
 catalog path; the fallback precedence is card pin → payload default →
-serve-config default. A pin applies when the run's model list holds it (see
-Context windows and pin membership).
+serve-config default. A pin holds an endpoint model, or a Claude Code alias
+(`opus`, `sonnet`, `haiku`, `fable`), `claude-*` ID or `anthropic/claude-*`
+slug. Whether it applies depends on the run's channel:
+
+- Claude Code: the pin passes the Claude Code ID check and runs as that ID.
+  There is no membership check.
+- Endpoint: the pin is in the run's model list (`models`). When the list is
+  empty (CM could not load it), the pin applies unless it is a Claude Code form
+  with no `/` (a bare alias or `claude-*` ID), which a gateway is not sent.
+
+A pin that applies beats the in-run incapable exclusion and the blacklist. A
+pin that does not apply is skipped with one card note per pin per run, and its
+seat falls back as it would without a pin: the orchestrator seats to the
+payload default (the decision phases through their floor), the coder and
+reviewer seats to tier selection. On Claude Code the note comes at run start,
+where the pin is cleared.
 
 ## Reading a pick in the logs
 
@@ -205,7 +218,7 @@ writes with `--transcript`, and the container stdout the host captures per
 card) record, per phase, which model ran. Ladder phases reach the transcript
 through `noteShortfall` alongside their `selector: pick` and `selector: pool`
 lines. Three phases resolve the orchestrator model by precedence alone - a
-card pin the run's model list holds, else the payload `default_model`, else the
+card pin that applies, else the payload `default_model`, else the
 serve-config default - and never consult a rung: the document phase
 (`document`), the integrate PR-body call (`integrate`), and the Copilot triage
 call in `pr_gates`. They record their choice with the same event shape:
@@ -214,9 +227,9 @@ call in `pr_gates`. They record their choice with the same event shape:
 {"seq":48,"kind":"model_selected","time":"2026-02-14T10:00:00Z","data":{"phase":"integrate","subtask":"","model":"anthropic/claude-sonnet","source":"capable-default","tier_requested":"complex","met_tier":""}}
 ```
 
-`source` is `pinned` when a card pin the run's model list holds chose the
-model, and `capable-default` otherwise (payload default or serve-config
-fallback - `PickSource` does not separate the two). `tier_requested` is `complex`, the
+`source` is `pinned` when a card pin that applies chose the model, and
+`capable-default` otherwise (payload default or serve-config fallback -
+`PickSource` does not separate the two). `tier_requested` is `complex`, the
 shared decision tier; `subtask` is empty for these card-level phases and
 `met_tier` is empty because nothing scored the model against a bar. These
 picks consult no rung, so they also produce no `selector: pick` or

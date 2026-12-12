@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/mhersson/contextmatrix-harness/llm"
+	protocol "github.com/mhersson/contextmatrix-protocol"
 	"github.com/mhersson/contextmatrix-protocol/selection"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -205,4 +206,42 @@ func TestSeatPicksAndDistinctModels(t *testing.T) {
 	assert.Equal(t, 2, DistinctModels(picks))
 	assert.Nil(t, SeatPicks(nil))
 	assert.Zero(t, DistinctModels(nil))
+}
+
+func TestPinApplies(t *testing.T) {
+	tests := []struct {
+		name       string
+		claudeCode bool
+		models     []protocol.ModelInfo
+		blacklist  []string
+		pin        string
+		want       bool
+	}{
+		{name: "endpoint: a listed pin applies", models: listed("deepseek/x"), pin: "deepseek/x", want: true},
+		{name: "endpoint: a pin absent from a non-empty list does not", models: listed("deepseek/x"), pin: "z-ai/glm-5"},
+		{name: "endpoint: a listed alias applies", models: listed("opus"), pin: "opus", want: true},
+		{name: "endpoint: the blacklist never bars a pin", models: listed("deepseek/x"), blacklist: []string{"deepseek/x"}, pin: "deepseek/x", want: true},
+		{name: "endpoint, empty list: a gateway slug applies", pin: "deepseek/x", want: true},
+		{name: "endpoint, empty list: an anthropic slug applies", pin: "anthropic/claude-opus-5.5", want: true},
+		{name: "endpoint, empty list: a bare alias does not", pin: "opus"},
+		{name: "endpoint, empty list: a bare Claude Code id does not", pin: "claude-opus-5-5"},
+		{name: "endpoint, empty list: a bare non-Claude name applies", pin: "gpt-6", want: true},
+		{name: "Claude Code: an alias applies unlisted", claudeCode: true, pin: "fable", want: true},
+		{name: "Claude Code: a typed id applies unlisted", claudeCode: true, models: listed("opus"), pin: "claude-haiku-5-5", want: true},
+		{name: "Claude Code: an anthropic slug applies", claudeCode: true, pin: "anthropic/claude-opus-5.5", want: true},
+		{name: "Claude Code: a foreign model does not", claudeCode: true, pin: "openai/gpt-6"},
+		{name: "Claude Code: an invalid form does not", claudeCode: true, pin: "claude-Opus-5"},
+		{name: "an empty pin never applies", models: listed(""), pin: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := rowsRegistry(t, tt.claudeCode, nil, tt.models, tt.blacklist...)
+
+			assert.Equal(t, tt.want, r.PinApplies(tt.pin))
+		})
+	}
+
+	var nilReg *Registry
+	assert.False(t, nilReg.PinApplies("deepseek/x"), "a nil registry applies no pin")
 }

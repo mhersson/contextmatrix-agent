@@ -11,7 +11,6 @@ import (
 
 	"github.com/mhersson/contextmatrix-agent/internal/mob"
 	"github.com/mhersson/contextmatrix-agent/internal/registry"
-	"github.com/mhersson/contextmatrix-harness/events"
 	"github.com/mhersson/contextmatrix-harness/harness"
 	"github.com/mhersson/contextmatrix-harness/llm"
 	"github.com/mhersson/contextmatrix-harness/tools"
@@ -457,62 +456,46 @@ func extractFenced(s string) (string, bool) {
 	return before, true
 }
 
-// resolvePin reports whether a non-empty card-pinned model slug is honourable:
-// the registry exists and the slug is present in the live catalog. Empty pins
-// and unknown slugs are not honoured. Both the orchestrator-model resolution and
-// the per-subtask coder-model resolution gate on this.
+// resolvePin reports whether a card pin applies to the run's channel
+// (registry.PinApplies). Every pin on every seat gates on it. An applying pin
+// beats the in-run exclusion and the blacklist.
 func resolvePin(reg *registry.Registry, pin string) bool {
-	return pin != "" && reg != nil && reg.Has(pin)
+	return reg.PinApplies(pin)
 }
+
+// pinWarnFunc reports a card pin that does not apply and the model that runs
+// instead. The run passes its once-per-run guard; nil reports nothing.
+type pinWarnFunc func(ctx context.Context, pinned, using string)
 
 // resolveOrchestratorModel picks the model the orchestrator's own model-bearing
 // phases (plan, review synthesis, docs) run on. Precedence:
-//  1. the card pin (pinned), if it is catalog-resolvable;
-//  2. else warn (slog + card log) and fall to payload;
+//  1. the card pin (pinned), if it applies to the run's channel;
+//  2. else report it to warn and fall to payload;
 //  3. payload (CM's default_model from the trigger), if set;
 //  4. else the serve-config default.
 //
 // It also returns the provenance so callers can emit a model_selected event
 // without re-deriving the precedence tree.
-//
-// A best-effort card-log failure is swallowed - the warning is advisory.
 func resolveOrchestratorModel(
 	ctx context.Context,
 	reg *registry.Registry,
-	emit *events.Emitter,
-	ops Ops,
-	cardID, pinned, payload, fallback string,
+	warn pinWarnFunc,
+	pinned, payload, fallback string,
 ) (model string, source registry.PickSource) {
-	if pinned != "" {
-		if resolvePin(reg, pinned) {
-			return pinned, registry.SourcePinned
-		}
-
-		target := payload
-		if target == "" {
-			target = fallback
-		}
-
-		slog.Warn("orchestrator model pin not in catalog, falling back",
-			"card_id", cardID, "requested", pinned, "using", target)
-
-		if emit != nil {
-			emit.Emit(events.StateChange, map[string]any{
-				"warning":   "orchestrator model pin not in catalog, using fallback",
-				"requested": pinned,
-				"using":     target,
-			})
-		}
-
-		_ = ops.AddLog(ctx, cardID, //nolint:errcheck // advisory note; failure must not abort planning
-			fmt.Sprintf("orchestrator model pin %q not in catalog - using %q", pinned, target))
+	if resolvePin(reg, pinned) {
+		return pinned, registry.SourcePinned
 	}
 
-	if payload != "" {
-		return payload, registry.SourceDefault
+	model = payload
+	if model == "" {
+		model = fallback
 	}
 
-	return fallback, registry.SourceDefault
+	if pinned != "" && warn != nil {
+		warn(ctx, pinned, model)
+	}
+
+	return model, registry.SourceDefault
 }
 
 // decisionTier is the fixed bar every orchestrator decision phase selects on.
@@ -524,17 +507,17 @@ const decisionTier = registry.TierComplex
 // on (plan decomposition, review synthesis). These phases are reasoning- and
 // calibration-sensitive - a weak model emits malformed plans and mis-calibrated
 // verdicts - so, unlike the low-stakes docs phase, they are floored to a
-// capable judgment model. A catalog-resolvable ModelOrchestrator pin still wins
-// (operator override; an unresolvable pin already warned inside
-// resolveOrchestratorModel). Otherwise the floor is a best-value RoleReviewer
-// selection at TierComplex, the measured proxy for orchestrator-level judgment
-// (the live catalog measures only coder/reviewer; reviewer is the closer fit
-// for both decomposing and judging). Fixed at TierComplex for EVERY call:
-// decision quality does not scale with task complexity, so even a trivial card
-// gets a calibrated judge. The floor only ever RAISES base, never lowers it: a
-// selection that did not clear the complex bar has no claim over an
-// operator-configured orchestrator model, so base is kept. Degrades to the base
-// resolution when no registry is present.
+// capable judgment model. A ModelOrchestrator pin that applies to the run's
+// channel still wins (operator override); one that does not is reported to warn
+// with the model the phase runs instead. Otherwise the floor is a best-value
+// RoleReviewer selection at TierComplex, the measured proxy for
+// orchestrator-level judgment (the live catalog measures only coder/reviewer;
+// reviewer is the closer fit for both decomposing and judging). Fixed at
+// TierComplex for EVERY call: decision quality does not scale with task
+// complexity, so even a trivial card gets a calibrated judge. The floor only
+// ever RAISES base, never lowers it: a selection that did not clear the complex
+// bar has no claim over an operator-configured orchestrator model, so base is
+// kept. Degrades to the base resolution when no registry is present.
 //
 // The pick is returned paired with its competing-pool report so every caller
 // routes the pair through noteShortfall, the single chokepoint for the
@@ -548,27 +531,33 @@ const decisionTier = registry.TierComplex
 func resolveDecisionModel(
 	ctx context.Context,
 	reg *registry.Registry,
-	emit *events.Emitter,
-	ops Ops,
-	cardID, pinned, payload, fallback string,
+	warn pinWarnFunc,
+	pinned, payload, fallback string,
 	exclude map[string]bool,
 ) (registry.Pick, registry.SelectionReport) {
-	base, _ := resolveOrchestratorModel(ctx, reg, emit, ops, cardID, pinned, payload, fallback)
+	// A pin that applies is authoritative - never floor over it.
+	if resolvePin(reg, pinned) {
+		return offLadderPick(reg, pinned, registry.RoleReviewer, decisionTier, registry.SourcePinned),
+			registry.SelectionReport{}
+	}
+
+	// The warn waits for the floor: the note names the model that runs, which
+	// the floor may raise above base.
+	base, _ := resolveOrchestratorModel(ctx, reg, nil, pinned, payload, fallback)
 
 	// Without a registry there is no ladder and no tier, so there is no
 	// selection to record: base comes back unbuilt (OK false) and the caller
 	// skips the note.
-	if reg == nil {
-		return registry.Pick{Model: base}, registry.SelectionReport{}
+	pick, rep := registry.Pick{Model: base}, registry.SelectionReport{}
+	if reg != nil {
+		pick, rep = decisionPick(reg, base, exclude)
 	}
 
-	// A resolvable operator pin is authoritative - never floor over it.
-	if resolvePin(reg, pinned) {
-		return offLadderPick(reg, base, registry.RoleReviewer, decisionTier, registry.SourcePinned),
-			registry.SelectionReport{}
+	if pinned != "" && warn != nil {
+		warn(ctx, pinned, pick.Model)
 	}
 
-	return decisionPick(reg, base, exclude)
+	return pick, rep
 }
 
 // DecisionModel is the model the diagnose pass's selection lands on over base,
@@ -1087,7 +1076,7 @@ func runPlan(ctx context.Context, o *run) error {
 
 	decisionModel := func(ctx context.Context) string {
 		if resolved == "" {
-			pick, rep := resolveDecisionModel(ctx, d.Registry, d.Emit, d.Ops, cfg.CardID,
+			pick, rep := resolveDecisionModel(ctx, d.Registry, o.warnOrchestratorPin,
 				o.tc.ModelOrchestrator, cfg.PayloadModel, cfg.DefaultModel, o.excludedModels())
 
 			if pick.OK {

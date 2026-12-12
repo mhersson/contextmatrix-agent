@@ -4381,8 +4381,8 @@ func TestReviewFixNoAlternativeModelParks(t *testing.T) {
 		reg  *registry.Registry
 		pin  string
 		// wantReason separates the two ways the pool can run out: a registry
-		// with nothing else in it never yields a pick at all, while a pin the
-		// catalog can serve yields the model that already failed.
+		// with nothing else in it never yields a pick at all, while a pin that
+		// applies yields the model that already failed.
 		wantReason string
 	}{
 		{"single-model registry", single, "", reviewParkedNoFixModel},

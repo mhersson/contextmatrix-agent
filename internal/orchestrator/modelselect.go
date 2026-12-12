@@ -81,11 +81,11 @@ func emitOrchestratorModelSelection(
 	ctx context.Context,
 	reg *registry.Registry,
 	emit *events.Emitter,
-	ops Ops,
-	cardID, pinned, payload, fallback string,
+	warn pinWarnFunc,
+	pinned, payload, fallback string,
 	phase string,
 ) string {
-	model, src := resolveOrchestratorModel(ctx, reg, emit, ops, cardID, pinned, payload, fallback)
+	model, src := resolveOrchestratorModel(ctx, reg, warn, pinned, payload, fallback)
 
 	if reg != nil {
 		p := offLadderPick(reg, model, registry.RoleReviewer, decisionTier, src)
@@ -103,6 +103,6 @@ func emitOrchestratorModelSelection(
 func (o *run) emitOrchestratorModel(ctx context.Context, phase string) string {
 	d := o.d
 
-	return emitOrchestratorModelSelection(ctx, d.Registry, d.Emit, d.Ops, d.Cfg.CardID,
+	return emitOrchestratorModelSelection(ctx, d.Registry, d.Emit, o.warnOrchestratorPin,
 		o.tc.ModelOrchestrator, d.Cfg.PayloadModel, d.Cfg.DefaultModel, phase)
 }

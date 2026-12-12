@@ -517,9 +517,9 @@ primer. The moderator is a one-shot call.
 
 The card's `model_orchestrator`, `model_coder` and `model_reviewer` pins map an
 `anthropic/claude-*` slug, a `claude-*` id or an alias (`opus`, `sonnet`,
-`haiku`, `fable`) to its Claude Code id and use it when the run's model list
-(`selection.models`) holds that id. Any other pin is ignored for the run, with
-a card note, and the ladder decides.
+`haiku`, `fable`) to its Claude Code id and use it, with no membership check.
+Any other pin is ignored for the run, with one card note at run start, and the
+seat falls back as it does without a pin.
 
 ### Usage reports
 

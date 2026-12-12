@@ -418,7 +418,7 @@ func TestWritePRBodyModelSelectionEmitted(t *testing.T) {
 			wantSource: "capable-default",
 		},
 		{
-			name:       "catalog-resolvable pin",
+			name:       "a pin that applies",
 			pin:        "pinned/model",
 			payload:    "payload/model",
 			fallback:   "default/model",

@@ -714,7 +714,7 @@ func (o *run) pushBranch(ctx context.Context) error {
 }
 
 // resolveCoderModel picks the coder model for a subtask: the card's coder pin
-// when it is catalog-resolvable, else the best-value complexity selection for
+// when it applies to the run's channel, else the best-value complexity selection for
 // the subtask's tier and a real window estimate of the coder prompt. Either way
 // the outcome is reported, which is what puts the pick on the run transcript. A
 // selection that could not be served at the subtask's tier is also advised on;
@@ -742,7 +742,7 @@ func (o *run) resolveCoderModel(ctx context.Context, sub subtaskRef, prompt stri
 	}
 
 	if o.tc.ModelCoder != "" {
-		o.warnUnresolvablePin(ctx, "coder", o.tc.ModelCoder)
+		o.warnUnresolvablePin(ctx, "coder", o.tc.ModelCoder, "")
 	}
 
 	in := registry.SelectInput{
@@ -999,11 +999,10 @@ func (o *run) resizeSubtask(ctx context.Context, sub subtaskRef, why string, axi
 		return
 	}
 
-	// Only a pin the catalog can still serve reaches the selector: an
-	// unresolvable one is warned about and falls through to the laddered
-	// selection, which DOES honour the raised bar. Naming it here would
-	// contradict both the raise and the unresolvable-pin advisory on the same
-	// card log.
+	// Only a pin that applies to the run's channel is named here: one that does
+	// not is warned about and falls through to the laddered selection, which
+	// DOES honour the raised bar. Naming it would contradict both the raise and
+	// the pin advisory on the same card log.
 	pin := ""
 	if resolvePin(o.d.Registry, o.tc.ModelCoder) {
 		pin = o.tc.ModelCoder
@@ -1045,7 +1044,7 @@ func resizeSummary(from, to sizing) string {
 // the selector returns an operator pin whatever bar it is asked for, so the
 // correction is recorded but inert until the pin is lifted. Empty when no bar
 // moved, or when there is no pin the selector would actually honour - the
-// caller resolves that before calling, because an unresolvable pin falls
+// caller resolves that before calling, because a pin that does not apply falls
 // through to the laddered selection, which the raise does reach.
 func pinClause(pin string, from, to sizing) string {
 	if pin == "" || from.Bar == to.Bar {
