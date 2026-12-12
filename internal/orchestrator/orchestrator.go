@@ -94,13 +94,8 @@ type GitOps interface {
 	Head(ctx context.Context) (string, error)
 	Checkout(ctx context.Context, ref string) error
 	Diff(ctx context.Context, base string) (string, error)
-	AddWorktree(ctx context.Context, path, branch, startRef string) error
-	RemoveWorktree(ctx context.Context, path string) error
-	DeleteBranch(ctx context.Context, name string) error
 	HardReset(ctx context.Context, ref string) error
 	DiffStat(ctx context.Context, base string) (string, error)
-	DisableAutoGC(ctx context.Context) error
-	AddInfoExclude(ctx context.Context, pattern string) error
 	// WorktreeState is an opaque fingerprint of everything uncommitted in the
 	// worktree, built from the repository's own ignore rules so that artifacts a
 	// check command produces do not move it. Equal fingerprints mean nothing was

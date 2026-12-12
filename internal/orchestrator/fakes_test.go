@@ -596,24 +596,11 @@ type fakeGit struct {
 	headErrs  []error
 	headCalls int
 
-	// Worktree/branch lifecycle scripting (Best-of-N candidate fan-out):
-	// worktreeErr fails AddWorktree and RemoveWorktree; deleteBranchErr fails
-	// DeleteBranch; hardResetErr fails HardReset; mixedResetErr fails
-	// MixedReset. removedWorktrees, deletedBranches, and hardResetRefs capture
-	// each call's argument, in order.
-	worktreeErr      error
-	deleteBranchErr  error
-	hardResetErr     error
-	mixedResetErr    error
-	removedWorktrees []string
-	deletedBranches  []string
-	hardResetRefs    []string
-
-	// AddInfoExclude scripting: infoExcludes captures each pattern passed so
-	// fan-out tests can assert the candidate-worktree exclude was written;
-	// infoExcludeErr fails every call.
-	infoExcludes   []string
-	infoExcludeErr error
+	// Reset scripting: hardResetErr fails HardReset; mixedResetErr fails
+	// MixedReset. hardResetRefs captures each HardReset ref, in order.
+	hardResetErr  error
+	mixedResetErr error
+	hardResetRefs []string
 
 	// UntrackedFiles scripting: untrackedFiles holds successive listings by
 	// call ordinal, the last one repeating; untrackedErrs fails ONE listing by
@@ -803,32 +790,6 @@ func (g *fakeGit) Diff(_ context.Context, base string) (string, error) {
 	return g.diffValue, nil
 }
 
-func (g *fakeGit) AddWorktree(_ context.Context, path, branch, startRef string) error {
-	g.record("AddWorktree:" + branch)
-
-	return g.worktreeErr
-}
-
-func (g *fakeGit) RemoveWorktree(_ context.Context, path string) error {
-	g.mu.Lock()
-	g.removedWorktrees = append(g.removedWorktrees, path)
-	g.mu.Unlock()
-
-	g.record("RemoveWorktree:" + path)
-
-	return g.worktreeErr
-}
-
-func (g *fakeGit) DeleteBranch(_ context.Context, name string) error {
-	g.mu.Lock()
-	g.deletedBranches = append(g.deletedBranches, name)
-	g.mu.Unlock()
-
-	g.record("DeleteBranch:" + name)
-
-	return g.deleteBranchErr
-}
-
 func (g *fakeGit) HardReset(_ context.Context, ref string) error {
 	g.mu.Lock()
 	g.hardResetRefs = append(g.hardResetRefs, ref)
@@ -849,12 +810,6 @@ func (g *fakeGit) DiffStat(_ context.Context, base string) (string, error) {
 	g.record("DiffStat")
 
 	return "", nil
-}
-
-func (g *fakeGit) DisableAutoGC(_ context.Context) error {
-	g.record("DisableAutoGC")
-
-	return nil
 }
 
 // WorktreeState returns the scripted fingerprints in order, repeating the last
@@ -880,16 +835,6 @@ func (g *fakeGit) WorktreeState(context.Context) (string, error) {
 	}
 
 	return state, nil
-}
-
-func (g *fakeGit) AddInfoExclude(_ context.Context, pattern string) error {
-	g.mu.Lock()
-	g.infoExcludes = append(g.infoExcludes, pattern)
-	g.mu.Unlock()
-
-	g.record("AddInfoExclude:" + pattern)
-
-	return g.infoExcludeErr
 }
 
 func (g *fakeGit) UntrackedFiles(context.Context) ([]string, error) {
