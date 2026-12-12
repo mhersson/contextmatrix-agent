@@ -5,12 +5,6 @@ package registry
 
 import "github.com/mhersson/contextmatrix-protocol/selection"
 
-// Has reports whether model is a shipped candidate.
-func (r *Registry) Has(id string) bool { return r.sel.Has(id) }
-
-// ContextWindow is the candidate's window, or 0 when absent.
-func (r *Registry) ContextWindow(id string) int { return r.sel.ContextWindow(id) }
-
 // BarFor is the bar a request at (role, tier) must clear.
 func (r *Registry) BarFor(role Role, tier Tier) float64 { return r.sel.BarFor(role, tier) }
 

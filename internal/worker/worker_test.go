@@ -2243,6 +2243,38 @@ func TestBuildRegistryFallbackPrecedence(t *testing.T) {
 	}
 }
 
+// TestBuildRegistryReadsTheRunsChannel: the card run's registry is built for
+// the spec's channel, so on Claude Code it carries the orchestrator row's effort
+// and keys the model list by Claude Code ID; the endpoint gets neither.
+func TestBuildRegistryReadsTheRunsChannel(t *testing.T) {
+	const window = 400000
+
+	selection := &protocol.SelectionContext{
+		Rows:   &protocol.ModelRows{Orchestrator: protocol.ModelRow{Models: []string{"claude-opus-5-5"}, Effort: "high"}},
+		Models: []protocol.ModelInfo{{Slug: "claude-opus-5-5", ContextWindow: window}},
+	}
+
+	tests := []struct {
+		name       string
+		llmType    string
+		wantEffort string
+		wantWindow int
+	}{
+		{"claude code", protocol.LLMEndpointTypeClaudeCode, "high", window},
+		{"endpoint", "", "", 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, faults := buildRegistry(RunSpec{LLMType: tt.llmType, Model: "opus", Selection: selection})
+			require.Empty(t, faults)
+
+			assert.Equal(t, tt.wantEffort, r.RowEffort(registry.RoleOrchestrator))
+			assert.Equal(t, tt.wantWindow, r.ContextWindow("anthropic/claude-opus-5.5"))
+		})
+	}
+}
+
 // ladderSpec is a one-candidate payload with the given per-role ladders.
 // mid/model carries 0.85 for both roles, so a complex request (built-in bar
 // 0.82) is met directly, and a coder ladder raised to 0.99 (critical raised

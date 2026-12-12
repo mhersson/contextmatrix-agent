@@ -399,8 +399,9 @@ Reasoning replay (`replay_reasoning`, on by default; `false` turns it off;
 `CMX_REPLAY_REASONING`)
 sends each reply's reasoning back with every later request of its harness run,
 so a model continues from its own thinking. Each run decides once, from its
-model: replay applies unless the model's catalog window is under 400,000
-tokens (an uncatalogued model counts as under). The context stop reads the
+model: replay applies unless the model's window in the run's model list
+(`selection.models`) is under 400,000 tokens (an unlisted model, or one listed
+without a window, counts as under). The context stop reads the
 provider's prompt tokens, which include the
 replayed reasoning, so the floor keeps a small-window model parking where it
 parks without replay. A review panel decides per specialist. Reasoning never
@@ -511,9 +512,10 @@ primer. The moderator is a one-shot call.
 ### Card pins
 
 The card's `model_orchestrator`, `model_coder` and `model_reviewer` pins map an
-`anthropic/claude-*` slug to its Claude Code id and use it when it is one of
-the run's candidates. Any other pin is ignored for the run, with a card note,
-and the ladder decides.
+`anthropic/claude-*` slug, a `claude-*` id or an alias (`opus`, `sonnet`,
+`haiku`, `fable`) to its Claude Code id and use it when the run's model list
+(`selection.models`) holds that id. Any other pin is ignored for the run, with
+a card note, and the ladder decides.
 
 ### Usage reports
 

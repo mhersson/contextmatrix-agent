@@ -53,9 +53,9 @@ func (o *run) warnUnresolvablePin(ctx context.Context, pinType, requested string
 	o.d.logCard(ctx, "%s model pin %q not in catalog - falling back to tier selection", pinType, requested)
 }
 
-// claudeCodePins rewrites the card's model pins to Claude Code ids. A pin that
-// maps to a candidate of the run is replaced by its id; any other is cleared
-// so the ladder decides, with one card note.
+// claudeCodePins rewrites the card's model pins to Claude Code ids. A pin whose
+// Claude Code id the run's model list holds is replaced by its id; any other is
+// cleared so the ladder decides, with one card note.
 func (o *run) claudeCodePins(ctx context.Context) {
 	for _, p := range []struct {
 		field string

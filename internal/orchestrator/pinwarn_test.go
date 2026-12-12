@@ -82,7 +82,11 @@ func claudePinRegistry(t *testing.T) *registry.Registry {
 			{Slug: "claude-opus-5-5", ContextWindow: 200000, CoderPrior: 0.9, ReviewerPrior: 0.9},
 			{Slug: "claude-sonnet-5-5", ContextWindow: 200000, CoderPrior: 0.8, ReviewerPrior: 0.8},
 		},
-	}, "claude-opus-5-5", false)
+		Models: []protocol.ModelInfo{
+			{Slug: "claude-opus-5-5", ContextWindow: 200000},
+			{Slug: "claude-sonnet-5-5", ContextWindow: 200000},
+		},
+	}, "claude-opus-5-5", false, true)
 	require.Empty(t, faults)
 
 	return reg

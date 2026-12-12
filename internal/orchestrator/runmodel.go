@@ -70,10 +70,10 @@ func incapableError(model string, res harness.Result) *IncapableError {
 // fields (size cap, secret redaction) plus the model's own context window.
 // Centralizing this is the guard against a new phase forgetting the hardening.
 //
-// A ContextWindow of 0 (model absent from the catalog) is intentional and safe:
-// the harness guards the limit check with `if cfg.ContextWindow > 0`, so an
-// unknown/uncatalogued model simply opts out of context-limit detection rather
-// than tripping it spuriously.
+// A ContextWindow of 0 (a model absent from the run's model list, or listed
+// with no window) is intentional and safe: the harness guards the limit check
+// with `if cfg.ContextWindow > 0`, so a model of unknown window simply opts out
+// of context-limit detection rather than tripping it spuriously.
 func (o *run) harnessConfig(model string) harness.Config {
 	cfg := harness.Config{
 		Model:              model,

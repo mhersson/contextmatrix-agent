@@ -279,9 +279,14 @@ func resolvedDirs(t *testing.T, dirs ...string) []string {
 func TestInvestigateUsesReadOnlyToolsAndReports(t *testing.T) {
 	in := protocol.InvestigateInput{RunID: "abc-012-x1", Card: "---\nid: ABC-012\n---\nbody\n"}
 	spec := investigateSpec(t, bareRepo(t, nil), in)
-	spec.Selection = &protocol.SelectionContext{Candidates: []protocol.CandidateModel{
-		{Slug: "vendor/judge", ContextWindow: 200000, ReviewerPrior: 0.95, CoderPrior: 0.95, PromptPricePerTok: 1e-6, CompletionPricePerTok: 2e-6},
-	}}
+	spec.Selection = &protocol.SelectionContext{
+		Candidates: []protocol.CandidateModel{
+			{Slug: "vendor/judge", ContextWindow: 200000, ReviewerPrior: 0.95, CoderPrior: 0.95, PromptPricePerTok: 1e-6, CompletionPricePerTok: 2e-6},
+		},
+		Models: []protocol.ModelInfo{
+			{Slug: "vendor/judge", ContextWindow: 200000, PromptPricePerTok: 1e-6, CompletionPricePerTok: 2e-6},
+		},
+	}
 	ws := clonedInvestigation(t, spec)
 
 	ex := &fakeExecutor{res: reported(`{"diagnosis":"d","cause":"model"}`)}

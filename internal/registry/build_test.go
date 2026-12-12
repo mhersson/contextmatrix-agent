@@ -29,8 +29,9 @@ func TestFromSelectionBuildsCandidatesPriorsAndFavorites(t *testing.T) {
 		}},
 		Favorites: []protocol.FavoriteRule{{Tier: "complex", Models: []string{"z-ai/glm-5.2"}}},
 		Blacklist: []string{"bad/model"},
+		Models:    []protocol.ModelInfo{{Slug: "z-ai/glm-5.2", ContextWindow: 1048576, PromptPricePerTok: 1.2e-6, CompletionPricePerTok: 4.1e-6}},
 	}
-	r, faults := FromSelection(sc, "capable/default", false)
+	r, faults := FromSelection(sc, "capable/default", false, false)
 	require.Empty(t, faults)
 
 	got := r.SelectByComplexity(SelectInput{Role: RoleCoder, Tier: TierComplex})
@@ -42,7 +43,7 @@ func TestFromSelectionBuildsCandidatesPriorsAndFavorites(t *testing.T) {
 }
 
 func TestFromSelectionNilReturnsCapableDefault(t *testing.T) {
-	r, faults := FromSelection(nil, "capable/default", false)
+	r, faults := FromSelection(nil, "capable/default", false, false)
 	require.Empty(t, faults)
 
 	got := r.SelectByComplexity(SelectInput{Role: RoleCoder, Tier: TierComplex})
@@ -62,12 +63,12 @@ func TestFromSelectionAppliesThePayloadHeadroom(t *testing.T) {
 	}
 	in := SelectInput{Role: RoleCoder, Tier: TierModerate}
 
-	rDefault, _ := FromSelection(sc, "capable/default", false)
+	rDefault, _ := FromSelection(sc, "capable/default", false, false)
 	assert.Equal(t, "cheap/model", rDefault.SelectByComplexity(in).Model, "no headroom on the wire is the built-in 1.5")
 
 	sc.PriceHeadroom = 3.0
 
-	rWide, _ := FromSelection(sc, "capable/default", false)
+	rWide, _ := FromSelection(sc, "capable/default", false, false)
 	assert.Equal(t, "premium/model", rWide.SelectByComplexity(in).Model,
 		"the payload headroom must widen the best-value band")
 }
@@ -81,10 +82,10 @@ func TestFromSelectionThreadsMaxCapability(t *testing.T) {
 	}
 	in := SelectInput{Role: RoleCoder, Tier: TierModerate}
 
-	rDefault, _ := FromSelection(sc, "capable/default", false)
+	rDefault, _ := FromSelection(sc, "capable/default", false, false)
 	assert.Equal(t, "cheap/model", rDefault.SelectByComplexity(in).Model, "default must pick the cheaper model")
 
-	rMax, _ := FromSelection(sc, "capable/default", true)
+	rMax, _ := FromSelection(sc, "capable/default", true, false)
 	assert.Equal(t, "premium/model", rMax.SelectByComplexity(in).Model,
 		"maxCapability=true must pick the premium (more capable) model regardless of price")
 }
@@ -101,7 +102,7 @@ func TestFromSelectionThreadsCreators(t *testing.T) {
 			{Slug: "claude-x", PromptPricePerTok: 1e-6, CompletionPricePerTok: 2e-6, ContextWindow: 200000, ReviewerPrior: 0.85, Creator: "anthropic"},
 		},
 	}
-	r, _ := FromSelection(sc, "capable-default", false)
+	r, _ := FromSelection(sc, "capable-default", false, false)
 
 	panel := SeatPicks(r.SelectDiscussionPanelReport(SelectInput{Role: RoleReviewer, Tier: TierComplex, EstTokens: 50000}, 3))
 	require.Len(t, panel, 3)
@@ -114,7 +115,7 @@ func TestFromSelectionThreadsCreators(t *testing.T) {
 		sc.Candidates[i].Creator = ""
 	}
 
-	rBlind, _ := FromSelection(sc, "capable-default", false)
+	rBlind, _ := FromSelection(sc, "capable-default", false, false)
 
 	panel = SeatPicks(rBlind.SelectDiscussionPanelReport(SelectInput{Role: RoleReviewer, Tier: TierComplex, EstTokens: 50000}, 3))
 	require.Len(t, panel, 3)
@@ -131,7 +132,7 @@ func TestFromSelectionAppliesPayloadLaddersPerRole(t *testing.T) {
 	sc := twoModels()
 	sc.TierBars = map[string]map[string]float64{"coder": {"complex": 0.93, "critical": 0.95}}
 
-	r, faults := FromSelection(sc, "capable/default", false)
+	r, faults := FromSelection(sc, "capable/default", false, false)
 	require.Empty(t, faults)
 
 	assert.InDelta(t, 0.93, r.BarFor(RoleCoder, TierComplex), 1e-9)
@@ -145,7 +146,7 @@ func TestFromSelectionAppliesPayloadLaddersPerRole(t *testing.T) {
 	assert.Equal(t, "z-ai/glm-5.3", reviewer.Model)
 	assert.True(t, reviewer.AtBar())
 
-	rDefault, _ := FromSelection(twoModels(), "capable/default", false)
+	rDefault, _ := FromSelection(twoModels(), "capable/default", false, false)
 	assert.Equal(t, "z-ai/glm-5.3", rDefault.SelectByComplexity(SelectInput{Role: RoleCoder, Tier: TierComplex}).Model,
 		"without a ladder the coder pick is the band winner")
 }
@@ -160,7 +161,7 @@ func TestFromSelectionFallsBackOnlyTheRoleWhoseLadderFailed(t *testing.T) {
 		"reviewer": {"complex": 0.5},
 	}
 
-	r, faults := FromSelection(sc, "capable/default", false)
+	r, faults := FromSelection(sc, "capable/default", false, false)
 	require.Len(t, faults, 1)
 	assert.Equal(t, "reviewer", faults[0].Role)
 	assert.Contains(t, faults[0].Error(), "reviewer tier ladder from the payload did not validate (")

@@ -102,7 +102,7 @@ func runModel(
 func modelConfig(spec Spec, redact func(string) string, maxTurns int) harness.Config {
 	base := worker.CapableDefault(spec.Model, spec.DefaultModel)
 
-	reg, faults := registry.FromSelection(spec.Selection, base, false)
+	reg, faults := registry.FromSelection(spec.Selection, base, false, claudeCode(spec))
 	for _, f := range faults {
 		slog.Warn("selector: payload tier ladder did not validate; using the built-in bars",
 			"card_id", spec.CardID, "role", f.Role, "error", f.Reason)

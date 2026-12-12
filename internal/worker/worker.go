@@ -1200,12 +1200,12 @@ func buildSkillTool(spec RunSpec, ops CardOps) tools.Tool {
 	return st
 }
 
-// buildRegistry assembles the model registry the FSM selects from. The
-// SelectionContext on the spec (injected by CM at trigger time) is the only
-// source: candidates, priors, favorites, blacklist and the per-role tier
-// ladders all come from the payload. No live catalog fetch or embedded
-// baseline is consulted, and nothing on the agent host configures the
-// ladder.
+// buildRegistry assembles the model registry the FSM selects from, on the
+// run's channel. The SelectionContext on the spec (injected by CM at trigger
+// time) is the only source: the rows, the model list, candidates, priors,
+// favorites, blacklist and the per-role tier ladders all come from the
+// payload. No live catalog fetch or embedded baseline is consulted, and
+// nothing on the agent host configures the ladder.
 //
 // The capable default (the fallback when the candidate pool is empty) resolves
 // with precedence: (1) spec.Model (the trigger's default_model), when non-empty;
@@ -1216,7 +1216,7 @@ func buildSkillTool(spec RunSpec, ops CardOps) tools.Tool {
 // falls back to the built-in bars for that role and reports it as a fault
 // the caller puts on the card.
 func buildRegistry(spec RunSpec) (*registry.Registry, []registry.LadderFault) {
-	return registry.FromSelection(spec.Selection, capableDefault(spec), spec.MaxCapability)
+	return registry.FromSelection(spec.Selection, capableDefault(spec), spec.MaxCapability, claudeCodeMode(spec))
 }
 
 // capableDefault is the capable default buildRegistry resolves.

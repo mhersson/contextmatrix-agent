@@ -46,7 +46,7 @@ cmd/contextmatrix-agent/main.go → entrypoint; builds the cobra root command
 
 internal/cli/        → cobra commands: run, serve, work
 internal/config/     → koanf config; Config (harness) and ServiceConfig (serve); CMX_* env tags
-internal/registry/   → adapter over contextmatrix-protocol/selection: FromSelection builds the shared selector from the run payload (candidates, priors, favorites, blacklist, per-role tier ladders, price headroom); reachability and pool logging stay agent-side
+internal/registry/   → the agent's model selection: FromSelection reads the run payload for the run's channel - the per-role model rows with their walk and seat fill (rows.go), the model list (context windows, pin membership), the blacklist - and builds the shared contextmatrix-protocol/selection tier selector (candidates, priors, favorites, per-role tier ladders, price headroom) for the seats that still pick by tier; reachability and pool logging stay agent-side
 
 # Autonomous executor - the FSM and its container lifecycle
 internal/orchestrator/ → hand-written FSM plan → execute → document → review → integrate → pr_gates → done; phase persistence; git finalize
