@@ -11,9 +11,9 @@ import (
 
 // warnUnresolvablePin emits a once-per-run advisory (slog warning, state-change
 // event, card log entry) when a non-empty pin fails resolvePin on a selector
-// path. It is safe to call from concurrent goroutines (the Best-of-N fan-out
-// drives coder selection in parallel). Repeated calls for the same pinType
-// produce exactly one set of outputs; the guard is reset only with the run.
+// path. It is safe to call from concurrent goroutines. Repeated calls for the
+// same pinType produce exactly one set of outputs; the guard is reset only with
+// the run.
 //
 // pinType must be "coder" or "reviewer" and selects the guard field and the log
 // prefix. Other values panic to catch misuse.

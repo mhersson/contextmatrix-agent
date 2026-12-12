@@ -155,14 +155,10 @@ func (o *run) logVerifyRound(ctx context.Context, res verifyResult, round int) {
 }
 
 // verifyDocContext is the advisory verify line handed to the document phase:
-// the winner's judged result for a Best-of-N run, else the resolved command the
-// review gate will run (the single-solver gate has not run yet at document time).
-// It is context only - the document model's prose is not a guaranteed surface.
+// the resolved command the review gate will run (the gate has not run yet at
+// document time). It is context only - the document model's prose is not a
+// guaranteed surface.
 func (o *run) verifyDocContext() string {
-	if o.winner != nil {
-		return verifyStatusLine(o.winner.verify, o.resolvedVerifyPlan())
-	}
-
 	p := o.resolvedVerifyPlan()
 	if len(p.Argv) == 0 {
 		return "no verify command resolved for this run"
@@ -197,16 +193,6 @@ func verifyStatusLine(vres verifyResult, plan verifyPlan) string {
 
 		return "NOT VERIFIED - " + note
 	}
-}
-
-// verifyProvenance labels the source of a resolved verify command for the judge
-// report and prompts. A nil plan or a none-source (defensive) reads as unknown.
-func verifyProvenance(p *verifyPlan) string {
-	if p == nil || p.Source == verifySourceNone {
-		return "unknown source"
-	}
-
-	return string(p.Source)
 }
 
 // classifyVerify maps a raw execution Outcome to the tri-state result. It is
@@ -482,9 +468,9 @@ func (o *run) runVerifyPlan(ctx context.Context, dir string, plan verifyPlan) (v
 
 	// This emit carries no "subtask" field, while the gate's accepted-pass
 	// arm in execute.go does: attaching one here would mean threading a
-	// subtask identifier through every caller, and the review and judge
-	// phases verify at round/candidate scope with none to pass. Consumers
-	// must treat the field as optional.
+	// subtask identifier through every caller, and the review phase verifies
+	// at round scope with none to pass. Consumers must treat the field as
+	// optional.
 	return res, nil
 }
 

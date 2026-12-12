@@ -86,7 +86,6 @@ type RunSpec struct {
 	CreateBaseBranch bool   // CM_CREATE_BASE_BRANCH ("true")
 	BaseBranchFrom   string // CM_BASE_BRANCH_FROM (optional)
 	Interactive      bool   // CM_INTERACTIVE ("true")
-	BestOfN          int    // CM_BEST_OF_N; >= 2 races N candidate implementations (0 = normal run)
 	Model            string // CM_MODEL (optional; honored if catalog-resolvable; also the first-choice selector fallback in buildRegistry)
 
 	// Attempt is this container's ordinal for the card: 1 for the first run, 2
@@ -496,11 +495,8 @@ func runFSM(ctx context.Context, runCtx context.Context, a fsmArgs) (Result, err
 	}
 
 	d := orchestrator.Deps{
-		Ops: a.ops,
-		Git: a.git,
-		GitForDir: func(dir string) orchestrator.GitOps {
-			return NewGit(dir, secretsPathForAuth(a.spec), HostFromRepoURL(a.spec.RepoURL), a.spec.CACertFile)
-		},
+		Ops:        a.ops,
+		Git:        a.git,
 		PR:         pr,
 		PRGates:    pr,
 		Client:     a.client,
@@ -509,9 +505,8 @@ func runFSM(ctx context.Context, runCtx context.Context, a fsmArgs) (Result, err
 		Registry:   reg,
 		WriteTools: tools.NewRegistry(wt...),
 		WriteToolsForDir: func(dir string, verify tools.Tool) *tools.Registry {
-			// Candidates get the same skill tool as the main solver - the
-			// skills mount is a fixed path, not workspace-relative, so the
-			// shared instance is safe across worktrees.
+			// The same skill tool as WriteTools: the skills mount is a fixed
+			// path, not workspace-relative, so one instance serves any dir.
 			wts := writeToolsFor(rrLog, a.spec.CardID, dir, a.spec.BashTimeoutMax, verifyEnv, a.spec.ReadOnlyRoots, verify)
 			if skillTool != nil {
 				wts = append(wts, skillTool)
@@ -548,7 +543,6 @@ func runFSM(ctx context.Context, runCtx context.Context, a fsmArgs) (Result, err
 			ToolOutputMax:     a.spec.ToolOutputMax,
 			ReviewAttemptsCap: a.spec.ReviewAttemptsCap,
 			Interactive:       hitl,
-			BestOfN:           resolveBestOfN(a.spec.BestOfN, mob),
 			Mob:               mob,
 			POC:               a.spec.POC,
 			ClaudeCode:        claudeCodeMode(a.spec),
@@ -1120,8 +1114,9 @@ func releaseQuietly(ctx context.Context, ops CardOps, cardID string) {
 
 // writeToolsFor is the full model-facing toolset rooted at dir. It is the
 // one source of truth behind both the main workspace's WriteTools registry and
-// Best-of-N's per-candidate WriteToolsForDir factory: the root dir and the
-// verify tool vary per call site, every other argument is fixed for the run.
+// the WriteToolsForDir factory the execute phase binds its verify tool
+// through: the root dir and the verify tool vary per call site, every other
+// argument is fixed for the run.
 // extraEnv carries the resolved verify.env pass-throughs into the bash tool's
 // scrubbed environment, so the model's shell resolves the same set as the
 // verify gate and can reproduce it. verify is the orchestrator's verify tool
@@ -1421,20 +1416,6 @@ func mobConfig(spec *protocol.MobSpec) orchestrator.MobConfig {
 	}
 
 	return c
-}
-
-// resolveBestOfN applies the mob-coding priority rule: a live execute
-// checkpoint config zeroes the candidate race. CM already arbitrates this at
-// trigger time; the mirror keeps a stale CM from racing candidates and
-// checkpointing at once.
-func resolveBestOfN(bestOfN int, mob orchestrator.MobConfig) int {
-	if bestOfN >= 2 && mob.Execute {
-		slog.Warn("best_of_n ignored: mob coding takes priority", "best_of_n", bestOfN)
-
-		return 0
-	}
-
-	return bestOfN
 }
 
 // mobGuestTokens extracts the non-empty guest bearer tokens for redactor

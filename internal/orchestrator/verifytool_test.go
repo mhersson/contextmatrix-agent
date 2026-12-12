@@ -246,29 +246,6 @@ func TestExecuteBindsVerifyToolOnceASubtaskMakesACommandResolvable(t *testing.T)
 	assert.Len(t, dirs, 1, "the registry is rebuilt once, not before every subtask")
 }
 
-// Every Best-of-N candidate gets its own verify tool, rooted at its own
-// worktree: the candidates are coders too, and one registered path is not both.
-func TestCandidateSolverBindsVerifyTool(t *testing.T) {
-	var (
-		dirs     []string
-		verifies []tools.Tool
-	)
-
-	d := execTestDeps(&fakeOps{}, &fakeGit{}, &planLLM{})
-	d.Cfg.Workspace = "/ws"
-	d.WriteToolsForDir = recordingWriteTools(&dirs, &verifies)
-
-	o := newExecRun(d, nil, 0)
-	seedResolvedVerifyPlan(o)
-
-	c := &candidate{idx: 1, model: "alpha/coder", dir: "/ws/.worktrees/c1", git: &fakeGit{}, ledger: NewLedger(0, 0)}
-	require.NoError(t, o.runCandidate(context.Background(), c, nil, 1))
-
-	require.Equal(t, []string{"/ws/.worktrees/c1"}, dirs, "a candidate's registry must be rooted at its own worktree")
-	require.NotNil(t, verifies[0])
-	assert.Equal(t, "verify", verifies[0].Name())
-}
-
 // verifyToolRun builds a bare run whose raw verify runner is stubbed, so a test
 // drives the tool through the same shared executor production uses.
 func verifyToolRun(exec verifyRunner) *run {

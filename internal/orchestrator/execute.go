@@ -22,8 +22,7 @@ import (
 func estimateTokens(prompt string) int { return len(prompt)/4 + 24000 }
 
 // solverCtx carries the collaborators one implementation attempt writes
-// through. The parent run's solver targets the main workspace and the board;
-// Best-of-N candidates target a worktree and stay off the board.
+// through: the parent run's solver targets the main workspace and the board.
 type solverCtx struct {
 	git       GitOps
 	ledger    *Ledger
@@ -37,15 +36,12 @@ type solverCtx struct {
 	push       bool         // false: never push (candidate mode)
 	tag        string       // "" parent; "candidate 2/3 (slug)" for candidate log lines
 	completed  []subtaskRef // subtasks this solver actually executed
-	lastSubID  string       // final subtask ID in execution order; "" disables turn-cap salvage (parent/single-solver)
-	capped     bool         // the final subtask hit the turn cap; its work was salvage-committed for judge verification
 	gate       gateEvidence // what the pre-commit and checkpoint gates learned about this subtask's coder work and its revise
 	// toolVerify is the verdict of the coder verify tool's last actual run and
 	// the worktree identity it was measured against, republished by the tool on
-	// every run. Zero until the coder calls the tool, and for a candidate
-	// solver, which binds no recorder. Written by the tool during the coder
-	// harness run and read by the pre-commit gate after it returns, on the
-	// goroutine that drives the subtask.
+	// every run. Zero until the coder calls the tool. Written by the tool during
+	// the coder harness run and read by the pre-commit gate after it returns,
+	// on the goroutine that drives the subtask.
 	toolVerify verifyToolPass
 	// verifyBound: bindVerifyTool has registered the verify tool on tools.
 	verifyBound bool
@@ -78,14 +74,6 @@ func runExecute(ctx context.Context, o *run) error {
 		return err
 	}
 
-	// Best-of-N replaces the single-solver execute with a candidate fan-out: N
-	// implementations of the shared plan race in isolated worktrees, off the board
-	// and never pushing, and a later phase judges them. Each candidate binds its
-	// own verify tool, rooted at its own worktree.
-	if o.d.Cfg.BestOfN >= 2 {
-		return o.runFanout(ctx)
-	}
-
 	ordered, err := topoOrder(o.subtasks)
 	if err != nil {
 		return fmt.Errorf("order subtasks: %w", err)
@@ -113,9 +101,7 @@ func runExecute(ctx context.Context, o *run) error {
 //
 // Ordering, since this mutates solver state mid-run: it runs between coder
 // harness runs, on the goroutine that drives the phase, so nothing reads
-// sc.tools concurrently. A Best-of-N fan-out cannot observe it at all - that
-// branch returns above, o.solver is untouched by the fan-out, and each
-// candidate binds its own tool inside runCandidate.
+// sc.tools concurrently.
 func (o *run) bindVerifyTool(sc *solverCtx, plan verifyPlan) {
 	if sc.verifyBound || o.d.WriteToolsForDir == nil {
 		return
@@ -132,9 +118,7 @@ func (o *run) bindVerifyTool(sc *solverCtx, plan verifyPlan) {
 
 // executeSubtaskWith runs one subtask end to end through the given solver:
 // skip-if-done, budget check, claim, model resolution, coder harness run, usage
-// accounting, commit, push, complete. Board ops (claim/heartbeat/complete/
-// release) run only when sc.boardOps and pushes only when sc.push, so a
-// Best-of-N candidate solver stays off the board and never pushes.
+// accounting, commit, push, complete.
 func (o *run) executeSubtaskWith(ctx context.Context, sc *solverCtx, sub subtaskRef) error {
 	d := o.d
 
@@ -170,16 +154,11 @@ func (o *run) executeSubtaskWith(ctx context.Context, sc *solverCtx, sub subtask
 
 	// Claim conflicts mean another agent owns the subtask - abort the run rather
 	// than skip, because the workspace is shared and we cannot safely proceed
-	// without ownership of the card we are about to build on. A candidate solver
-	// (boardOps false) never claims per-candidate; instead the RUN claims each
-	// subtask once when the first candidate reaches it, so the board shows
-	// in_progress during the race without N writers colliding.
+	// without ownership of the card we are about to build on.
 	if sc.boardOps {
 		if err := d.Ops.ClaimCard(ctx, sub.ID); err != nil {
 			return fmt.Errorf("claim subtask %s: %w", sub.ID, err)
 		}
-	} else {
-		o.claimSubtaskOnce(ctx, sub)
 	}
 
 	if err := o.executeClaimedWith(ctx, sc, sub); err != nil {
@@ -238,7 +217,7 @@ func (e *EmptySubtaskError) Error() string {
 // nil means commit: passed, no command resolved, or inconclusive (a timeout or
 // missing tool is not evidence of a defect). A failure gets exactly one fix pass
 // and one re-run; still red returns *VerifyParkedError, whose park path pushes
-// the refused tree as WIP. Solo only - candidates are verified by the judge.
+// the refused tree as WIP. Solo only.
 // exhausted (the coder spent its whole window) picks which sizing axes rise.
 func (o *run) preCommitVerify(ctx context.Context, sc *solverCtx, sub subtaskRef, exhausted bool) error {
 	// One assignment point, before any early return, so a verdict from an
@@ -504,10 +483,6 @@ func (o *run) executeClaimedWith(ctx context.Context, sc *solverCtx, sub subtask
 
 	res, pick, coderMaxTurns, err := o.runCoderWith(ctx, sc, sub, prompt)
 	if err != nil {
-		if o.salvageCapped(ctx, sc, sub, res, err) {
-			return nil
-		}
-
 		salvaged, serr := o.salvageSoloCapped(ctx, sc, sub, pick, spendBefore, res, err)
 		if salvaged {
 			return nil
@@ -705,18 +680,17 @@ func (o *run) releaseSubtask(ctx context.Context, cardID string) {
 // sc.coderModel (skipping any model already excluded this run), logs the pick,
 // runs the harness on sc.tools, and accounts for spend on sc.ledger for every
 // attempt. If the model proves incapable (*IncapableError) it
-// blacklists/excludes it via recoverIncapable and RE-SELECTS the next-best model
-// for the SAME subtask - the incapable model wrote nothing, so re-running is
-// clean (no git reset). The loop is bounded by recoverIncapable's per-card cap:
-// once exhausted it returns the wrapped park error. Any non-incapable run error
-// (transport, context limit, budget) is returned immediately, unwrapped of the
-// recovery loop. Returns the successful run's result, alongside the PICK that
-// attempt ran on - so its Model is the SELECTED catalog slug, not the
+// blacklists/excludes it via recoverIncapable and RE-SELECTS the next-best
+// model for the SAME subtask - the incapable model wrote nothing, so re-running
+// is clean (no git reset). The loop is bounded by recoverIncapable's per-card
+// cap: once exhausted it returns the wrapped park error. Any non-incapable run
+// error (transport, context limit, budget) is returned immediately, unwrapped
+// of the recovery loop. Returns the successful run's result, alongside the PICK
+// that attempt ran on - so its Model is the SELECTED catalog slug, not the
 // gateway-echoed ModelUsed, because a caller reporting a model outcome must key
-// the row the way Best-of-N rows are keyed (candidates.go's setPick), so the
-// outcome ledger groups both under one model. The rest of the Pick is
-// what tells that caller whether the selector got the bar it asked for, which
-// decides whether a failure may be charged to the model at all.
+// the row on the selected slug. The rest of the Pick is what tells that caller
+// whether the selector got the bar it asked for, which decides whether a
+// failure may be charged to the model at all.
 //
 // The third return is the turn window the run was configured with. A caller that
 // judges res.Turns against a window - the pre-commit gate does, to tell a coder
@@ -763,17 +737,13 @@ func (o *run) runCoderWith(ctx context.Context, sc *solverCtx, sub subtaskRef, p
 		// here - harmless, and it keeps that model out of its own review via this
 		// set plus o.excluded. Keyed on the slug we configured, which is what
 		// SelectReviewPanelReport's Exclude set compares against. newRun initializes the
-		// map unconditionally. selMu guards it: Best-of-N candidates write here in
-		// parallel; the review-phase read is sequenced after the fan-out's wg.Wait.
+		// map unconditionally. selMu guards it with the rest of the selection state.
 		o.selMu.Lock()
 		o.coderModels[model] = true
 		o.selMu.Unlock()
 
-		// Best-of-N candidates report spend against the PARENT card, not the subtask:
-		// report_usage is not claim-gated, and folding candidate spend onto the
-		// parent's token_usage is what lets a resumed run's trigger context (and thus
-		// degradeN) see it. The parent/single-solver solver (boardOps) reports on the
-		// subtask.
+		// A solver off the board (boardOps false) reports spend on the parent card;
+		// the board solver reports on the subtask.
 		target := sub.ID
 		if !sc.boardOps {
 			target = cfg.CardID
@@ -916,65 +886,15 @@ func subtaskBody(sub subtaskRef) string {
 	return sub.Title
 }
 
-// salvageCapped rescues a Best-of-N candidate that hit the turn cap on its
-// FINAL subtask: the work may well be complete (the observed failure mode is
-// turns burned on post-green re-verification, not missing work), and the judge
-// verifies every candidate in place - so the project's verify command, not the
-// model's self-report, is the completion authority. The tree is committed with
-// the sanitized-title fallback message - a capped run by definition never
-// completed via a successful finish call (that would have ended the run before
-// the cap could trip), so res.CompletionArgs is always empty here - and the
-// solver marked capped, but ONLY when the commit actually captures a change: a
-// clean tree (nothing to commit) has no diff - the only completion evidence a
-// capped run has - so it is NOT salvaged and the candidate drops exactly as it
-// would without this rescue path. runJudge admits a capped candidate only when
-// its verify passes. A cap on an EARLIER subtask is never salvaged - whole
-// subtasks are missing, which a green verify cannot expose - and the
-// parent/single-solver (boardOps) keeps its park-and-resume path.
-//
-// Turn-budget decision: the coder budget is laddered (complex 1.5x / critical
-// 2x the configured base via seedBudgetStep and coderTurnCfg) with deliberately
-// NO separate candidate cap - candidates run the same laddered coder budget.
-// The wrap-up nudge removes post-green dithering and this salvage removes the
-// cliff, so the extra headroom is spent only on genuinely productive work; a
-// flat candidate bump would only fund waste (see the turn-waste design spec).
-func (o *run) salvageCapped(ctx context.Context, sc *solverCtx, sub subtaskRef, res harness.Result, err error) bool {
-	var mte *MaxTurnsError
-	if sc.boardOps || sc.lastSubID == "" || sub.ID != sc.lastSubID || !errors.As(err, &mte) {
-		return false
-	}
-
-	commitMsg := finishCommitMessage(res.CompletionArgs)
-	if commitMsg == "" {
-		commitMsg = sanitizeTitle(sub.Title)
-	}
-
-	committed, cerr := sc.git.CommitWithMessage(ctx, commitMsg)
-	if cerr != nil || !committed {
-		// No commit (error or clean tree), no salvage: the diff is the only
-		// completion evidence a capped run has - an empty tree has none.
-		// The candidate drops.
-		return false
-	}
-
-	sc.capped = true
-
-	o.d.logCard(ctx, "%s: turn cap on final subtask %s - work committed; the judge's verify decides", sc.tag, sub.ID)
-
-	return true
-}
-
-// salvageSoloCapped rescues a single-solver (parent / mob session) subtask that hit
-// the turn cap - the run-1 failure mode: the work is complete and verified
-// in-run, but no turn is left for the finish call. Unlike the Best-of-N variant
-// (whose judge verifies every candidate later), the single solver has no judge,
-// so the authoritative verify runs HERE and gates the rescue: committed &&
-// verify actually ran && verify passed - the turn-waste campaign's contract,
-// never weakened. A skipped or unresolved verify plan is NOT a pass. On a pass
-// the subtask completes exactly like a finish-terminated run (push when sc.push,
-// then CompleteTask); on any other outcome the run parks unchanged and the
-// commit stays as WIP evidence for resume. Only the single-solver (boardOps)
-// path is eligible - a candidate solver is handled by salvageCapped.
+// salvageSoloCapped rescues a single-solver (parent / mob session) subtask that
+// hit the turn cap - the run-1 failure mode: the work is complete and verified
+// in-run, but no turn is left for the finish call. The authoritative verify
+// runs HERE and gates the rescue: committed && verify actually ran && verify
+// passed - the turn-waste campaign's contract, never weakened. A skipped or
+// unresolved verify plan is NOT a pass. On a pass the subtask completes exactly
+// like a finish-terminated run (push when sc.push, then CompleteTask); on any
+// other outcome the run parks unchanged and the commit stays as WIP evidence
+// for resume. Only a board solver (boardOps) is eligible.
 //
 // Return contract: (true, nil) means salvaged - the caller returns nil. (false,
 // nil) means not salvaged - the caller returns the original MaxTurnsError
@@ -1034,10 +954,10 @@ func (o *run) salvageSoloCapped(ctx context.Context, sc *solverCtx, sub subtaskR
 		return false, nil
 	}
 
-	// The authoritative verify: with no judge, the project's verify command - not
-	// the model's self-report - is the completion authority. A budget park during
-	// resolution or a skip (no command resolved) leaves the work unverified, which
-	// is NOT a pass: park with the commit standing as WIP evidence.
+	// The authoritative verify: the project's verify command - not the model's
+	// self-report - is the completion authority. A budget park during
+	// resolution or a skip (no command resolved) leaves the work unverified,
+	// which is NOT a pass: park with the commit standing as WIP evidence.
 	plan, verr := o.ensureVerify(ctx)
 	if verr != nil {
 		// A toolchain that implicated itself mid-run (e.g. a marker file the
@@ -1173,11 +1093,9 @@ func (o *run) logSoloCapPark(ctx context.Context, subID, reason string) {
 }
 
 // reportSoloOutcome reports one solo (boardOps) run's terminal model outcome
-// to CM's outcome ledger, keyed on the subtask card itself - not the parent,
-// deliberately unlike the Best-of-N judge's parent rollup. NCandidates is
-// always 1 and JudgeModel is always empty: there is no judge on the solo
-// path. Best-effort: a report failure only warns, mirroring every other
-// board write on this path.
+// to CM's outcome ledger, keyed on the subtask card itself - not the parent.
+// NCandidates is always 1 and JudgeModel is always empty. Best-effort: a
+// report failure only warns, mirroring every other board write on this path.
 //
 // Claim-gating: CM's report_model_outcome handler requires an active claim on
 // cardID, and complete_task atomically releases that claim on success -

@@ -1054,25 +1054,20 @@ func toolNames(t *testing.T, r *tools.Registry) []string {
 	return names
 }
 
-// TestRunFSMWiresPerDirFactories pins the Best-of-N per-candidate seam: Deps.
-// GitForDir must hand back a git handle that structurally cannot push (no
-// branch policy was set on it), and Deps.WriteToolsForDir must build the same
+// TestRunFSMWiresPerDirFactories: Deps.WriteToolsForDir must build the same
 // tool composition as the main Deps.WriteTools registry when pointed at the
 // same directory - proving writeToolsFor is the one source of truth behind
-// both the main call site and the per-candidate factory.
+// both the main call site and the factory the execute phase rebinds through.
 func TestRunFSMWiresPerDirFactories(t *testing.T) {
 	remote := setupBareRemote(t)
 	wsParent := t.TempDir()
 	ops := newFakeOps()
-
-	var gitForDir func(string) orchestrator.GitOps
 
 	var writeToolsForDir func(string, tools.Tool) *tools.Registry
 
 	var mainWriteTools *tools.Registry
 
 	swapRunOrchestrator(t, func(_ context.Context, d orchestrator.Deps) error {
-		gitForDir = d.GitForDir
 		writeToolsForDir = d.WriteToolsForDir
 		mainWriteTools = d.WriteTools
 
@@ -1087,20 +1082,10 @@ func TestRunFSMWiresPerDirFactories(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "completed", res.Reason)
 
-	require.NotNil(t, gitForDir, "Deps.GitForDir must be wired")
 	require.NotNil(t, writeToolsForDir, "Deps.WriteToolsForDir must be wired")
 	require.NotNil(t, mainWriteTools)
 
 	ws := filepath.Join(wsParent, "cmx-001")
-
-	// A candidate handle rooted at a worktree dir has no branch policy set on
-	// it: it structurally cannot push, matching the Deps.GitForDir contract.
-	candidateGit := gitForDir(filepath.Join(ws, ".worktrees", "c1"))
-	require.NotNil(t, candidateGit)
-
-	pushErr := candidateGit.Push(context.Background(), "cm/cmx-001-c1")
-	require.Error(t, pushErr)
-	assert.Contains(t, pushErr.Error(), "branch policy not set")
 
 	// WriteToolsForDir(ws) must build the identical toolset as the main
 	// WriteTools registry built for the same ws.
@@ -1109,12 +1094,12 @@ func TestRunFSMWiresPerDirFactories(t *testing.T) {
 	assert.ElementsMatch(t, toolNames(t, mainWriteTools), toolNames(t, forDirRegistry))
 }
 
-// TestRunFSMWiresSkillToolIntoCandidateRegistries: when a skills dir is
-// mounted, WriteToolsForDir must include the same skill tool the main
-// WriteTools registry gets - Best-of-N candidates race with full tool parity
-// instead of a skill-less write set. Swaps runOrchestrator, so it must not
-// run in parallel.
-func TestRunFSMWiresSkillToolIntoCandidateRegistries(t *testing.T) {
+// TestRunFSMWiresSkillToolIntoPerDirRegistries: when a skills dir is mounted,
+// WriteToolsForDir must include the same skill tool the main WriteTools
+// registry gets, so the registry the execute phase rebinds keeps full tool
+// parity instead of a skill-less write set. Swaps runOrchestrator, so it must
+// not run in parallel.
+func TestRunFSMWiresSkillToolIntoPerDirRegistries(t *testing.T) {
 	remote := setupBareRemote(t)
 	wsParent := t.TempDir()
 	ops := newFakeOps()
@@ -1148,13 +1133,13 @@ func TestRunFSMWiresSkillToolIntoCandidateRegistries(t *testing.T) {
 	require.NotNil(t, mainWriteTools)
 
 	ws := filepath.Join(wsParent, "cmx-001")
-	forDirRegistry := writeToolsForDir(filepath.Join(ws, ".worktrees", "c1"), nil)
+	forDirRegistry := writeToolsForDir(ws, nil)
 	require.NotNil(t, forDirRegistry)
 
 	require.Contains(t, toolNames(t, mainWriteTools), "skill",
 		"main registry must carry the skill tool when a skills dir is mounted")
 	assert.Contains(t, toolNames(t, forDirRegistry), "skill",
-		"candidate registries must carry the same skill tool as the main solver")
+		"the per-dir registry must carry the same skill tool as the main solver")
 	assert.ElementsMatch(t, toolNames(t, mainWriteTools), toolNames(t, forDirRegistry))
 }
 
@@ -2129,7 +2114,7 @@ func TestRunFSMPassesVerifyEnvToWriteTools(t *testing.T) {
 
 	for name, reg := range map[string]*tools.Registry{
 		"main workspace": mainWriteTools,
-		"candidate dir":  writeToolsForDir(t.TempDir(), nil),
+		"per-dir":        writeToolsForDir(t.TempDir(), nil),
 	} {
 		bash, ok := reg.Get("bash")
 		require.True(t, ok, name)
@@ -2652,13 +2637,13 @@ func TestReadRootsComeOnlyFromResolvedConfig(t *testing.T) {
 	assert.True(t, ok, "the planner's registry must carry the findings tool")
 
 	_, ok = captured.ReadTools.Get("record_finding")
-	assert.False(t, ok, "the shared read-only registry must not carry it: gate, review, judge, verify-propose and mob planning seats all use it, and mob round 0 is blind")
+	assert.False(t, ok, "the shared read-only registry must not carry it: gate, review, verify-propose and mob planning seats all use it, and mob round 0 is blind")
 
 	registries := map[string]*tools.Registry{
 		"diagnosis": captured.ReadTools,
 		"plan":      captured.PlanTools(),
 		"write":     captured.WriteTools,
-		"candidate": captured.WriteToolsForDir(filepath.Join(wsParent, "cmx-001"), nil),
+		"per-dir":   captured.WriteToolsForDir(filepath.Join(wsParent, "cmx-001"), nil),
 	}
 
 	for name, reg := range registries {

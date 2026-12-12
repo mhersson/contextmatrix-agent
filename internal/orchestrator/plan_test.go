@@ -1946,9 +1946,9 @@ func TestReadRootsReachThePlanningPrompts(t *testing.T) {
 
 // The card-level bar and budget are persisted on the parent card body, which is
 // the only persistence a resumed run can read. Without that marker there is no
-// restore path at all, and EVERY run resumed at execute/review/judge/integrate
-// silently reviews, fixes and fans out at the moderate default - even on a card
-// the planner called critical.
+// restore path at all, and EVERY run resumed at execute/review/integrate
+// silently reviews and fixes at the moderate default - even on a card the
+// planner called critical.
 func TestCardSizingSurvivesResume(t *testing.T) {
 	ops := &fakeOps{}
 	first := newRun(t.Context(), planTestDeps(ops, &planLLM{}), cmclient.TaskContext{Title: "Parent", Description: "parent body"})
@@ -1966,7 +1966,7 @@ func TestCardSizingSurvivesResume(t *testing.T) {
 		cmclient.TaskContext{Title: "Parent", Description: parentBody})
 
 	assert.Equal(t, registry.TierCritical, resumed.cardSizing.Bar,
-		"the review panel and the Best-of-N pool must not drop to moderate on resume")
+		"the review panel must not drop to moderate on resume")
 	assert.Equal(t, 2, resumed.cardSizing.Budget)
 	assert.Equal(t, "critical", resumed.cardPlannerBar, "the planner's own word stays recoverable")
 	assert.NotContains(t, resumed.taskDescription, "cm:meta", "the marker must never reach a model prompt")

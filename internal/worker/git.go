@@ -1088,16 +1088,16 @@ func (g *Git) MixedReset(ctx context.Context, ref string) error {
 }
 
 // HardReset moves the checked-out branch to ref, discarding the work tree.
-// Used to adopt the Best-of-N winner onto the card branch, to drop a resumed
-// run's diverged local tip, and to discard work a verify gate refused.
+// Used to drop a resumed run's diverged local tip and to discard work a phase
+// refused.
 func (g *Git) HardReset(ctx context.Context, ref string) error {
 	_, err := g.run(ctx, "reset", "--hard", ref)
 
 	return err
 }
 
-// DiffStat is Diff's --stat form, for judge prompts where the full diff
-// exceeds the token cap.
+// DiffStat is Diff's --stat form, for the checkpoint briefing where the full
+// diff exceeds its cap.
 func (g *Git) DiffStat(ctx context.Context, base string) (string, error) {
 	mergeBase, err := g.MergeBase(ctx, base, "HEAD")
 	if err != nil {

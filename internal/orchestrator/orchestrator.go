@@ -1,5 +1,5 @@
 // Package orchestrator drives an autonomous card through plan -> execute ->
-// judge -> document -> review -> integrate -> pr_gates -> done. Code owns all
+// document -> review -> integrate -> pr_gates -> done. Code owns all
 // inside phases. Each phase persists itself to the card BEFORE doing work, so the
 // stored phase always reads "in progress or interrupted".
 //
@@ -141,10 +141,6 @@ type Config struct {
 	// through, brainstorming skipped).
 	Interactive bool
 
-	// BestOfN, when >= 2, fans execute out into N candidate implementations
-	// judged before document. 0/1 = normal single-solver run.
-	BestOfN int
-
 	// Mob configures mob session discussions. Zero value = off.
 	Mob MobConfig
 
@@ -218,15 +214,11 @@ type Compaction struct {
 
 // Deps bundles the collaborators the FSM drives.
 type Deps struct {
-	Ops Ops
-	Git GitOps
-	// GitForDir returns a GitOps rooted at dir with NO branch policy set -
-	// guardPush fails closed, so candidate handles structurally cannot push.
-	// Used by Best-of-N to hand each candidate worktree its own git handle.
-	GitForDir func(dir string) GitOps
-	PR        PRCreator // opens the pull request in the integrate phase (gh CLI seam)
-	PRGates   PRGates   // checks/review polling in the pr_gates phase (gh CLI seam)
-	Client    llm.LLM
+	Ops     Ops
+	Git     GitOps
+	PR      PRCreator // opens the pull request in the integrate phase (gh CLI seam)
+	PRGates PRGates   // checks/review polling in the pr_gates phase (gh CLI seam)
+	Client  llm.LLM
 	// Executor runs every model run; required whenever a model runs. Client stays
 	// for the harness path.
 	Executor   Executor
@@ -235,9 +227,8 @@ type Deps struct {
 	WriteTools *tools.Registry // full toolset rooted at the workspace
 	// WriteToolsForDir builds the full write toolset rooted at dir, plus the
 	// caller's verify tool when it has one (a genuine nil interface when the run
-	// resolved no verify command). Used by Best-of-N to give each candidate
-	// worktree its own jailed tool registry, and by the execute phase to bind the
-	// solo solver's registry once the verify plan has resolved.
+	// resolved no verify command). The execute phase binds the solver's
+	// registry through it once the verify plan has resolved.
 	WriteToolsForDir func(dir string, verify tools.Tool) *tools.Registry
 	ReadTools        *tools.Registry // read-only subset for planner/reviewers
 	// PlanTools builds the plan phase's own registry: the read-only subset plus
@@ -275,12 +266,11 @@ type Deps struct {
 }
 
 // phaseOrder is the fixed forward sequence of phases. Run enters at the card's
-// persisted phase and never moves backward through this slice. The judge phase
-// is a no-op for normal single-solver runs (Cfg.BestOfN < 2); it races and picks
-// the Best-of-N winner between execute and document. The pr_gates phase is a
-// pass-through for a card with no gate flags; when gated it holds the card in
-// review until the PR's gates pass, and it owns the transition to done.
-var phaseOrder = []string{"plan", "execute", "judge", "document", "review", "integrate", "pr_gates", "done"}
+// persisted phase and never moves backward through this slice. The pr_gates
+// phase is a pass-through for a card with no gate flags; when gated it holds
+// the card in review until the PR's gates pass, and it owns the transition to
+// done.
+var phaseOrder = []string{"plan", "execute", "document", "review", "integrate", "pr_gates", "done"}
 
 // phaseFn is a single phase's body.
 type phaseFn func(context.Context) error
@@ -295,46 +285,23 @@ type run struct {
 	// solver is the parent run's implementation seam: the collaborators the
 	// execute phase writes each subtask through (main-workspace git and tools,
 	// the run ledger, the run's coder-model resolver) plus the board-ops/push
-	// flags. Built in newRun bound to the run's own collaborators; Best-of-N
-	// derives additional candidate solvers that target worktrees and stay off
-	// the board.
+	// flags. Built in newRun bound to the run's own collaborators.
 	solver *solverCtx
-
-	// Best-of-N fan-out state (Cfg.BestOfN >= 2). candidates holds every
-	// candidate implementation raced inside execute; winner is the one the judge
-	// selects; judgeModel is the model the judge phase runs on; notes fans mid-run
-	// human turns out to the live candidates. All nil/empty for a single-solver
-	// run.
-	candidates []*candidate
-	winner     *candidate // set by the judge phase when it picks a winner.
-	judgeModel string     // the model the judge phase ran on ("" for an auto-win or fallback).
-	notes      *userNotes
-
-	// First-arrival subtask claims (Best-of-N only). The run - not any single
-	// candidate - claims each subtask once, when the first candidate reaches
-	// it, so the board shows in_progress while the race runs (and CM's parent
-	// auto-transition fires on the first claim). subClaimMu guards claimedSubs;
-	// stopSubHB stops the fan-out heartbeater that keeps those claims alive
-	// against CM's stall sweep until the winner replay completes them (nil when
-	// no heartbeater is running).
-	subClaimMu  sync.Mutex
-	claimedSubs map[string]bool
-	stopSubHB   func()
 
 	// Plan-phase outputs, consumed by later phases. Set by runPlan, or - on
 	// resume - pre-loaded by reconcile from SubtaskStates before any phase runs.
 	subtasks []subtaskRef
 	// cardSizing is the card-level bar and budget, seeded from the planner's
 	// card_tier and persisted in the parent body marker so a resumed run sizes
-	// its review panel and Best-of-N pool the same way. cardPlannerBar is the
+	// its review panel the same way. cardPlannerBar is the
 	// planner's own word (see subtaskRef.PlannerBar).
 	cardSizing     sizing
 	cardPlannerBar string
 
 	// curPhase is the phase currently executing, set by the sequential FSM loop
 	// in execute BEFORE each phase runs and read by spendAndReport to tag usage
-	// reports. Written only by that loop (never by a concurrent candidate or
-	// mob seat), so it needs no synchronization: the fan-out reads it while the
+	// reports. Written only by that loop (never by a concurrent mob seat or
+	// panel child), so it needs no synchronization: those read it while the
 	// loop is blocked inside the phase.
 	curPhase string
 
@@ -347,8 +314,8 @@ type run struct {
 	// watchdog sees output during a long reasoning turn. nil without an emitter.
 	progress *progressMarker
 
-	// usageLimit is the first subscription usage limit any run hit; candidates,
-	// seats and panel children record into it concurrently.
+	// usageLimit is the first subscription usage limit any run hit; seats and
+	// panel children record into it concurrently.
 	usageLimit atomic.Pointer[UsageLimitError]
 
 	// body is the live parent-card body the FSM accumulates run history into
@@ -410,9 +377,8 @@ type run struct {
 	reviewSummary string
 
 	// selMu guards the shared model-selection state (coderModels, reselects,
-	// excluded) so the Best-of-N fan-out's parallel candidate goroutines - which
-	// all run through runCoderWith and recoverIncapable - never race on it. The
-	// single-threaded parent execute path acquires it uncontended (a no-op).
+	// excluded) and the pin-warning guards. Every caller runs on the phase
+	// goroutine today, so it is uncontended.
 	selMu sync.Mutex
 
 	// coderModels records every distinct model that coded a subtask during
@@ -506,9 +472,8 @@ type run struct {
 
 	// shortfallWarned guards the once-per-run advisory for a selection that
 	// could not be served at the tier it asked for, keyed per phase, role and
-	// the requested -> met bar pair. shortfallMu guards it and NOTHING else:
-	// the Best-of-N candidate resolver holds selMu across a selection, so an
-	// advisory raised from there must not reach for selMu.
+	// the requested -> met bar pair. shortfallMu guards it and NOTHING else, so
+	// an advisory never takes selMu.
 	shortfallMu     sync.Mutex
 	shortfallWarned map[string]bool
 
@@ -603,7 +568,6 @@ type run struct {
 
 	planFn      phaseFn
 	executeFn   phaseFn
-	judgeFn     phaseFn
 	documentFn  phaseFn
 	reviewFn    phaseFn
 	integrateFn phaseFn
@@ -613,9 +577,9 @@ type run struct {
 
 // verifyRunner runs a verify command (argv) rooted at dir with a per-command
 // timeout and extra KEY=VALUE env, and reports the raw execution outcome. dir is
-// the review workspace for the review gate and the candidate worktree for the
-// Best-of-N judge. classifyVerify turns the outcome into the tri-state result;
-// the default runner is verifyexec.Exec, and tests inject a stub.
+// the workspace the gate runs in. classifyVerify turns the outcome into the
+// tri-state result; the default runner is verifyexec.Exec, and tests inject a
+// stub.
 type verifyRunner func(ctx context.Context, dir string, argv []string, timeout time.Duration, extraEnv []string) verifyexec.Outcome
 
 // dataURLs encodes card image blobs as base64 data URLs for OpenAI image_url
@@ -646,10 +610,8 @@ func newRun(ctx context.Context, d Deps, tc cmclient.TaskContext) *run {
 	o := &run{
 		d:  d,
 		tc: tc,
-		// The run ledger spans the shared phases; effectiveCeiling scales it for
-		// Best-of-N (N execute allowances plus one for plan/judge/document/review/
-		// integrate). For BestOfN < 2 effectiveCeiling degenerates to MaxCardCost,
-		// so a single-solver run keeps the plain ceiling.
+		// effectiveCeiling adds the mob discussion term when mob is on;
+		// otherwise the run keeps the plain MaxCardCost ceiling.
 		ledger: NewLedger(effectiveCeiling(d.Cfg), tc.ReportedCostUSD),
 	}
 
@@ -697,8 +659,8 @@ func newRun(ctx context.Context, d Deps, tc cmclient.TaskContext) *run {
 	}
 
 	o.grounding = grounding
-	// verifyexec.Exec matches verifyRunner: the review gate passes the workspace,
-	// the judge passes each candidate worktree, and both pass the plan's timeout/env.
+	// verifyexec.Exec matches verifyRunner: the gates pass the workspace and the
+	// plan's timeout/env.
 	o.runVerify = verifyexec.Exec
 
 	o.seatDebug = d.SeatDebugWriter
@@ -712,7 +674,6 @@ func newRun(ctx context.Context, d Deps, tc cmclient.TaskContext) *run {
 
 	o.planFn = func(ctx context.Context) error { return runPlan(ctx, o) }
 	o.executeFn = func(ctx context.Context) error { return runExecute(ctx, o) }
-	o.judgeFn = func(ctx context.Context) error { return runJudge(ctx, o) }
 	o.documentFn = func(ctx context.Context) error { return runDocument(ctx, o) }
 	o.reviewFn = func(ctx context.Context) error { return runReview(ctx, o) }
 	o.integrateFn = func(ctx context.Context) error { return runIntegrate(ctx, o) }
@@ -729,8 +690,6 @@ func (o *run) phaseFnFor(phase string) phaseFn {
 		return o.planFn
 	case "execute":
 		return o.executeFn
-	case "judge":
-		return o.judgeFn
 	case "document":
 		return o.documentFn
 	case "review":
@@ -774,9 +733,8 @@ func (o *run) execute(ctx context.Context) error {
 		start = "plan"
 	}
 
-	// Judge state is container-local (candidate worktrees, verify results, the
-	// raced diffs) and never persisted, so a run that crashed in judge cannot be
-	// resumed there - re-enter at execute to re-race the fan-out.
+	// Older agents persisted a judge phase after execute; such a card resumes at
+	// execute, which skips its finished subtasks.
 	if start == "judge" {
 		start = "execute"
 	}
@@ -1033,10 +991,9 @@ const reselectCap = 3
 // the caller can simply re-select and re-run the same unit; no git reset is
 // needed.
 func (o *run) recoverIncapable(ctx context.Context, ie *IncapableError) error {
-	// Exclusion and the cap check must be atomic: under a Best-of-N fan-out,
-	// parallel candidates share o.reselects and o.excluded, and the cap is a
-	// single shared budget. Hold selMu across the whole mutation, then release
-	// before the advisory I/O.
+	// Exclusion and the cap check run under selMu as one step: the cap is one
+	// budget shared by every phase that re-selects. Release before the advisory
+	// I/O.
 	o.selMu.Lock()
 
 	if o.excluded == nil {
@@ -1073,8 +1030,7 @@ func (o *run) recoverIncapable(ctx context.Context, ie *IncapableError) error {
 	return nil
 }
 
-// excludedModels returns a copy of the run's exclusion set, safe to hand to a
-// selector while Best-of-N candidates may be growing the original.
+// excludedModels returns a copy of the run's exclusion set, read under selMu.
 func (o *run) excludedModels() map[string]bool {
 	o.selMu.Lock()
 	defer o.selMu.Unlock()

@@ -49,7 +49,7 @@ flowchart LR
     subgraph work["contextmatrix-agent work · one Docker container per card and per run kind"]
         direction TB
         W["Clone repo · claim the card<br/>Cut cm/&lt;card-id&gt; (Jira cards: cm/&lt;card-id&gt;-&lt;KEY&gt;)"]
-        FSM["Orchestrator FSM - mode-gated on Cfg.Interactive<br/>plan → execute → judge → document → review → integrate → pr_gates → done"]
+        FSM["Orchestrator FSM - mode-gated on Cfg.Interactive<br/>plan → execute → document → review → integrate → pr_gates → done"]
         HITL["HITL: brainstorming for creative cards,<br/>plus plan-approval &amp; review-decision human gates"]
         AUTO["Autonomous: gates auto-passed, brainstorming skipped"]
         W --> FSM
@@ -69,15 +69,9 @@ flowchart LR
   read-only review subagents, commits and pushes incrementally, and finalizes
   with an autosquash + force-push.
 
-Two per-card execution strategies layer on top of the FSM, both switched on by
-card fields set in ContextMatrix:
+One per-card execution strategy layers on top of the FSM, switched on by a
+card field set in ContextMatrix:
 
-- **Best-of-N** (`best_of_n` ≥ 2) - after planning, the worker races N
-  candidate implementations in parallel git worktrees, each with its own
-  budget ledger and an auto-selected coder model (distinct models where the
-  eligible pool allows, wrapping around when it is smaller than N); a judge
-  phase picks the winner, which is adopted onto the main clone and pushed.
-  Losing candidates never push and are removed.
 - **Mob session** (`mob_participants` ≥ 2) - the plan and review phases
   convene a moderated multi-seat discussion over the A2A protocol (loopback
   JSON-RPC seats plus optional registered guest agents); when the card's
@@ -86,8 +80,7 @@ card fields set in ContextMatrix:
   tier-gated via the checkpoint min-tier. The decision model synthesizes each
   group's answer into the phase's normal output, and the live transcript
   streams to the card's chat tab on the board. Discussions degrade to the solo
-  path rather than failing the run, and mob session composes freely with a
-  Best-of-N execute race.
+  path rather than failing the run.
 
 A project flagged as a **proof of concept** in ContextMatrix (`poc` on the
 trigger payload) runs its cards on a lighter bar: tests cover the main

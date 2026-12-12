@@ -117,11 +117,3 @@ func TestMobConfigExecuteMapping(t *testing.T) {
 		})
 	}
 }
-
-func TestResolveBestOfN(t *testing.T) {
-	live := orchestrator.MobConfig{Participants: 3, Execute: true}
-
-	assert.Equal(t, 0, resolveBestOfN(3, live), "mob coding takes priority")
-	assert.Equal(t, 3, resolveBestOfN(3, orchestrator.MobConfig{Participants: 3}), "no execute, BoN untouched")
-	assert.Equal(t, 0, resolveBestOfN(0, live), "no BoN, nothing to zero")
-}

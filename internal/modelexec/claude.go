@@ -30,12 +30,12 @@ type ClaudeConfig struct {
 	// Home is Spec.Home of every run; "" = os.UserHomeDir(). It is the worker
 	// user's real HOME, not a temp dir: the commands the Bash tool runs inherit
 	// it, and a temp HOME would hide git's global config (credential helper),
-	// GOPATH/GOCACHE, the gh config and package caches. Panel children and
-	// Best-of-N candidates run concurrently in it (vendorkit names its per-run
-	// files uniquely), and resume needs the same Home and Dir. vendorkit never
-	// prunes Home/.vendorkit/sessions: the container is disposed after the
-	// card run, so its lifetime is the retention. The Home is never created
-	// or removed here.
+	// GOPATH/GOCACHE, the gh config and package caches. Panel children run
+	// concurrently in it (vendorkit names its per-run files uniquely), and
+	// resume needs the same Home and Dir. vendorkit never prunes
+	// Home/.vendorkit/sessions: the container is disposed after the card run,
+	// so its lifetime is the retention. The Home is never created or removed
+	// here.
 	Home string
 }
 

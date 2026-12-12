@@ -25,9 +25,9 @@ const modelProgressInterval = 30 * time.Second
 // progressMarker turns streamed model fragments into a throttled liveness
 // signal. Fragments are raw model output - unredacted, and a secret can span
 // two of them - so the marker never reads them and its event carries no data.
-// One marker serves the whole run: mob seats, review specialists and Best-of-N
-// candidates stream concurrently, and the watchdog needs one signal per
-// container, not one per model run.
+// One marker serves the whole run: mob seats and review specialists stream
+// concurrently, and the watchdog needs one signal per container, not one per
+// model run.
 type progressMarker struct {
 	emit *events.Emitter
 	now  func() time.Time

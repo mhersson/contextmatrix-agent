@@ -385,30 +385,6 @@ func TestDiscussionPanelSelectionsReachTheTranscript(t *testing.T) {
 	}
 }
 
-// TestJudgeSelectionReachesTheTranscript covers the Best-of-N judge, the pick
-// that decides which branch ships.
-func TestJudgeSelectionReachesTheTranscript(t *testing.T) {
-	var transcript bytes.Buffer
-
-	client := &planLLM{responses: []llm.Response{
-		stopResp(`{"winner": 1, "ranking": [1, 2], "rationale": "c1 wins.", "notes": []}`, 0.02),
-	}}
-	cands := []*candidate{
-		judgeCandidate(1, "alpha/coder", "dir-c1", "DIFF_ONE"),
-		judgeCandidate(2, "beta/coder", "dir-c2", "DIFF_TWO"),
-	}
-	o := newJudgeRun(t, &fakeOps{}, &fakeGit{}, client, cands, map[string]bool{"dir-c1": true, "dir-c2": true})
-	o.d.Registry = twoCoderRegistry()
-	o.d.Emit = events.NewEmitter(nil, &transcript)
-
-	require.NoError(t, runJudge(context.Background(), o))
-
-	sels := selectionsForPhase(modelSelections(t, &transcript), "best-of-n judge")
-	require.Len(t, sels, 1)
-	assert.Equal(t, o.judgeModel, sels[0].Model)
-	assert.Equal(t, "complex", sels[0].TierRequested)
-}
-
 // TestReviewGateSelectionIsRecordedWhenTheGateModelRuns pairs with the promoted
 // case below: a human turn reaches the classification model, so the phase
 // records the one selection that ran.
@@ -484,61 +460,6 @@ func TestVerifyProposeSelectionReachesTheTranscript(t *testing.T) {
 	assert.Equal(t, "simple", sels[0].TierRequested, "the proposal is a cheap read-only step")
 	assert.NotEmpty(t, sels[0].Model)
 	assert.Empty(t, sels[0].Subtask)
-}
-
-// TestFanoutCandidateSelectionsReachTheTranscript covers the Best-of-N seat
-// selection: one event per candidate, so the fan-out's model spread is
-// countable from the transcript.
-func TestFanoutCandidateSelectionsReachTheTranscript(t *testing.T) {
-	var transcript bytes.Buffer
-
-	d, _, _ := fanoutDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, 3)
-	d.Emit = events.NewEmitter(nil, &transcript)
-
-	o := newFanoutRun(t, d, []subtaskRef{{ID: "SUB-1", Title: "First", Sizing: seedSizing("simple")}}, 0)
-
-	require.NoError(t, o.runFanout(context.Background()))
-
-	sels := modelSelections(t, &transcript)
-	for i := 1; i <= 3; i++ {
-		seat := selectionsForPhase(sels, candidatePhase(i))
-		require.Len(t, seat, 1, "candidate %d records its seat selection", i)
-		assert.Equal(t, "moderate", seat[0].TierRequested, "the fan-out seats on the card tier")
-		assert.Empty(t, seat[0].Subtask, "the seat is chosen before any subtask runs")
-	}
-}
-
-// TestCandidateRepickRecordsTheSubtaskItRepickedFor covers the third unnamed
-// site. A candidate whose model proves harness-incapable re-picks mid-run, and
-// the replacement selection names the subtask it will run: without it the
-// transcript shows a second model for the candidate with no way to place it.
-func TestCandidateRepickRecordsTheSubtaskItRepickedFor(t *testing.T) {
-	var transcript bytes.Buffer
-
-	client := &modelAwareLLM{incapable: map[string]bool{"solo/coder": true}}
-	d, _, _ := fanoutDeps(t, &fakeOps{}, &fakeGit{}, client, 1)
-	d.Registry = registry.NewRegistryFromParts(
-		llm.Catalog{
-			{ID: "solo/coder", ContextLength: 200000, SupportedParameters: []string{"tools"}, PromptPricePerTok: 1e-6},
-			{ID: "capgood/default", ContextLength: 200000, SupportedParameters: []string{"tools"}},
-		},
-		registry.Priors{Models: map[string]registry.PriorEntry{"solo/coder": coderPrior(0.9)}},
-		nil, nil, "capgood/default",
-	)
-	d.Emit = events.NewEmitter(nil, &transcript)
-
-	o := newFanoutRun(t, d, []subtaskRef{{ID: "SUB-1", Title: "First", Sizing: seedSizing("moderate")}}, 0)
-
-	require.NoError(t, o.runFanout(context.Background()))
-
-	sels := selectionsForPhase(modelSelections(t, &transcript), candidatePhase(1))
-	require.Len(t, sels, 2, "the seat selection, then the re-pick after the incapable model")
-
-	assert.Equal(t, "solo/coder", sels[0].Model)
-	assert.Empty(t, sels[0].Subtask, "the seat is chosen before any subtask runs")
-
-	assert.Equal(t, "capgood/default", sels[1].Model, "the re-pick names the replacement")
-	assert.Equal(t, "SUB-1", sels[1].Subtask, "and the subtask that replacement runs")
 }
 
 // TestEmitOrchestratorModelSelectionProvenance is a focused unit test covering

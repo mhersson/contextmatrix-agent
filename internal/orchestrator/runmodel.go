@@ -134,7 +134,7 @@ func (o *run) runModel(ctx context.Context, reg *tools.Registry, prompt, model s
 // runModelCfg is the phase-run choke point wrapping execRun. It times the
 // call and returns the wall-clock duration alongside the result so every caller
 // can report it to CM by return value - never via a shared field on run, which
-// concurrent Best-of-N candidates and mob seats would race on.
+// a concurrent caller would race on.
 func (o *run) runModelCfg(ctx context.Context, scope runScope, reg *tools.Registry, prompt, model string, cfg harness.Config) (harness.Result, time.Duration, error) {
 	client := &lastReplyClient{LLM: o.d.Client}
 
@@ -247,11 +247,8 @@ func (c *lastReplyClient) record(resp llm.Response) {
 // observability telemetry (o.curPhase supplies the phase). A report failure is
 // advisory: warned as warnMsg with card_id, any extraAttrs, and the error -
 // never propagated. On success, the response's server-priced card total is
-// synced into the RUN ledger (o.ledger, deliberately not the ledger parameter:
-// Best-of-N candidates charge their own sub-ledgers locally but all report
-// against the shared parent card, and syncing that total into one candidate
-// would bill it for its siblings). This is what keeps the ceiling enforcing
-// when a gateway reports no per-call cost.
+// synced into the RUN ledger (o.ledger), which owns the card's ceiling. This is
+// what keeps the ceiling enforcing when a gateway reports no per-call cost.
 func (o *run) spendAndReport(ctx context.Context, ledger *Ledger, targetCardID, warnMsg string,
 	res harness.Result, configuredModel, step string, dur time.Duration, extraAttrs ...any,
 ) string {

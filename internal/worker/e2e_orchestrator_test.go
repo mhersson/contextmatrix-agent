@@ -726,10 +726,10 @@ func TestOrchestratorEndToEndHappyPath(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "completed", res.Reason)
 
-	// --- phase order: plan, execute, judge, document, review, integrate, pr_gates, done -----
-	// judge is persisted like every phase even on a normal run, where its body is a no-op;
-	// so is pr_gates, whose body is a pass-through when the card carries no gate flags.
-	assert.Equal(t, []string{"plan", "execute", "judge", "document", "review", "integrate", "pr_gates", "done"}, ops.phases,
+	// --- phase order: plan, execute, document, review, integrate, pr_gates, done -----
+	// pr_gates is persisted like every phase even when its body is a pass-through
+	// (the card carries no gate flags).
+	assert.Equal(t, []string{"plan", "execute", "document", "review", "integrate", "pr_gates", "done"}, ops.phases,
 		"phases must be persisted in forward order exactly once each")
 
 	// --- subtask wiring: two create_card calls with parent + the dep edge ---
@@ -925,9 +925,9 @@ func TestOrchestratorEndToEndFixLoop(t *testing.T) {
 	assert.Equal(t, 1, ops.count("IncrementReviewAttempts"),
 		"the single rejection increments review attempts once")
 
-	// The run still reached integrate and done (judge and pr_gates are persisted
-	// no-ops on a normal, ungated run).
-	assert.Equal(t, []string{"plan", "execute", "judge", "document", "review", "integrate", "pr_gates", "done"}, ops.phases)
+	// The run still reached integrate and done (pr_gates is a persisted no-op on
+	// an ungated run).
+	assert.Equal(t, []string{"plan", "execute", "document", "review", "integrate", "pr_gates", "done"}, ops.phases)
 	assert.Equal(t, 1, ops.count("TransitionCard"), "parent transitions to done")
 
 	// --- origin's integrated history is autosquashed: NO fixup! subjects ----

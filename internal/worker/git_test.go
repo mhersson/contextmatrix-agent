@@ -599,7 +599,7 @@ func TestPushGuardDenylistRegardless(t *testing.T) {
 
 // TestPushGuardOwnsTheDerivedBranch: once the policy is locked to a Jira-keyed
 // card branch, that exact name is pushable, plain and forced, while the
-// un-keyed name and a Best-of-N candidate branch are not.
+// un-keyed name and a suffixed branch are not.
 func TestPushGuardOwnsTheDerivedBranch(t *testing.T) {
 	t.Parallel()
 
@@ -617,7 +617,7 @@ func TestPushGuardOwnsTheDerivedBranch(t *testing.T) {
 		{"plain push to the derived branch", branch, false, true},
 		{"force push to the derived branch", branch, true, true},
 		{"plain push to the un-keyed name", "cm/cmx-001", false, false},
-		{"force push to a candidate branch", branch + "-c1", true, false},
+		{"force push to a suffixed branch", branch + "-c1", true, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1441,11 +1441,10 @@ func TestDeleteBranchWithDerivedNames(t *testing.T) {
 	assert.NotEmpty(t, strings.TrimSpace(out), "the card branch survives")
 }
 
-// TestCandidateGitCannotPush pins the structural safety property GitForDir
-// relies on: a Git handle whose SetBranchPolicy was never called - exactly
-// what a candidate worktree handle looks like - refuses every push, even to a
-// cm/-namespaced branch, because guardPush is fail-closed on the zero value.
-func TestCandidateGitCannotPush(t *testing.T) {
+// TestGitWithoutBranchPolicyCannotPush: a Git handle whose SetBranchPolicy was
+// never called refuses every push, even to a cm/-namespaced branch, because
+// guardPush is fail-closed on the zero value.
+func TestGitWithoutBranchPolicyCannotPush(t *testing.T) {
 	t.Parallel()
 
 	g := NewGit(t.TempDir(), "", "", "") // no SetBranchPolicy call

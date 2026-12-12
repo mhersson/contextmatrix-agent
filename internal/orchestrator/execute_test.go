@@ -1126,138 +1126,11 @@ func TestCoderRunSimpleTierCapsAtBase(t *testing.T) {
 	require.ErrorAs(t, err, &mte)
 }
 
-// TestSalvageCappedFinalSubtask proves a turn-capped final subtask is still
-// committed and the solver marked capped, not dropped. A genuinely capped run
-// never calls finish (a successful finish call would end the run cleanly
-// before the cap ever trips), so res.CompletionArgs is always empty here -
-// the salvage commit message is the sanitized-title fallback, proving the
-// salvage path no longer scrapes free text for a commit message.
-func TestSalvageCappedFinalSubtask(t *testing.T) {
-	ops := &fakeOps{}
-	// Five burn turns == MaxTurns(5) from execTestDeps: the coder run caps
-	// without ever calling finish.
-	client := &planLLM{responses: []llm.Response{
-		burnResp(""), burnResp(""), burnResp(""), burnResp(""),
-		burnResp("wrapping up"),
-	}}
-	d := execTestDeps(ops, &fakeGit{committed: true}, client)
-	// execTestDeps defaults MaxTurns to 20 (avoids the wrapUpTurns==MaxTurns
-	// nudge-at-turn-0 quirk for unrelated fixtures); this test scripts exactly
-	// 5 burn turns and needs the cap to trip on the 5th.
-	d.Cfg.MaxTurns = 5
-	o := newExecRun(d, nil, 0)
-
-	cg := &fakeGit{committed: true}
-	sc := &solverCtx{
-		git: cg, ledger: NewLedger(0, 0), tools: d.WriteTools,
-		workspace: "ws", coderModel: o.resolveCoderModel,
-		boardOps: false, push: false, tag: "candidate 1/1",
-		lastSubID: "SUB-2",
-	}
-
-	sub := subtaskRef{ID: "SUB-2", Title: "Final", Sizing: seedSizing("simple")}
-	require.NoError(t, o.executeSubtaskWith(context.Background(), sc, sub),
-		"a cap on the final subtask is salvaged, not dropped")
-
-	assert.True(t, sc.capped, "the solver is marked capped")
-	require.NotEmpty(t, cg.commitMsgs, "the worktree is committed")
-	assert.Equal(t, "feat: final", cg.commitMsgs[len(cg.commitMsgs)-1],
-		"a capped run never called finish, so the salvage commit uses the sanitized-title fallback, not the trailing prose")
-	require.Len(t, sc.completed, 1)
-	assert.Equal(t, "SUB-2", sc.completed[0].ID, "the salvaged subtask counts as completed for winner replay")
-}
-
-// TestNoSalvageOnCleanTree proves a capped candidate whose final-subtask tree
-// is clean (nothing to commit) is NOT salvaged: CommitWithMessage returning
-// (false, nil) means there is no diff, and an empty tree carries no completion
-// evidence for the judge's verify gate to ride on.
-func TestNoSalvageOnCleanTree(t *testing.T) {
-	ops := &fakeOps{}
-	// Five burn turns == MaxTurns(5) from execTestDeps: the coder run caps.
-	client := &planLLM{responses: []llm.Response{
-		burnResp(""), burnResp(""), burnResp(""), burnResp(""),
-		burnResp("wrapping up"),
-	}}
-	d := execTestDeps(ops, &fakeGit{committed: true}, client)
-	d.Cfg.MaxTurns = 5
-	o := newExecRun(d, nil, 0)
-
-	cg := &fakeGit{committed: false}
-	sc := &solverCtx{
-		git: cg, ledger: NewLedger(0, 0), tools: d.WriteTools,
-		workspace: "ws", coderModel: o.resolveCoderModel,
-		boardOps: false, push: false, tag: "candidate 1/1",
-		lastSubID: "SUB-2",
-	}
-
-	sub := subtaskRef{ID: "SUB-2", Title: "Final", Sizing: seedSizing("simple")}
-	err := o.executeSubtaskWith(context.Background(), sc, sub)
-	require.Error(t, err, "a clean tree on the final subtask must not be salvaged")
-
-	var mte *MaxTurnsError
-	require.ErrorAs(t, err, &mte)
-	assert.False(t, sc.capped, "the solver is not marked capped when nothing was committed")
-	assert.Empty(t, sc.completed, "no subtask counts as completed when salvage is refused")
-}
-
-func TestSalvageFallsBackToTitleCommitMessage(t *testing.T) {
-	ops := &fakeOps{}
-	client := &planLLM{responses: []llm.Response{
-		burnResp(""), burnResp(""), burnResp(""), burnResp(""), burnResp("no commit line here"),
-	}}
-	d := execTestDeps(ops, &fakeGit{committed: true}, client)
-	// execTestDeps defaults MaxTurns to 20; this test scripts exactly 5 burn
-	// turns and needs the cap to trip on the 5th.
-	d.Cfg.MaxTurns = 5
-	o := newExecRun(d, nil, 0)
-
-	cg := &fakeGit{committed: true}
-	sc := &solverCtx{
-		git: cg, ledger: NewLedger(0, 0), tools: d.WriteTools,
-		workspace: "ws", coderModel: o.resolveCoderModel,
-		boardOps: false, push: false, tag: "candidate 1/1",
-		lastSubID: "SUB-2",
-	}
-
-	require.NoError(t, o.executeSubtaskWith(context.Background(), sc,
-		subtaskRef{ID: "SUB-2", Title: "Final", Sizing: seedSizing("simple")}))
-	require.NotEmpty(t, cg.commitMsgs)
-	assert.Equal(t, "feat: final", cg.commitMsgs[len(cg.commitMsgs)-1])
-}
-
-func TestNoSalvageOnEarlierSubtask(t *testing.T) {
-	ops := &fakeOps{}
-	client := &planLLM{responses: []llm.Response{
-		burnResp(""), burnResp(""), burnResp(""), burnResp(""), burnResp(""),
-	}}
-	d := execTestDeps(ops, &fakeGit{committed: true}, client)
-	// execTestDeps defaults MaxTurns to 20; this test scripts exactly 5 burn
-	// turns and needs the cap to trip on the 5th.
-	d.Cfg.MaxTurns = 5
-	o := newExecRun(d, nil, 0)
-
-	cg := &fakeGit{committed: true}
-	sc := &solverCtx{
-		git: cg, ledger: NewLedger(0, 0), tools: d.WriteTools,
-		workspace: "ws", coderModel: o.resolveCoderModel,
-		boardOps: false, push: false, tag: "candidate 1/1",
-		lastSubID: "SUB-9", // the capped subtask is NOT the final one
-	}
-
-	err := o.executeSubtaskWith(context.Background(), sc, subtaskRef{ID: "SUB-2", Title: "Mid", Sizing: seedSizing("simple")})
-	require.Error(t, err, "a cap on an earlier subtask still drops the candidate")
-
-	var mte *MaxTurnsError
-	require.ErrorAs(t, err, &mte)
-	assert.False(t, sc.capped)
-	assert.Empty(t, cg.commitMsgs, "nothing is committed for a non-final cap")
-}
-
 // TestSoloTurnCapSalvagedWhenVerifyPasses proves the single-solver (parent /
 // mob session) rescue: a capped subtask whose committed work passes the authoritative
 // verify completes exactly like a finish-terminated run - pushed and marked
-// done - instead of parking. The single solver has no judge, so the verify runs
-// inline and is the completion authority.
+// done - instead of parking. The verify runs inline and is the completion
+// authority.
 func TestSoloTurnCapSalvagedWhenVerifyPasses(t *testing.T) {
 	ops := &fakeOps{}
 	git := &fakeGit{committed: true} // a dirty tree the salvage commit captures
@@ -2285,31 +2158,6 @@ func TestSoloTurnCapToolchainSentinelReportsNoOutcome(t *testing.T) {
 	assert.Empty(t, ops.reportOutcomes, "a toolchain-missing park must not report a model outcome")
 }
 
-// TestCandidateCompletionDoesNotReportSoloOutcome proves the solo-outcome
-// report stays board-ops only: a Best-of-N candidate (boardOps false) that
-// finishes a subtask normally must not emit any ReportModelOutcomes call -
-// candidate outcomes are reported once, in aggregate, by the judge's adoption
-// tail (reportCandidateOutcomes), never per-subtask. Pins that this task's
-// change leaves the Best-of-N reporting path untouched.
-func TestCandidateCompletionDoesNotReportSoloOutcome(t *testing.T) {
-	ops := &fakeOps{}
-	client := &planLLM{responses: []llm.Response{finishResp("feat: x", 0.02)}}
-	d := execTestDeps(ops, &fakeGit{committed: true}, client)
-	o := newExecRun(d, nil, 0)
-
-	cg := &fakeGit{committed: true}
-	sc := &solverCtx{
-		git: cg, ledger: NewLedger(0, 0), tools: d.WriteTools,
-		workspace: "ws", coderModel: o.resolveCoderModel,
-		boardOps: false, push: false, tag: "candidate 1/1",
-	}
-
-	require.NoError(t, o.executeSubtaskWith(context.Background(), sc,
-		subtaskRef{ID: "SUB-1", Title: "Work", Sizing: seedSizing("simple")}))
-
-	assert.Empty(t, ops.reportOutcomes, "a candidate's per-subtask completion must not report a solo model outcome")
-}
-
 // TestSequentialSoloSubtasksReportPerSubtaskCostDelta proves CostUSD on each
 // solo outcome row is the SUBTASK's own ledger delta, not the run's
 // cumulative total: the second subtask's win report must carry only its own
@@ -2607,10 +2455,9 @@ func tierNamingRegistry() *registry.Registry {
 // judgement has to be; nothing in the run measures that, so it is stated
 // policy with a stated reason.
 //
-// Every coder selection is authoring, so all three of them must keep deriving
-// their tier from the subtask or the card. Flooring any of them at a constant
-// would silently overpay on trivial work and, worse, make the tier stop
-// meaning anything the run could correct.
+// Every coder selection is authoring, so it must keep deriving its tier from
+// the subtask. Flooring it at a constant would silently overpay on trivial
+// work and, worse, make the tier stop meaning anything the run could correct.
 //
 // The one deliberate exception is the authoritative fix pass, which pins the
 // complex tier because it is the last round before a human takes the card.
@@ -2640,51 +2487,12 @@ func TestCoderTierIsAlwaysDerivedFromTheWork(t *testing.T) {
 			})
 		}
 	})
-
-	t.Run("the candidate fan-out derives from the card", func(t *testing.T) {
-		for _, tt := range tiers {
-			t.Run(tt.tier, func(t *testing.T) {
-				d, _, _ := fanoutDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, 2)
-				d.Registry = tierNamingRegistry()
-
-				o := newFanoutRun(t, d, []subtaskRef{{ID: "SUB-1", Title: "First", Sizing: seedSizing("simple")}}, 0)
-				o.cardSizing = seedSizing(tt.tier)
-
-				require.NoError(t, o.runFanout(context.Background()))
-				require.NotEmpty(t, o.candidates)
-				assert.Equal(t, tt.wantModel, o.candidates[0].model,
-					"the fan-out's first seat must be the card's tier, not a constant")
-			})
-		}
-	})
-
-	t.Run("the candidate re-pick derives from the card", func(t *testing.T) {
-		for _, tt := range tiers {
-			t.Run(tt.tier, func(t *testing.T) {
-				d := execTestDeps(&fakeOps{}, &fakeGit{}, &planLLM{})
-				d.Registry = tierNamingRegistry()
-
-				o := newExecRun(d, nil, 0)
-				o.cardSizing = seedSizing(tt.tier)
-				o.excluded = map[string]bool{"dropped/model": true}
-
-				c := &candidate{idx: 1, model: "dropped/model"}
-
-				pick, err := o.candidateCoderModel(c)(context.Background(), subtaskRef{ID: "SUB-1"}, "prompt")
-				require.NoError(t, err)
-				assert.Equal(t, tt.wantModel, pick.Model,
-					"a candidate re-pick must stay on the card's tier, not a constant")
-			})
-		}
-	})
 }
 
 // TestShortfallAdvisoryNeverTakesTheSelectionLock observes the lock directly
 // instead of through a behaviour that happens to break: hold the selection
 // lock, raise an advisory from another goroutine, and wait. It returns only if
-// the advisory takes some other mutex. The candidate resolver holds this lock
-// across a selection, so an advisory that reached for it would deadlock the
-// Best-of-N fan-out rather than fail visibly.
+// the advisory takes some other mutex.
 func TestShortfallAdvisoryNeverTakesTheSelectionLock(t *testing.T) {
 	o := newExecRun(midTierCoderDeps(&fakeOps{}), nil, 5)
 

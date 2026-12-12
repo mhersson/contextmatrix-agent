@@ -1136,16 +1136,6 @@ func atBarPick(model string) registry.Pick {
 	}
 }
 
-// belowBarPick is a selection the ladder walked DOWN because the requested
-// rung had nothing: the model runs work it is not rated for.
-func belowBarPick(model string) registry.Pick {
-	p := atBarPick(model)
-	p.MetTier = registry.TierSimple
-	p.Prior = 0.7
-
-	return p
-}
-
 // isolateVerify pins a run's verify plan to a resolved skip and marks the
 // model-proposal tier spent, so ensureVerify is a cheap no-op in tests that do
 // not exercise the gate: a re-resolve finds nothing and never fires a proposal
