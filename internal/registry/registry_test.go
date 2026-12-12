@@ -6,6 +6,7 @@ import (
 	"github.com/mhersson/contextmatrix-harness/llm"
 	"github.com/mhersson/contextmatrix-protocol/selection"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // entry builds a tool-capable CatalogEntry from prices given in dollars per
@@ -144,4 +145,64 @@ func TestClaudeCodeModelID(t *testing.T) {
 	id, ok = ClaudeCodeModelID("openai/gpt-6")
 	assert.False(t, ok)
 	assert.Empty(t, id)
+}
+
+func TestPickSourceString(t *testing.T) {
+	tests := []struct {
+		src  PickSource
+		want string
+	}{
+		{SourceAuto, "auto"},
+		{SourceFavorite, "favorite"},
+		{SourcePinned, "pinned"},
+		{SourceDefault, "capable-default"},
+		{SourceRow, "row"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.want, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.src.String())
+		})
+	}
+}
+
+func TestPickAtBarAndBelowBar(t *testing.T) {
+	tests := []struct {
+		name     string
+		pick     Pick
+		atBar    bool
+		belowBar bool
+	}{
+		{"met the requested tier", Pick{RequestedTier: TierComplex, MetTier: TierComplex, OK: true}, true, false},
+		{"met a lower tier", Pick{RequestedTier: TierComplex, MetTier: TierModerate, OK: true}, false, true},
+		{"no prior", Pick{RequestedTier: TierComplex, OK: true}, false, true},
+		{"no selection", Pick{RequestedTier: TierComplex, MetTier: TierComplex}, false, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.atBar, tt.pick.AtBar())
+			assert.Equal(t, tt.belowBar, tt.pick.BelowBar())
+		})
+	}
+}
+
+func TestSeatPicksAndDistinctModels(t *testing.T) {
+	seats := []SeatReport{
+		{Pick: Pick{ModelSpec: ModelSpec{Model: "a/one"}}},
+		{Pick: Pick{ModelSpec: ModelSpec{Model: "b/two"}}},
+		{Pick: Pick{ModelSpec: ModelSpec{Model: "a/one"}, Duplicate: true}},
+	}
+
+	picks := SeatPicks(seats)
+
+	require.Len(t, picks, len(seats))
+
+	for i, s := range seats {
+		assert.Equal(t, s.Pick, picks[i])
+	}
+
+	assert.Equal(t, 2, DistinctModels(picks))
+	assert.Nil(t, SeatPicks(nil))
+	assert.Zero(t, DistinctModels(nil))
 }

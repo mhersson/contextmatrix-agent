@@ -46,7 +46,7 @@ func FromSelection(sc *protocol.SelectionContext, capable string, maxCapability 
 		in.Ladders, faults = laddersFromPayload(sc.TierBars)
 	}
 
-	return &Registry{Selector: selection.New(in)}, faults
+	return &Registry{sel: selection.New(in)}, faults
 }
 
 // wireRoles is the closed set of roles a payload ladder may name.

@@ -1,12 +1,12 @@
-// Package registry is the agent's seam onto the shared model selector in
-// contextmatrix-protocol/selection. It builds a selection.Selector from CM's
-// SelectionContext (FromSelection) or from harness catalog parts in tests
-// (NewRegistryFromParts), and re-exports the selection vocabulary the
-// orchestrator and worker use. The rule itself - tier ladders per role,
+// Package registry is the agent's model-selection seam. It owns the pick
+// vocabulary the orchestrator and worker use (Pick, PickSource, SeatReport)
+// and holds the shared selector from contextmatrix-protocol/selection, built
+// from CM's SelectionContext (FromSelection) or from harness catalog parts in
+// tests (NewRegistryFromParts). The tier rule itself - tier ladders per role,
 // descent, price band, favorites, panel seats, reachability - lives in the
 // shared package so CM's admin preview and the agent's real pick are one
-// implementation. What stays here is agent policy on top of it: the per-role
-// ladder fallback.
+// implementation; legacy.go converts its picks to the agent's. What stays here
+// is agent policy on top of it: the per-role ladder fallback.
 package registry
 
 import (
@@ -15,15 +15,12 @@ import (
 	"github.com/mhersson/contextmatrix-protocol/selection"
 )
 
-// The selection vocabulary, aliased so every call site keeps its name.
+// The selector's request vocabulary, aliased so every call site keeps its name.
 type (
 	Role            = selection.Role
 	Tier            = selection.Tier
-	PickSource      = selection.PickSource
-	Pick            = selection.Pick
 	SelectInput     = selection.SelectInput
 	SelectionReport = selection.SelectionReport
-	SeatReport      = selection.SeatReport
 )
 
 const (
@@ -34,16 +31,89 @@ const (
 	TierModerate = selection.TierModerate
 	TierComplex  = selection.TierComplex
 	TierCritical = selection.TierCritical
-
-	SourceAuto     = selection.SourceAuto
-	SourceFavorite = selection.SourceFavorite
-	SourcePinned   = selection.SourcePinned
-	SourceDefault  = selection.SourceDefault
 )
+
+// PickSource says how a pick was reached. It is orthogonal to AtBar, which
+// says what the pick is worth: a SourceDefault pick may clear the requested
+// bar and a SourceAuto pick may not.
+type PickSource uint8
+
+const (
+	SourceAuto     PickSource = iota // best-value pick from a rung's pool
+	SourceFavorite                   // an eligible operator favorite at the rung
+	SourcePinned                     // an operator pin
+	SourceDefault                    // the operator's capable default; off the ladder
+	SourceRow                        // an entry of the role's model row
+)
+
+// String is the transcript's source value, which transcript consumers parse.
+func (s PickSource) String() string {
+	switch s {
+	case SourceFavorite:
+		return "favorite"
+	case SourcePinned:
+		return "pinned"
+	case SourceDefault:
+		return "capable-default"
+	case SourceRow:
+		return "row"
+	default:
+		return "auto"
+	}
+}
+
+// ModelSpec is the model a role runs on, with its context window when known.
+type ModelSpec struct {
+	Model         string
+	ContextWindow int // 0 if unknown
+}
+
+// Pick is one selection outcome. The chosen model alone cannot tell an at-bar
+// pick from a degraded fallback, so Pick carries that provenance explicitly.
+type Pick struct {
+	ModelSpec
+
+	Role          Role
+	RequestedTier Tier
+	// MetTier is the strictest configured tier at or below RequestedTier
+	// whose bar this model's prior clears; "" when it has no prior or clears
+	// no configured bar.
+	MetTier      Tier
+	RequestedBar float64
+	Prior        float64
+	HasPrior     bool // separates "prior is 0" from "no prior"
+	Source       PickSource
+	Duplicate    bool    // panel seat repeating an earlier seat's model
+	OK           bool    // false only when even the capable default is barred
+	LowestBar    float64 // the bottom of the configured ladder that was walked
+}
+
+// AtBar reports that the pick clears the bar that was asked for; callers
+// using a tier as a gate rather than a preference branch on it.
+func (p Pick) AtBar() bool { return p.OK && p.MetTier == p.RequestedTier }
+
+// BelowBar is the reportable shortfall: a real selection that did not meet
+// the requested bar.
+func (p Pick) BelowBar() bool { return p.OK && p.MetTier != p.RequestedTier }
+
+// SeatReport pairs one panel seat with the SelectionReport of the selection
+// that chose it. A seat filled by duplication carries no report: the seat it
+// repeats already logged that pool.
+type SeatReport struct {
+	Pick   Pick
+	Report SelectionReport
+}
 
 // DistinctModels counts the distinct models across picks; a panel whose
 // seats collapse onto one model is not a panel.
-func DistinctModels(picks []Pick) int { return selection.DistinctModels(picks) }
+func DistinctModels(picks []Pick) int {
+	seen := make(map[string]bool, len(picks))
+	for _, p := range picks {
+		seen[p.Model] = true
+	}
+
+	return len(seen)
+}
 
 // ClaudeCodeModelID maps a catalog slug to its Claude Code model id; ok is
 // false for a slug that is not a Claude model.
@@ -51,7 +121,18 @@ func ClaudeCodeModelID(slug string) (id string, ok bool) { return selection.Clau
 
 // SeatPicks strips a seat list to its picks, for callers that consume a
 // panel positionally.
-func SeatPicks(seats []SeatReport) []Pick { return selection.SeatPicks(seats) }
+func SeatPicks(seats []SeatReport) []Pick {
+	if seats == nil {
+		return nil
+	}
+
+	picks := make([]Pick, 0, len(seats))
+	for _, s := range seats {
+		picks = append(picks, s.Pick)
+	}
+
+	return picks
+}
 
 // favKey indexes favorites by complexity tier and optional role, the shape
 // NewRegistryFromParts takes. A zero Role applies the favorite
@@ -62,11 +143,10 @@ type favKey struct {
 	Role Role // "" = applies to all roles
 }
 
-// Registry is the agent's handle on the shared selector. Embedding promotes
-// every selection method; the adapter adds none, so a pick here and a pick
-// in CM's preview are the same code path.
+// Registry is the agent's handle on model selection. The shared selector it
+// holds is reached only through the wrappers in legacy.go.
 type Registry struct {
-	*selection.Selector
+	sel *selection.Selector
 }
 
 // NewRegistryFromParts builds a registry from harness catalog parts. It is
@@ -107,7 +187,7 @@ func NewRegistryFromParts(cat llm.Catalog, pr Priors, blacklist map[string]bool,
 		})
 	}
 
-	return &Registry{Selector: selection.New(in)}
+	return &Registry{sel: selection.New(in)}
 }
 
 // priorOrZero reads one role's pointer prior as the wire float: nil and 0
