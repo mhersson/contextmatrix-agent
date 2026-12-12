@@ -1953,32 +1953,6 @@ func TestSalvageDeclineSkippedVerifyLeavesBudgetUnchanged(t *testing.T) {
 		"the card body itself is untouched")
 }
 
-// TestCandidateSubtaskParksOnRunLedgerBreach pins the fan-out window close: a
-// candidate whose own sub-ledger is clean still parks when the RUN ledger -
-// the only ledger server-priced totals sync into - is over the ceiling.
-func TestCandidateSubtaskParksOnRunLedgerBreach(t *testing.T) {
-	ops := &fakeOps{}
-	d := execTestDeps(ops, &fakeGit{committed: true}, &planLLM{})
-	o := newExecRun(d, nil, 0)
-
-	o.ledger = NewLedger(8.75, 0)
-	o.ledger.SyncServerTotal("PARENT-1", 41.07)
-
-	sc := &solverCtx{
-		git: &fakeGit{committed: true}, ledger: NewLedger(0, 0), tools: d.WriteTools,
-		workspace: "ws", coderModel: o.resolveCoderModel,
-		boardOps: false, push: false, tag: "candidate 1/1",
-	}
-
-	err := o.executeSubtaskWith(context.Background(), sc,
-		subtaskRef{ID: "SUB-1", Title: "Work", Sizing: seedSizing("simple")})
-
-	var bee *BudgetExceededError
-
-	require.ErrorAs(t, err, &bee, "a run-ledger breach parks the candidate")
-	assert.Empty(t, ops.recorded(), "parked before any board op or model call")
-}
-
 func TestCoderPromptParentSlotOmitsRecordedHistory(t *testing.T) {
 	ops := &fakeOps{}
 	git := &fakeGit{committed: true}
@@ -2625,37 +2599,6 @@ func TestAllThreeVerifyGatesResolveIdentically(t *testing.T) {
 		"the pre-commit gate and the checkpoint gate must run the identical command, timeout and environment")
 }
 
-// TestPreCommitVerifySkippedForCandidateSolver proves the gate is solo-only. A
-// Best-of-N candidate is judged by the judge phase's authoritative verify over
-// every candidate worktree, and candidates race in parallel over one shared
-// run: resolving and fixing per candidate would race the run's cached plan and
-// charge the run ledger during the fan-out, which the candidate sub-ledgers
-// exist to keep separate.
-func TestPreCommitVerifySkippedForCandidateSolver(t *testing.T) {
-	ops := &fakeOps{}
-	d := execTestDeps(ops, &fakeGit{committed: true}, &planLLM{})
-	o := newExecRun(d, nil, 0)
-
-	seedResolvedVerifyPlan(o)
-
-	ran := false
-	o.runVerify = func(context.Context, string, []string, time.Duration, []string) verifyexec.Outcome {
-		ran = true
-
-		return verifyexec.Outcome{ExitCode: 1, Output: "--- FAIL: TestThing"}
-	}
-
-	sc := &solverCtx{
-		git: &fakeGit{committed: true}, ledger: NewLedger(0, 0), tools: d.WriteTools,
-		workspace: "ws", coderModel: o.resolveCoderModel,
-		boardOps: false, push: false, tag: "candidate 1/2",
-	}
-
-	exhausted := false
-	require.NoError(t, o.preCommitVerify(context.Background(), sc, subtaskRef{ID: "SUB-1", Title: "Only"}, exhausted))
-	assert.False(t, ran, "a candidate solver never runs the pre-commit gate")
-}
-
 // The gate must not pay for a second full suite run when the coder's verify
 // tool already ran the identical command against the identical tree. It accepts
 // the tool's recorded pass only under all three conditions - the tool's last run
@@ -3108,7 +3051,6 @@ func TestRunCoderWithRunsInTheSolverWorkspace(t *testing.T) {
 	sc := &solverCtx{
 		git: &fakeGit{committed: true}, ledger: NewLedger(0, 0), tools: d.WriteTools,
 		workspace: "/ws/cand-1", coderModel: o.resolveCoderModel,
-		tag: "candidate 1/2",
 	}
 	sub := subtaskRef{ID: "SUB-1", Title: "Only", Sizing: seedSizing("moderate"), PlannerBar: "moderate"}
 

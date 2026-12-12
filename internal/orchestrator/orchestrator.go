@@ -278,8 +278,8 @@ type run struct {
 
 	// solver is the parent run's implementation seam: the collaborators the
 	// execute phase writes each subtask through (main-workspace git and tools,
-	// the run ledger, the run's coder-model resolver) plus the board-ops/push
-	// flags. Built in newRun bound to the run's own collaborators.
+	// the run ledger, the run's coder-model resolver). Built in newRun bound to
+	// the run's own collaborators.
 	solver *solverCtx
 
 	// Plan-phase outputs, consumed by later phases. Set by runPlan, or - on
@@ -639,8 +639,6 @@ func newRun(ctx context.Context, d Deps, tc cmclient.TaskContext) *run {
 		tools:      d.WriteTools,
 		workspace:  d.Cfg.Workspace,
 		coderModel: o.resolveCoderModel,
-		boardOps:   true,
-		push:       true,
 	}
 
 	grounding := Grounding(ctx, d.Cfg.Workspace)

@@ -30,10 +30,6 @@ type solverCtx struct {
 	workspace string
 	// coderModel resolves the model for one coder attempt.
 	coderModel func(ctx context.Context, sub subtaskRef, prompt string) (registry.Pick, error)
-	boardOps   bool         // false: no subtask claim/heartbeat/complete (candidate mode)
-	push       bool         // false: never push (candidate mode)
-	tag        string       // "" parent; "candidate 2/3 (slug)" for candidate log lines
-	completed  []subtaskRef // subtasks this solver actually executed
 	gate       gateEvidence // what the pre-commit gate learned about this subtask's coder work
 	// toolVerify is the verdict of the coder verify tool's last actual run and
 	// the worktree identity it was measured against, republished by the tool on
@@ -129,9 +125,6 @@ func (o *run) executeSubtaskWith(ctx context.Context, sc *solverCtx, sub subtask
 	}
 
 	// Budget gate BEFORE claiming, so a parked subtask is never owned. A
-	// candidate solver checks its own sub-ledger AND the run ledger:
-	// server-priced totals sync only into the run ledger, so a run-wide breach
-	// must park the fan-out here rather than at the next phase boundary. A
 	// recorded usage limit parks here for the same reason.
 	if ule := o.usageLimitHit(); ule != nil {
 		return ule
@@ -141,34 +134,21 @@ func (o *run) executeSubtaskWith(ctx context.Context, sc *solverCtx, sub subtask
 		return err
 	}
 
-	if sc.ledger != o.ledger {
-		if err := o.ledger.Check(); err != nil {
-			return err
-		}
-	}
-
 	// Claim conflicts mean another agent owns the subtask - abort the run rather
 	// than skip, because the workspace is shared and we cannot safely proceed
 	// without ownership of the card we are about to build on.
-	if sc.boardOps {
-		if err := d.Ops.ClaimCard(ctx, sub.ID); err != nil {
-			return fmt.Errorf("claim subtask %s: %w", sub.ID, err)
-		}
+	if err := d.Ops.ClaimCard(ctx, sub.ID); err != nil {
+		return fmt.Errorf("claim subtask %s: %w", sub.ID, err)
 	}
 
 	if err := o.executeClaimedWith(ctx, sc, sub); err != nil {
 		// The run is aborting (or parking) while we still own the subtask:
 		// release it, or it stays claimed until CM's stall sweep mislabels a
-		// deliberately-parked run as crashed 30 minutes later. A candidate holds
-		// no claim, so there is nothing to release.
-		if sc.boardOps {
-			o.releaseSubtask(ctx, sub.ID)
-		}
+		// deliberately-parked run as crashed 30 minutes later.
+		o.releaseSubtask(ctx, sub.ID)
 
 		return err
 	}
-
-	sc.completed = append(sc.completed, sub)
 
 	return nil
 }
@@ -212,16 +192,12 @@ func (e *EmptySubtaskError) Error() string {
 // nil means commit: passed, no command resolved, or inconclusive (a timeout or
 // missing tool is not evidence of a defect). A failure gets exactly one fix pass
 // and one re-run; still red returns *VerifyParkedError, whose park path pushes
-// the refused tree as WIP. Solo only.
+// the refused tree as WIP.
 // exhausted (the coder spent its whole window) picks which sizing axes rise.
 func (o *run) preCommitVerify(ctx context.Context, sc *solverCtx, sub subtaskRef, exhausted bool) error {
 	// One assignment point, before any early return, so a verdict from an
 	// earlier subtask can never stand in for this one.
 	sc.gate = gateEvidence{}
-
-	if !sc.boardOps {
-		return nil
-	}
 
 	plan, vres, ran, err := o.runGate(ctx, sc, sub, subtaskGateContext(sub.ID))
 	if err != nil {
@@ -402,13 +378,12 @@ func subtaskGateContext(subID string) string {
 }
 
 // executeClaimedWith is the owned span of a subtask: coder run, commit, push,
-// complete. When sc.boardOps a heartbeat goroutine covers the whole span - CM's
-// stall sweep reclaims ANY claimed card whose last_heartbeat exceeds the
-// timeout, the parent-card heartbeat does not cover subtask claims, and a coder
-// run is wall-clock unbounded. The deferred stop cancels the goroutine AND waits
-// for it to actually exit on every exit path (complete, error, park), so it can
-// never outlive the claim - or this function's return. A candidate solver
-// (boardOps false) holds no claim, so it runs no heartbeat and no complete.
+// complete. A heartbeat goroutine covers the whole span - CM's stall sweep
+// reclaims ANY claimed card whose last_heartbeat exceeds the timeout, the
+// parent-card heartbeat does not cover subtask claims, and a coder run is
+// wall-clock unbounded. The deferred stop cancels the goroutine AND waits for
+// it to actually exit on every exit path (complete, error, park), so it can
+// never outlive the claim - or this function's return.
 func (o *run) executeClaimedWith(ctx context.Context, sc *solverCtx, sub subtaskRef) (err error) {
 	d := o.d
 
@@ -419,31 +394,26 @@ func (o *run) executeClaimedWith(ctx context.Context, sc *solverCtx, sub subtask
 	// verdict from a subtask that is over.
 	sc.toolVerify = verifyToolPass{}
 
-	if sc.boardOps {
-		stopHeartbeat := startSubtaskHeartbeat(ctx, d.Ops, sub.ID)
-		defer stopHeartbeat()
-	}
+	stopHeartbeat := startSubtaskHeartbeat(ctx, d.Ops, sub.ID)
+	defer stopHeartbeat()
 
 	// Capture the pre-run head when this subtask will checkpoint, so the
-	// discussion sees exactly the diff this subtask introduced. Solo path
-	// only - candidates never checkpoint (race isolation).
+	// discussion sees exactly the diff this subtask introduced.
 	var checkpointBase string
 
 	// headBefore also tells an empty subtask from one whose coder committed
 	// itself; one read serves both.
 	var headBefore string
 
-	if sc.boardOps {
-		head, herr := sc.git.Head(ctx)
-		if herr != nil {
-			slog.Warn("head read failed before the coder run; checkpoint and empty-subtask checks fall back",
-				"card_id", o.d.Cfg.CardID, "subtask_id", sub.ID, "error", herr)
-		} else {
-			headBefore = head
+	head, herr := sc.git.Head(ctx)
+	if herr != nil {
+		slog.Warn("head read failed before the coder run; checkpoint and empty-subtask checks fall back",
+			"card_id", o.d.Cfg.CardID, "subtask_id", sub.ID, "error", herr)
+	} else {
+		headBefore = head
 
-			if o.checkpointEligible(sub) {
-				checkpointBase = head
-			}
+		if o.checkpointEligible(sub) {
+			checkpointBase = head
 		}
 	}
 
@@ -497,7 +467,7 @@ func (o *run) executeClaimedWith(ctx context.Context, sc *solverCtx, sub subtask
 		return fmt.Errorf("commit subtask %s: %w", sub.ID, err)
 	}
 
-	if sc.boardOps && !committed && o.headUnmoved(ctx, sc, headBefore) {
+	if !committed && o.headUnmoved(ctx, sc, headBefore) {
 		if !o.earlierWorkVerified(ctx, sc, sub, headBefore) {
 			return &EmptySubtaskError{Subtask: sub.ID}
 		}
@@ -513,20 +483,17 @@ func (o *run) executeClaimedWith(ctx context.Context, sc *solverCtx, sub subtask
 	}
 
 	// Push after every subtask so each unit of work is durable and the next
-	// subtask builds on a pushed base. A candidate with a clean tree (nothing
-	// committed) skips the push. A push failure aborts the run - the
-	// spend has already been reported, so retry/resume must not double-charge.
-	// A candidate solver (sc.push false) never pushes: its work is judged in place.
-	if committed && sc.push {
+	// subtask builds on a pushed base; a clean tree (nothing committed) skips
+	// the push. A push failure aborts the run - the spend has already been
+	// reported, so retry/resume must not double-charge.
+	if committed {
 		if err := o.pushBranch(ctx); err != nil {
 			return fmt.Errorf("push after subtask %s: %w", sub.ID, err)
 		}
 	}
 
-	if sc.boardOps {
-		if err := d.Ops.CompleteTask(ctx, sub.ID, commitSubject(commitMsg, sub.Title)); err != nil {
-			return fmt.Errorf("complete subtask %s: %w", sub.ID, err)
-		}
+	if err := d.Ops.CompleteTask(ctx, sub.ID, commitSubject(commitMsg, sub.Title)); err != nil {
+		return fmt.Errorf("complete subtask %s: %w", sub.ID, err)
 	}
 
 	return nil
@@ -662,15 +629,8 @@ func (o *run) runCoderWith(ctx context.Context, sc *solverCtx, sub subtaskRef, p
 
 		model := pick.Model
 
-		logMsg := fmt.Sprintf("coder model %s selected for subtask %q (bar=%s, turns=%s)",
+		d.logCard(ctx, "coder model %s selected for subtask %q (bar=%s, turns=%s)",
 			model, sub.Title, sub.Sizing.Bar, budgetLabel(sub.Sizing.Budget))
-		if sc.tag != "" {
-			// A candidate solver tags its log line so parallel selections are
-			// distinguishable; the parent (tag "") logs the bare line.
-			logMsg = sc.tag + ": " + logMsg
-		}
-
-		d.logCard(ctx, "%s", logMsg)
 
 		res, dur, err := o.runModelCoder(ctx, sc.scope(), sc.tools, prompt, model, coderWrapUpMessage, sub.Sizing.Budget)
 
@@ -685,28 +645,15 @@ func (o *run) runCoderWith(ctx context.Context, sc *solverCtx, sub subtaskRef, p
 		o.coderModels[model] = true
 		o.selMu.Unlock()
 
-		// A solver off the board (boardOps false) reports spend on the parent card;
-		// the board solver reports on the subtask.
-		target := sub.ID
-		if !sc.boardOps {
-			target = cfg.CardID
-		}
-
 		// The incapable attempt is charged too - it burned tokens before tripping.
-		o.spendAndReport(ctx, sc.ledger, target, "execute: report usage failed", res, model, "main", dur)
+		o.spendAndReport(ctx, sc.ledger, sub.ID, "execute: report usage failed", res, model, "main", dur)
 
 		// One row per ATTEMPT. It sits here rather than after the loop because
 		// the three exits below - an exhausted re-selection cap, a run error,
 		// and success - would each need their own copy, and the incapable
 		// attempts that continue past them would get none at all.
-		solver := "solo"
-
-		if !sc.boardOps {
-			solver = "candidate"
-		}
-
 		o.emitSizingObs(sizingObs{
-			Phase: o.curPhase, Solver: solver, Subtask: sub.ID, Reselect: attempt,
+			Phase: o.curPhase, Solver: "solo", Subtask: sub.ID, Reselect: attempt,
 			Model: model, Bar: string(sub.Sizing.Bar), BudgetStep: sub.Sizing.Budget,
 			PlannerBar: sub.PlannerBar, MaxTurns: maxTurns, WrapUpTurns: wrapUp,
 			Turns: res.Turns, Outcome: sizingOutcome(err, res.Turns, maxTurns), DurationMS: dur.Milliseconds(),
@@ -827,15 +774,13 @@ func subtaskBody(sub subtaskRef) string {
 	return sub.Title
 }
 
-// salvageSoloCapped rescues a single-solver (parent / mob session) subtask that
-// hit the turn cap - the run-1 failure mode: the work is complete and verified
-// in-run, but no turn is left for the finish call. The authoritative verify
-// runs HERE and gates the rescue: committed && verify actually ran && verify
-// passed - the turn-waste campaign's contract, never weakened. A skipped or
+// salvageSoloCapped rescues a subtask that hit the turn cap with its work
+// complete and verified in-run but no turn left for the finish call. The
+// authoritative verify runs HERE and gates the rescue: committed && verify
+// actually ran && verify passed, a contract never to be weakened. A skipped or
 // unresolved verify plan is NOT a pass. On a pass the subtask completes exactly
-// like a finish-terminated run (push when sc.push, then CompleteTask); on any
-// other outcome the run parks unchanged and the commit stays as WIP evidence
-// for resume. Only a board solver (boardOps) is eligible.
+// like a finish-terminated run (push, then CompleteTask); on any other outcome
+// the run parks unchanged and the commit stays as WIP evidence for resume.
 //
 // Return contract: (true, nil) means salvaged - the caller returns nil. (false,
 // nil) means not salvaged - the caller returns the original MaxTurnsError
@@ -849,7 +794,7 @@ func subtaskBody(sub subtaskRef) string {
 // instead of surfacing as a plain turn-cap.
 func (o *run) salvageSoloCapped(ctx context.Context, sc *solverCtx, sub subtaskRef, res harness.Result, err error) (bool, error) {
 	var mte *MaxTurnsError
-	if !sc.boardOps || !errors.As(err, &mte) {
+	if !errors.As(err, &mte) {
 		return false, nil
 	}
 
@@ -961,14 +906,12 @@ func (o *run) salvageSoloCapped(ctx context.Context, sc *solverCtx, sub subtaskR
 	// decline: the authoritative verify already confirmed the model's work is
 	// correct, so a park here is infrastructure (a push or a board-write
 	// hiccup), not a capability gap.
-	if sc.push {
-		if perr := o.pushBranch(ctx); perr != nil {
-			slog.Warn("salvage: push failed after passing verify",
-				"card_id", o.d.Cfg.CardID, "subtask_id", sub.ID, "error", perr, "step", "push")
-			o.d.logCard(ctx, "turn cap on subtask %s - work passed verify but push failed: %s; parking for resume", sub.ID, perr)
+	if perr := o.pushBranch(ctx); perr != nil {
+		slog.Warn("salvage: push failed after passing verify",
+			"card_id", o.d.Cfg.CardID, "subtask_id", sub.ID, "error", perr, "step", "push")
+		o.d.logCard(ctx, "turn cap on subtask %s - work passed verify but push failed: %s; parking for resume", sub.ID, perr)
 
-			return false, nil
-		}
+		return false, nil
 	}
 
 	if cerr := o.d.Ops.CompleteTask(ctx, sub.ID, commitSubject(commitMsg, sub.Title)); cerr != nil {

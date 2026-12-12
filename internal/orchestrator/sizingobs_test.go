@@ -225,37 +225,6 @@ func TestFixRoundsEmitTheirOwnObservation(t *testing.T) {
 	})
 }
 
-// A Best-of-N candidate is a coder attempt too, and N of them race on the SAME
-// subtask. Labelled like the solo run, a corpus reading turns per subtask would
-// count one race as N independent sizings of that unit.
-func TestCandidateAttemptsAreLabelledAsSuch(t *testing.T) {
-	var transcript bytes.Buffer
-
-	ops := &fakeOps{}
-	client := &planLLM{responses: []llm.Response{finishResp("feat: done", 0.01)}}
-
-	d := execTestDeps(ops, &fakeGit{committed: true}, client)
-	d.Emit = events.NewEmitter(nil, &transcript)
-
-	o := newExecRun(d, nil, 0)
-	o.curPhase = "execute"
-
-	sc := &solverCtx{
-		git: &fakeGit{committed: true}, ledger: NewLedger(0, 0), tools: d.WriteTools,
-		workspace: "ws", coderModel: o.resolveCoderModel,
-		boardOps: false, push: false, tag: "candidate 1/2",
-	}
-
-	sub := subtaskRef{ID: "SUB-1", Title: "Only", Sizing: seedSizing("moderate"), PlannerBar: "moderate"}
-
-	_, _, err := o.runCoderWith(context.Background(), sc, sub, "do it")
-	require.NoError(t, err)
-
-	rec := onlyEvent(t, &transcript, sizingObservationKind)
-	assert.Equal(t, "candidate", rec["solver"])
-	assert.Equal(t, "SUB-1", rec["subtask"], "a candidate row still names the unit it raced on")
-}
-
 // turn_ratio is derived from the window the attempt actually ran at, never
 // taken from the record: a caller that filled the field in cannot put its own
 // number on the transcript - including on the unset-cap path, where the
