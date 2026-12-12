@@ -248,7 +248,7 @@ func TestCandidateAttemptsAreLabelledAsSuch(t *testing.T) {
 
 	sub := subtaskRef{ID: "SUB-1", Title: "Only", Sizing: seedSizing("moderate"), PlannerBar: "moderate"}
 
-	_, _, _, err := o.runCoderWith(context.Background(), sc, sub, "do it")
+	_, _, err := o.runCoderWith(context.Background(), sc, sub, "do it")
 	require.NoError(t, err)
 
 	rec := onlyEvent(t, &transcript, sizingObservationKind)

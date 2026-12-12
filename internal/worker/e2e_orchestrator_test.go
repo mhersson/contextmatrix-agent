@@ -532,12 +532,6 @@ func (s *stubOps) ReportParked(_ context.Context, cardID, reason, window string,
 	return nil
 }
 
-func (s *stubOps) ReportModelOutcomes(_ context.Context, cardID string, outcomes []cmclient.ModelOutcome) error {
-	s.record("ReportModelOutcomes", cardID, len(outcomes))
-
-	return nil
-}
-
 func (s *stubOps) BlacklistModel(_ context.Context, cardID, model, reason string) error {
 	s.record("BlacklistModel", cardID, model, reason)
 

@@ -347,12 +347,6 @@ func (f *fakeOps) AddLog(_ context.Context, cardID, message string) error {
 	return nil
 }
 
-func (f *fakeOps) ReportModelOutcomes(_ context.Context, cardID string, outcomes []cmclient.ModelOutcome) error {
-	f.record("ReportModelOutcomes", cardID, outcomes)
-
-	return nil
-}
-
 func (f *fakeOps) BlacklistModel(_ context.Context, cardID, model, reason string) error {
 	f.record("BlacklistModel", cardID, model, reason)
 
@@ -1432,9 +1426,9 @@ func TestMaxTurnsMapsToFailed(t *testing.T) {
 // TestToolchainMissingMapsToBlocked: a ToolchainMissingError transitions the
 // card to blocked BEFORE releasing the claim, pushes WIP, and surfaces a
 // non-nil error - so a human sees the environmental park on the board, not
-// just a released claim. No model-outcome/blacklist call is made: the arm
-// touches only TransitionCard, the WIP push, and the release, exactly like
-// the Budget/Context/MaxTurns arms it mirrors.
+// just a released claim. No blacklist call is made: the arm touches only
+// TransitionCard, the WIP push, and the release, exactly like the
+// Budget/Context/MaxTurns arms it mirrors.
 func TestToolchainMissingMapsToBlocked(t *testing.T) {
 	remote := setupBareRemote(t)
 	wsParent := t.TempDir()
@@ -1469,7 +1463,7 @@ func TestToolchainMissingMapsToBlocked(t *testing.T) {
 	require.GreaterOrEqual(t, releaseIdx, 0)
 	assert.Less(t, transitionIdx, releaseIdx, "TransitionCard must happen before ReleaseCard: ownership may be required")
 
-	// No model-outcome/blacklist call is recorded for this arm, so the full
+	// No blacklist call is recorded for this arm, so the full
 	// call list mirrors the other park arms exactly. The first AddLog is the
 	// reachability preflight (baseSpec carries no catalog, so no tier is
 	// reachable); the second says where the park left the card.

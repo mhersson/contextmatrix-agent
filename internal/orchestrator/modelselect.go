@@ -50,20 +50,6 @@ func emitModelSelection(emit *events.Emitter, phase, subtaskID string, p registr
 	})
 }
 
-// walkedDown reports that the ladder served this pick from a lower rung than
-// the phase asked for. Only ladder sources (auto, favorite) can be walked down:
-// a pin is operator intent and the capable default sits in no rung, so both
-// return false even though Pick.BelowBar() can be true for them. Callers suppress
-// `failed` row on it, so the search's shortfall is never charged to the model.
-func walkedDown(p registry.Pick) bool {
-	switch p.Source {
-	case registry.SourceAuto, registry.SourceFavorite:
-		return p.BelowBar()
-	default: // pinned, capable default: off the ladder, so never walked down it
-		return false
-	}
-}
-
 // offLadderPick describes a model chosen without consulting the tier ladder:
 // an operator pin, or the operator's configured default that a floor fell back
 // to. It carries the tier the phase asked for and no measured prior, because

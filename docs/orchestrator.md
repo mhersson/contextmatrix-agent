@@ -579,7 +579,7 @@ the move failed, the state the card stayed in. A review round can park this way
 after the card entered review, which the default board refuses to move straight
 to `blocked`, so a card in review goes by way of `in_progress`; when the board
 refuses `blocked` from there too, the card returns to `review`. This is an
-environmental park, not a model failure - no outcome/blacklist reporting.
+environmental park, not a model failure - no blacklist reporting.
 
 Every code-resolved outcome - a command, the unverified skip, or the park - is
 also upserted as a `## Verify Command` section on the card body, so the card

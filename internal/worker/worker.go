@@ -647,10 +647,9 @@ func mapFSMResult(ctx context.Context, a fsmArgs, redact func(string) string, er
 
 	case isToolchainMissing(err):
 		// Toolchain-missing park: an environmental failure, not a model
-		// failure - no ReportModelOutcomes/BlacklistModel call belongs here,
-		// mirroring the Budget/Context/MaxTurns arms above. The orchestrator
-		// already wrote the blocker reason to the card log; this path does not
-		// duplicate it.
+		// failure - no BlacklistModel call belongs here, mirroring the
+		// Budget/Context/MaxTurns arms above. The orchestrator already wrote
+		// the blocker reason to the card log; this path does not duplicate it.
 		return parkBlocked(ctx, a, err, protocol.StopCauseToolchainMissing)
 
 	case isNoModel(err):
@@ -668,16 +667,15 @@ func mapFSMResult(ctx context.Context, a fsmArgs, redact func(string) string, er
 		// with the container, so this maps exactly like the environmental
 		// parks - the push carries the refused work out on the card branch,
 		// and the blocked transition makes the park visible on the board.
-		// Unlike those this park IS about the model's output, but the
-		// orchestrator already reported that outcome row while it still held
-		// the subtask claim, and it wrote the card log line carrying the
-		// failing command and output; the worker duplicates neither.
+		// Unlike those this park IS about the model's output. The orchestrator
+		// already wrote the card log line carrying the failing command and
+		// output; the worker does not duplicate it.
 		return parkBlocked(ctx, a, err, protocol.StopCauseVerifyParked)
 
 	case isEmptySubtask(err):
 		// Empty-subtask park: the coder left nothing to commit. The
-		// orchestrator already reported the outcome and wrote the card log
-		// line; the worker maps it like the verify park.
+		// orchestrator already wrote the card log line; the worker maps it
+		// like the verify park.
 		return parkBlocked(ctx, a, err, protocol.StopCauseEmptySubtask)
 
 	case isSplitOverflow(err):
@@ -685,8 +683,7 @@ func mapFSMResult(ctx context.Context, a fsmArgs, redact func(string) string, er
 		// follow-up split larger than the cap. Environmental-shaped like the
 		// toolchain/no-model arms - the card is mis-scoped, not the model's
 		// output - and the orchestrator already wrote the proposed titles to
-		// the card log, so the worker duplicates neither the log nor a model
-		// outcome report.
+		// the card log, so the worker does not duplicate it.
 		return parkBlocked(ctx, a, err, protocol.StopCauseSplitOverflow)
 
 	default:

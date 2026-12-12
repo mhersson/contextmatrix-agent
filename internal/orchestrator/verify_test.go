@@ -767,8 +767,8 @@ func TestRunVerifyPlanRetriesOnStartErrResourceExhaustion(t *testing.T) {
 
 // TestRunVerifyPlanStartErrExhaustionOnBothAttempts pins the postmortem's
 // literal terminal state: both spawns die of resource pressure. The result is
-// skipped (environmental, exempt from outcome reporting) with the
-// exhaustion note - not a misleading "tool missing" - and no third attempt.
+// skipped (environmental) with the exhaustion note - not a misleading "tool
+// missing" - and no third attempt.
 func TestRunVerifyPlanStartErrExhaustionOnBothAttempts(t *testing.T) {
 	withFastVerifyRetryWait(t)
 

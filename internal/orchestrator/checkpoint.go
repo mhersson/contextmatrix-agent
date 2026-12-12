@@ -168,7 +168,7 @@ func (o *run) mobCheckpoint(ctx context.Context, sc *solverCtx, sub subtaskRef, 
 	prompt := fmt.Sprintf(checkpointRevisePrompt, o.skillEngage(), o.grounding, sc.workspace,
 		verifyCommandBlock(o.resolvedVerifyPlan()), sub.Title, findings)
 
-	res, _, _, rerr := o.runCoderWith(ctx, sc, sub, prompt)
+	res, _, rerr := o.runCoderWith(ctx, sc, sub, prompt)
 	if rerr != nil {
 		slog.Warn("mob checkpoint: revise run failed; proceeding on the committed diff",
 			"card_id", o.d.Cfg.CardID, "subtask_id", sub.ID, "error", rerr)
@@ -189,20 +189,19 @@ func (o *run) mobCheckpoint(ctx context.Context, sc *solverCtx, sub subtaskRef, 
 		msg = "fix: address checkpoint findings"
 	}
 
-	keep, verified := o.checkpointReviseVerify(ctx, sc, sub)
-	if !keep {
+	if !o.checkpointReviseVerify(ctx, sc, sub) {
 		return
 	}
 
-	o.commitRevise(ctx, sc, sub, msg, verified)
+	o.commitRevise(ctx, sc, sub, msg)
 }
 
 // checkpointReviseVerify gates a checkpoint revise through the same runner as
-// preCommitVerify, returning (keep, verified). A pass, an inconclusive run or
+// preCommitVerify and reports whether to keep it. A pass, an inconclusive run or
 // no resolved command keeps the revise; a failed verify or any error resolving
 // or running it discards the revise and keeps the already-verified commit - a
 // revise nobody checked is not evidence it is good, and dropping one is free.
-func (o *run) checkpointReviseVerify(ctx context.Context, sc *solverCtx, sub subtaskRef) (keep, verified bool) {
+func (o *run) checkpointReviseVerify(ctx context.Context, sc *solverCtx, sub subtaskRef) bool {
 	_, vres, ran, err := o.runGate(ctx, sc, sub, checkpointReviseGateContext(sub.ID))
 	if err != nil {
 		// ran separates the two error sources the log names: a plan that could
@@ -212,18 +211,14 @@ func (o *run) checkpointReviseVerify(ctx context.Context, sc *solverCtx, sub sub
 			reason = fmt.Sprintf("verify run failed - %v", err)
 		}
 
-		return o.discardCheckpointRevise(ctx, sc, sub, reason), false
+		return o.discardCheckpointRevise(ctx, sc, sub, reason)
 	}
 
-	if !ran {
-		return true, false
+	if !ran || vres.Status != verifyFailed {
+		return true
 	}
 
-	if vres.Status != verifyFailed {
-		return true, vres.Status == verifyPassed
-	}
-
-	return o.discardCheckpointRevise(ctx, sc, sub, "verify failed"), false
+	return o.discardCheckpointRevise(ctx, sc, sub, "verify failed")
 }
 
 // discardCheckpointRevise logs why a checkpoint revise was discarded on the
@@ -377,7 +372,7 @@ func (o *run) recordCheckpointOnParent(ctx context.Context, sub subtaskRef, summ
 // decline (clean tree - the fixer applied nothing) on the card's activity
 // log, so a "declined:" finish message is visible instead of vanishing.
 // Best-effort like the rest of the checkpoint path.
-func (o *run) commitRevise(ctx context.Context, sc *solverCtx, sub subtaskRef, msg string, verified bool) {
+func (o *run) commitRevise(ctx context.Context, sc *solverCtx, sub subtaskRef, msg string) {
 	committed, cerr := sc.git.CommitWithMessage(ctx, msg)
 	if cerr != nil {
 		slog.Warn("mob checkpoint: revise commit failed",
@@ -389,14 +384,5 @@ func (o *run) commitRevise(ctx context.Context, sc *solverCtx, sub subtaskRef, m
 	if !committed {
 		first, _, _ := strings.Cut(msg, "\n")
 		o.d.logCard(ctx, "mob checkpoint (%s): revise made no changes - %s", sub.ID, first)
-
-		return
 	}
-
-	// checkpointReviseVerify ran the same gate against this revise immediately
-	// before this call, so the evidence follows the tree that landed rather
-	// than the one it replaced: verified is that gate's verdict - true whether
-	// it ran the command or took the reviser's own pass on this exact tree,
-	// false for a skipped or inconclusive one, which is evidence of nothing.
-	sc.gate.verified = verified
 }

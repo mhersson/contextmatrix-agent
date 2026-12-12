@@ -119,11 +119,6 @@ type fakeOps struct {
 	// call so integrate tests can assert the PR URL flowing through.
 	reportPushURLs []string
 
-	// ReportModelOutcomes scripting: reportOutcomes captures each call's outcome
-	// rows (index-aligned to call order); reportOutcomesErr fails every call.
-	reportOutcomes    [][]cmclient.ModelOutcome
-	reportOutcomesErr error
-
 	// ReportUsage scripting: usageReports captures the full report on each call
 	// so tests can assert the used-model fallback and the phase/step/duration
 	// telemetry; reportUsageErr fails every call; reportUsageTotal is returned
@@ -477,40 +472,6 @@ func (f *fakeOps) ReleaseCard(_ context.Context, cardID string) error {
 	f.mu.Unlock()
 
 	return f.releaseCardErr
-}
-
-// ReportModelOutcomes enforces CM's row contract (mirroring
-// internal/opstore/sqlite/outcomes.go's RecordModelOutcomes validation, post
-// the solo-outcome relaxation to n_candidates >= 1) so a caller that ever
-// assembles a malformed row fails the test right here instead of the fake
-// silently accepting it: model must be non-empty, result one of
-// win/loss/failed, n_candidates >= 1. A violation is returned as an error
-// WITHOUT recording the batch, matching the real store's all-or-nothing
-// transaction - so even a best-effort caller that only warns on the error
-// leaves no row behind for reportOutcomes assertions to see, and the test
-// fails on the missing row.
-func (f *fakeOps) ReportModelOutcomes(_ context.Context, cardID string, outcomes []cmclient.ModelOutcome) error {
-	for i, o := range outcomes {
-		if o.Model == "" {
-			return fmt.Errorf("fakeOps.ReportModelOutcomes: row %d: model required", i)
-		}
-
-		if o.Result != "win" && o.Result != "loss" && o.Result != "failed" {
-			return fmt.Errorf("fakeOps.ReportModelOutcomes: row %d: invalid result %q", i, o.Result)
-		}
-
-		if o.NCandidates < 1 {
-			return fmt.Errorf("fakeOps.ReportModelOutcomes: row %d: n_candidates must be >= 1, got %d", i, o.NCandidates)
-		}
-	}
-
-	f.mu.Lock()
-	f.reportOutcomes = append(f.reportOutcomes, outcomes)
-	f.mu.Unlock()
-
-	f.record("ReportModelOutcomes:" + cardID)
-
-	return f.reportOutcomesErr
 }
 
 // compile-time assertion that the fake satisfies the consumer interface.
@@ -1045,40 +1006,6 @@ func planTestRegistry() *registry.Registry {
 // coderPrior builds a PriorEntry with only the coder role scored.
 func coderPrior(v float64) registry.PriorEntry {
 	return registry.PriorEntry{Coder: &v}
-}
-
-// priorTestRegistry builds a registry whose only laddered candidate is
-// "default/model", carrying coderPrior for the coder role. It is what lets a
-// test decide whether a subtask's selection lands AT the tier it asked for or
-// gets walked down below it: a prior above the complex bar (0.82) is picked at
-// complex, one between the simple bar (0.50) and the moderate bar (0.76) is
-// picked at simple whatever was requested.
-//
-// The slug matches planTestRegistry's capable default deliberately, so the
-// fixtures differ only in what the model is WORTH, never in which model runs.
-func priorTestRegistry(coderPrior float64) *registry.Registry {
-	return registry.NewRegistryFromParts(
-		planTestCatalog(),
-		registry.Priors{Models: map[string]registry.PriorEntry{
-			"default/model": {Coder: &coderPrior, Reviewer: &coderPrior},
-		}},
-		nil, nil, "default/model")
-}
-
-// atBarPick is a selection that got exactly the tier it asked for - the normal
-// case, and what every fixture that is not ABOUT the bar wants, since a zero
-// Pick would be neither at bar nor below it.
-func atBarPick(model string) registry.Pick {
-	return registry.Pick{
-		Model:         model,
-		Role:          registry.RoleCoder,
-		RequestedTier: registry.TierComplex,
-		MetTier:       registry.TierComplex,
-		Prior:         0.9,
-		HasPrior:      true,
-		Source:        registry.SourceAuto,
-		OK:            true,
-	}
 }
 
 // isolateVerify pins a run's verify plan to a resolved skip and marks the

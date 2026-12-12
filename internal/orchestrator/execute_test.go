@@ -337,7 +337,6 @@ func TestExecuteSubtaskMaxCostNeverCompletes(t *testing.T) {
 
 	calls := ops.recorded()
 	assert.Equal(t, -1, indexOfCall(calls, "CompleteTask:SUB-1"), "budget-truncated work marked done; calls=%v", calls)
-	assert.Equal(t, -1, indexOfCall(calls, "ReportModelOutcomes:SUB-1"), "a truncated run is no win; calls=%v", calls)
 	assert.Empty(t, git.pushBranches, "budget-truncated work must not be pushed")
 	assert.GreaterOrEqual(t, indexOfCall(calls, "ReleaseCard:SUB-1"), 0, "parked subtask claim must be released")
 }
@@ -1032,7 +1031,7 @@ func TestCoderRunReportsTheWindowItRanAt(t *testing.T) {
 			o := newExecRun(d, nil, 0)
 			sub := subtaskRef{ID: "SUB-1", Title: "Only", Sizing: sizing{registry.TierModerate, tc.budget}}
 
-			res, _, gotCap, err := o.runCoderWith(context.Background(), o.solver, sub, "do it")
+			res, gotCap, err := o.runCoderWith(context.Background(), o.solver, sub, "do it")
 
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantCap, gotCap, "the window reported is the laddered one, not the configured base")
@@ -1288,9 +1287,7 @@ func TestSoloTurnCapStillParksOnCleanTree(t *testing.T) {
 // verify that RAN and genuinely FAILED are two independent pieces of evidence
 // arriving together: the work did not fit, and what did land is wrong. They
 // must move both axes in ONE fetch and ONE write, so a partial failure cannot
-// leave the card budget-raised with the quality evidence lost. The rest of the
-// park consequences stand: a "failed" outcome with VerifyPass false, because
-// the run did not complete and the verify never confirmed the work.
+// leave the card budget-raised with the quality evidence lost.
 func TestSalvageDeclineOnVerifyFailureRaisesBothInOneWrite(t *testing.T) {
 	ops := &fakeOps{}
 	git := &fakeGit{committed: true}
@@ -1316,21 +1313,13 @@ func TestSalvageDeclineOnVerifyFailureRaisesBothInOneWrite(t *testing.T) {
 	assert.Equal(t, "moderate", kv["seed"], "the write-once planner estimate is not rewritten")
 	assert.Equal(t, "Implement the thing.", stripMeta(ops.bodyFor("SUB-1")),
 		"the rest of the body is untouched")
-
-	require.Len(t, ops.reportOutcomes, 1)
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-	assert.Equal(t, "failed", rows[0].Result)
-	assert.False(t, rows[0].VerifyPass)
-	assert.Equal(t, 1, rows[0].NCandidates)
 }
 
 // TestSalvageDeclineOnCleanTreeRaisesBudgetNeverBar is THE headline behaviour:
 // a turn cap widens the turn budget and never touches the model bar. A cap says
 // the work did not fit in the turns it had; it says nothing at all about
-// whether the model was capable of doing it. The earliest decline branch, where
-// a capped subtask committed nothing, carries the rest of the park consequences
-// too - the outcome ledger still gets its "failed" row.
+// whether the model was capable of doing it. This is the earliest decline
+// branch, where a capped subtask committed nothing.
 func TestSalvageDeclineOnCleanTreeRaisesBudgetNeverBar(t *testing.T) {
 	ops := &fakeOps{}
 	git := &fakeGit{committed: false} // clean tree: nothing committed
@@ -1350,11 +1339,6 @@ func TestSalvageDeclineOnCleanTreeRaisesBudgetNeverBar(t *testing.T) {
 	assert.Equal(t, "simple", kv["seed"], "the write-once planner estimate is not rewritten")
 	assert.Equal(t, "Implement the thing.", stripMeta(ops.bodyFor("SUB-1")),
 		"the rest of the body is untouched")
-	require.Len(t, ops.reportOutcomes, 1)
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-	assert.Equal(t, "failed", rows[0].Result)
-	assert.False(t, rows[0].VerifyPass, "verify was never reached on a clean tree")
 }
 
 // TestSalvageDeclineOnUnresolvableVerifyRaisesBudgetOnly covers the salvage arm
@@ -1384,13 +1368,13 @@ func TestSalvageDeclineOnUnresolvableVerifyRaisesBudgetOnly(t *testing.T) {
 
 	salvaged, err := o.salvageSoloCapped(ctx, o.solver,
 		subtaskRef{ID: "SUB-1", Title: "Only", Sizing: seedSizing("moderate")},
-		atBarPick("coder/model"), 0, harness.Result{}, &MaxTurnsError{Model: "coder/model", Turns: 5})
+		harness.Result{}, &MaxTurnsError{Model: "coder/model", Turns: 5})
 	require.False(t, salvaged, "an unresolvable verify cannot confirm the work")
 	require.NoError(t, err, "a non-toolchain resolution error parks as a plain turn cap")
 
 	// The unresolvable-verify arm and the no-command arm leave identical
-	// state - same marker, same absent outcome row, same return - so the park
-	// line is the only thing that says which one ran.
+	// state - same marker, same return - so the park line is the only thing
+	// that says which one ran.
 	require.True(t, ops.loggedContains("verify could not be resolved"),
 		"the arm under test is the one that ran; logs=%v", ops.logs)
 
@@ -1461,9 +1445,9 @@ func TestResizePreservesForeignMarkerKeys(t *testing.T) {
 // about quality AND volume, and gets the same composed correction the capped
 // path already makes - a window exhausted without raising *MaxTurnsError must
 // not buy a weaker correction than one that raised it. The exhaustion signature
-// is the same exemption the capped path's outcome report takes: a test
-// command whose inner fork dies under a pids limit exits non-zero and is
-// classified failed, and that is the container, not the model.
+// is the same exemption the capped path's bar raise takes: a test command
+// whose inner fork dies under a pids limit exits non-zero and is classified
+// failed, and that is the container, not the model.
 func TestPrecommitVerifyEvidenceMovesTheAxisTheEvidenceIsAbout(t *testing.T) {
 	cases := map[string]struct {
 		environmental bool
@@ -1680,15 +1664,12 @@ func TestLogEnvironmentalCapBudgetNeverPersistsOrEmits(t *testing.T) {
 		"no correction happened, so nothing is emitted")
 }
 
-// TestSalvageDeclineAfterVerifyPassKeepsTierAndReportsNoOutcome proves the
-// park consequences are asymmetric: once the authoritative verify has already
-// passed, the model's work is proven correct within the cap, so a park caused
-// by a downstream infrastructure failure (here, the push) must NOT escalate
-// the tier - a resume at the SAME tier is the right economics, not a bigger
-// model - and must NOT report an outcome either: a "failed" row would record
-// against the model a fault that is not its own, the same environmental
-// exemption a skipped verify gets.
-func TestSalvageDeclineAfterVerifyPassKeepsTierAndReportsNoOutcome(t *testing.T) {
+// TestSalvageDeclineAfterVerifyPassKeepsTier proves the park consequences are
+// asymmetric: once the authoritative verify has already passed, the model's
+// work is proven correct within the cap, so a park caused by a downstream
+// infrastructure failure (here, the push) must NOT escalate the tier - a resume
+// at the SAME tier is the right economics, not a bigger model.
+func TestSalvageDeclineAfterVerifyPassKeepsTier(t *testing.T) {
 	ops := &fakeOps{}
 	git := &fakeGit{committed: true, headSHA: "aaa", pushErr: errors.New("push boom")}
 	client := &planLLM{responses: burnResps(5)}
@@ -1716,20 +1697,14 @@ func TestSalvageDeclineAfterVerifyPassKeepsTierAndReportsNoOutcome(t *testing.T)
 	_, wantSizing := readMeta(legacyTierMarker("Implement the thing.", "moderate"))
 	assert.Equal(t, wantSizing, sz,
 		"a park after a passing verify leaves the sizing marker unchanged")
-	assert.Empty(t, ops.reportOutcomes,
-		"an infrastructure park after a passing verify is not evidence about the model")
 }
 
-// TestSalvageDeclineAfterCompleteTaskFailKeepsTierAndWinRow is the sibling of
-// TestSalvageDeclineAfterVerifyPassKeepsTierAndReportsNoOutcome for the OTHER
-// post-verify-pass park cause: the push succeeds but the board's CompleteTask
-// call fails. Same tier contract - the model's work is proven correct, so
-// this is an infrastructure park that must not change the sizing. The
-// outcome differs from the push case only because the win report fires
-// BEFORE the doomed CompleteTask attempt (claim-gating requires it): exactly
-// one "win" row stands, and the CompleteTask failure gets no second,
-// contradictory report of its own.
-func TestSalvageDeclineAfterCompleteTaskFailKeepsTierAndWinRow(t *testing.T) {
+// TestSalvageDeclineAfterCompleteTaskFailKeepsTier is the sibling of
+// TestSalvageDeclineAfterVerifyPassKeepsTier for the OTHER post-verify-pass
+// park cause: the push succeeds but the board's CompleteTask call fails. Same
+// tier contract - the model's work is proven correct, so this is an
+// infrastructure park that must not change the sizing.
+func TestSalvageDeclineAfterCompleteTaskFailKeepsTier(t *testing.T) {
 	ops := &fakeOps{completeTaskErr: errors.New("complete task boom")}
 	git := &fakeGit{committed: true, headSHA: "aaa"}
 	client := &planLLM{responses: burnResps(5)}
@@ -1757,11 +1732,6 @@ func TestSalvageDeclineAfterCompleteTaskFailKeepsTierAndWinRow(t *testing.T) {
 	_, wantSizing := readMeta(legacyTierMarker("Implement the thing.", "moderate"))
 	assert.Equal(t, wantSizing, sz,
 		"a park after a passing verify leaves the sizing marker unchanged")
-	require.Len(t, ops.reportOutcomes, 1, "exactly one outcome row - no duplicate report on the CompleteTask failure")
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-	assert.Equal(t, "win", rows[0].Result, "the verify already proved the work correct before CompleteTask failed")
-	assert.True(t, rows[0].VerifyPass)
 }
 
 // markerMidRunLLM wraps a scripted LLM and writes a toolchain marker file into
@@ -1891,42 +1861,6 @@ func TestSoloTurnCapPropagatesContainerRuntimeSentinel(t *testing.T) {
 	assert.GreaterOrEqual(t, indexOfCall(calls, "ReleaseCard:SUB-1"), 0, "the parked claim is released")
 }
 
-// TestFakeOpsReportModelOutcomesEnforcesContract proves fakeOps validates
-// every row against CM's actual admission contract (relaxed to n_candidates
-// >= 1 by the solo-outcome fix) rather than accepting anything: a caller that
-// ever assembles a malformed row - here exercised directly rather than
-// through the orchestrator - gets an error back and the batch is not
-// recorded, the same all-or-nothing behavior as the real store's validated
-// transaction.
-func TestFakeOpsReportModelOutcomesEnforcesContract(t *testing.T) {
-	cases := []struct {
-		name string
-		row  cmclient.ModelOutcome
-	}{
-		{"zero n_candidates rejected", cmclient.ModelOutcome{Model: "a/b", Result: "win", NCandidates: 0}},
-		{"empty model rejected", cmclient.ModelOutcome{Model: "", Result: "win", NCandidates: 1}},
-		{"unknown result rejected", cmclient.ModelOutcome{Model: "a/b", Result: "meh", NCandidates: 1}},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ops := &fakeOps{}
-
-			err := ops.ReportModelOutcomes(context.Background(), "SUB-1", []cmclient.ModelOutcome{tc.row})
-			require.Error(t, err)
-			assert.Empty(t, ops.reportOutcomes, "an invalid batch must not be recorded")
-		})
-	}
-
-	// A solo row (n_candidates == 1) is exactly the shape the relaxation
-	// admits - it must still be accepted, not just tolerated at n_candidates
-	// >= 2.
-	ops := &fakeOps{}
-	require.NoError(t, ops.ReportModelOutcomes(context.Background(), "SUB-1",
-		[]cmclient.ModelOutcome{{Model: "a/b", Result: "win", NCandidates: 1}}))
-	assert.Len(t, ops.reportOutcomes, 1)
-}
-
 // The former TestNoSalvageForParentSolver asserted the single-solver path always
 // parked on the cap with no commit. That is no longer the contract: a capped
 // single-solver subtask now commits its WIP and salvages it when the
@@ -1935,83 +1869,7 @@ func TestFakeOpsReportModelOutcomesEnforcesContract(t *testing.T) {
 // ...StillParksOnCleanTree, plus TestExecuteSubtaskMaxTurnsNeverCompletes for the
 // unresolved-verify park.
 
-// TestExecuteSubtaskFlowReportsSoloWinOutcome proves a plain finish-terminated
-// solo completion reports a "win" model outcome keyed on the SUBTASK card (not
-// the parent) - the ReportUsage solo precedent, deliberately unlike the
-// Best-of-N judge's parent rollup. VerifyPass is false: no authoritative verify
-// ran on this path, so it is informational, not a signal.
-func TestExecuteSubtaskFlowReportsSoloWinOutcome(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	llmFake := &planLLM{responses: []llm.Response{finishResp("feat(x): add y", 0.10)}}
-	d := execTestDeps(ops, git, llmFake)
-
-	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "First", Sizing: seedSizing("simple")}}, 0)
-	require.NoError(t, runExecute(context.Background(), o))
-
-	// The outcome report MUST fire before CompleteTask: report_model_outcome is
-	// claim-gated, and a successful CompleteTask atomically releases the claim -
-	// reporting afterward would silently vanish against an already-released claim.
-	calls := ops.recorded()
-	complete := indexOfCall(calls, "CompleteTask:SUB-1")
-	report := indexOfCall(calls, "ReportModelOutcomes:SUB-1")
-	require.GreaterOrEqual(t, complete, 0, "calls=%v", calls)
-	require.GreaterOrEqual(t, report, 0, "calls=%v", calls)
-	assert.Less(t, report, complete, "the outcome reports before completion, while the claim is still held")
-
-	require.Len(t, ops.reportOutcomes, 1)
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-
-	assert.Equal(t, "win", rows[0].Result)
-	assert.False(t, rows[0].VerifyPass, "no authoritative verify ran on the plain completion path")
-	assert.Equal(t, 1, rows[0].NCandidates, "a solo report is never scaled by candidate count")
-	assert.Empty(t, rows[0].JudgeModel, "there is no judge on the solo path")
-	assert.Equal(t, ops.lastUsageReport().Model, rows[0].Model,
-		"with no gateway echo, the row's selected slug and the billed model coincide"+
-			" (TestSoloOutcomeKeyedOnSelectedSlug pins the divergent case)")
-	assert.InDelta(t, 0.10, rows[0].CostUSD, 1e-9)
-}
-
-// TestSoloTurnCapSalvageReportsWinOutcome proves the salvage-success path
-// (a capped subtask whose committed work passes the authoritative verify)
-// reports a "win" with VerifyPass true - the verify actually confirmed the
-// work, unlike the plain completion path.
-func TestSoloTurnCapSalvageReportsWinOutcome(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	client := &planLLM{responses: burnResps(5)}
-	d := execTestDeps(ops, git, client)
-	d.Cfg.MaxTurns = 5
-	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("simple")}}, 0)
-
-	seedResolvedVerifyPlan(o)
-	o.runVerify = func(_ context.Context, _ string, _ []string, _ time.Duration, _ []string) verifyexec.Outcome {
-		return verifyexec.Outcome{ExitCode: 0} // pass
-	}
-
-	require.NoError(t, runExecute(context.Background(), o))
-
-	// Same claim-gating requirement as the plain completion path: the report
-	// must fire before CompleteTask releases the claim.
-	calls := ops.recorded()
-	complete := indexOfCall(calls, "CompleteTask:SUB-1")
-	report := indexOfCall(calls, "ReportModelOutcomes:SUB-1")
-	require.GreaterOrEqual(t, complete, 0, "calls=%v", calls)
-	require.GreaterOrEqual(t, report, 0, "calls=%v", calls)
-	assert.Less(t, report, complete, "the outcome reports before completion, while the claim is still held")
-
-	require.Len(t, ops.reportOutcomes, 1)
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-
-	assert.Equal(t, "win", rows[0].Result)
-	assert.True(t, rows[0].VerifyPass, "the authoritative verify passed before the salvage")
-	assert.Equal(t, 1, rows[0].NCandidates)
-	assert.NotEmpty(t, rows[0].Model)
-}
-
-// TestSalvageDeclineExhaustedVerifyRaisesBudgetOnly proves the environmental
+// TestSalvageDeclineExhaustedVerifyLeavesBudgetUnchanged proves the environmental
 // exemption extends to a verify that RAN and failed when its output carries a
 // resource-exhaustion signature on both attempts: under a pids limit `go test`
 // compiles, then its inner fork/exec dies with EAGAIN and go exits 1 -
@@ -2020,7 +1878,7 @@ func TestSoloTurnCapSalvageReportsWinOutcome(t *testing.T) {
 // the turn budget and the marker is left untouched, so a pids-limit incident
 // cannot buy the card a permanently (or even temporarily) wider window - there
 // is no in-process retry to spend a wider figure on anyway. The bar never
-// moves and the outcome row is withheld either way.
+// moves either way.
 func TestSalvageDeclineExhaustedVerifyLeavesBudgetUnchanged(t *testing.T) {
 	withFastVerifyRetryWait(t)
 
@@ -2045,8 +1903,6 @@ func TestSalvageDeclineExhaustedVerifyLeavesBudgetUnchanged(t *testing.T) {
 	err := runExecute(context.Background(), o)
 	require.Error(t, err, "the exhausted verify still declines the salvage and parks")
 
-	assert.Empty(t, ops.reportOutcomes,
-		"a verify killed by container pressure is an environment problem, not evidence about the model")
 	assert.Zero(t, countCalls(ops.recorded(), "UpdateCardBody:SUB-1"),
 		"an environmental incident is logged, never raised - no board write at all")
 	_, got := readMeta(ops.taskContext.Description)
@@ -2063,8 +1919,8 @@ func TestSalvageDeclineExhaustedVerifyLeavesBudgetUnchanged(t *testing.T) {
 // gets the same exemption as the *ToolchainMissingError branch: nothing
 // raises the turn budget and nothing reaches the card marker - a timeout is
 // not evidence the card itself should carry forward a bigger budget - and the
-// bar holds and no ReportModelOutcomes call fires, because a skipped verify is
-// not evidence about the model. Its sibling,
+// bar holds, because a skipped verify is not evidence about the model. Its
+// sibling,
 // TestSalvageDeclineOnVerifyFailureRaisesBothInOneWrite, proves a genuine
 // (ran-and-failed) verify moves both axes and persists them as before.
 func TestSalvageDeclineSkippedVerifyLeavesBudgetUnchanged(t *testing.T) {
@@ -2086,7 +1942,6 @@ func TestSalvageDeclineSkippedVerifyLeavesBudgetUnchanged(t *testing.T) {
 	err := runExecute(context.Background(), o)
 	require.Error(t, err, "a timed-out verify still parks the capped subtask")
 
-	assert.Empty(t, ops.reportOutcomes, "a skipped verify is an environment problem, not evidence about the model")
 	assert.Zero(t, countCalls(ops.recorded(), "UpdateCardBody:SUB-1"),
 		"an environmental incident is logged, never raised - no board write at all")
 	_, got := readMeta(ops.taskContext.Description)
@@ -2096,103 +1951,6 @@ func TestSalvageDeclineSkippedVerifyLeavesBudgetUnchanged(t *testing.T) {
 		"an environment-caused cap must not persist a wider budget to the card")
 	assert.Equal(t, "Implement the thing.", stripMeta(ops.taskContext.Description),
 		"the card body itself is untouched")
-}
-
-// TestSoloOutcomeKeyedOnSelectedSlug proves the outcome row is keyed on the
-// SELECTED catalog slug, not the gateway-echoed model name - the same keying
-// as Best-of-N rows, so the outcome ledger groups both under one model. Usage
-// reporting deliberately differs - it bills the echoed name.
-func TestSoloOutcomeKeyedOnSelectedSlug(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-
-	resp := finishResp("feat(x): add y", 0.10)
-	resp.Model = "gateway/echoed-alias" // the gateway reports its own name for the model
-	llmFake := &planLLM{responses: []llm.Response{resp}}
-	d := execTestDeps(ops, git, llmFake)
-
-	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "First", Sizing: seedSizing("simple")}}, 0)
-	require.NoError(t, runExecute(context.Background(), o))
-
-	require.Len(t, ops.reportOutcomes, 1)
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-
-	assert.Equal(t, "gateway/echoed-alias", ops.lastUsageReport().Model,
-		"usage bills the model the gateway says it served")
-	assert.NotEqual(t, "gateway/echoed-alias", rows[0].Model,
-		"the outcome row must not key on the gateway echo")
-	assert.NotEmpty(t, rows[0].Model)
-}
-
-// TestSoloTurnCapToolchainSentinelReportsNoOutcome proves the toolchain-missing
-// park (a distinct sentinel that supersedes the plain turn-cap) does not report
-// a model outcome: a missing toolchain is an environment problem, not evidence
-// about the model, and this park is left unlogged on the card for the same
-// reason (see execute()'s dedicated arm).
-func TestSoloTurnCapToolchainSentinelReportsNoOutcome(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("exec-bit probing is POSIX-only")
-	}
-
-	stubTools(t) // nothing on PATH: mvn cannot resolve
-
-	dir := t.TempDir()
-
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	inner := &planLLM{responses: burnResps(5)}
-	client := &markerMidRunLLM{inner: inner, t: t, dir: dir, marker: "pom.xml", content: "<project></project>\n"}
-	d := execTestDeps(ops, git, client)
-	d.Cfg.MaxTurns = 5
-	d.Cfg.Workspace = dir
-	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("simple")}}, 0)
-	o.planFn = func(context.Context) error { return nil }
-
-	err := o.execute(context.Background())
-	require.Error(t, err)
-
-	var tme *ToolchainMissingError
-	require.ErrorAs(t, err, &tme)
-
-	assert.Empty(t, ops.reportOutcomes, "a toolchain-missing park must not report a model outcome")
-}
-
-// TestSequentialSoloSubtasksReportPerSubtaskCostDelta proves CostUSD on each
-// solo outcome row is the SUBTASK's own ledger delta, not the run's
-// cumulative total: the second subtask's win report must carry only its own
-// spend, not its own spend plus the first subtask's - which the run ledger's
-// running total would otherwise silently fold in (and which would compound
-// further on a resumed run carrying whole prior sessions' spend).
-func TestSequentialSoloSubtasksReportPerSubtaskCostDelta(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	llmFake := &planLLM{responses: []llm.Response{
-		finishResp("feat: one", 0.10),
-		finishResp("feat: two", 0.25),
-	}}
-	d := execTestDeps(ops, git, llmFake)
-
-	o := newExecRun(d, []subtaskRef{
-		{ID: "SUB-1", Title: "First", Sizing: seedSizing("simple")},
-		{ID: "SUB-2", Title: "Second", Sizing: seedSizing("simple")},
-	}, 0)
-	require.NoError(t, runExecute(context.Background(), o))
-
-	require.Len(t, ops.reportOutcomes, 2, "one outcome report per subtask")
-
-	row1 := ops.reportOutcomes[0]
-	require.Len(t, row1, 1)
-	assert.InDelta(t, 0.10, row1[0].CostUSD, 1e-9, "SUB-1's own cost only")
-
-	row2 := ops.reportOutcomes[1]
-	require.Len(t, row2, 1)
-	assert.InDelta(t, 0.25, row2[0].CostUSD, 1e-9,
-		"SUB-2's own cost only - not cumulative with SUB-1's 0.10")
-
-	// The run ledger itself stays cumulative (it enforces the whole-run
-	// ceiling); only the per-subtask REPORT is a delta.
-	assert.InDelta(t, 0.35, o.ledger.Spent(), 1e-9)
 }
 
 // TestCandidateSubtaskParksOnRunLedgerBreach pins the fan-out window close: a
@@ -2857,7 +2615,7 @@ func TestAllThreeVerifyGatesResolveIdentically(t *testing.T) {
 	assert.Equal(t, preCommit, review,
 		"the pre-commit gate and the review gate must run the identical command, timeout and environment")
 
-	ok, _ := o.checkpointReviseVerify(context.Background(), o.solver, sub)
+	ok := o.checkpointReviseVerify(context.Background(), o.solver, sub)
 	require.False(t, ok, "a red gate discards the checkpoint revise")
 	require.NotEmpty(t, seen, "the checkpoint gate ran the command")
 
@@ -3137,165 +2895,8 @@ func TestPreCommitGateNeverReusesAToolPassFromAnEarlierSubtask(t *testing.T) {
 	require.Len(t, git.commitMsgs, 2, "both subtasks committed; git=%v", git.recorded())
 }
 
-// TestSoloFinishReportsVerifyPassWhenTheGateActuallyPassed proves the finish
-// path stops discarding evidence it holds. An authoritative verify runs before
-// the commit, and when it passes, the row says so - the same fact the salvage
-// path and the Best-of-N judge already report off their own verify calls.
-func TestSoloFinishReportsVerifyPassWhenTheGateActuallyPassed(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	client := &planLLM{responses: []llm.Response{finishResp("feat: subtask done", 0.01)}}
-	d := execTestDeps(ops, git, client)
-	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("simple")}}, 0)
-
-	seedResolvedVerifyPlan(o)
-	o.runVerify = func(context.Context, string, []string, time.Duration, []string) verifyexec.Outcome {
-		return verifyexec.Outcome{ExitCode: 0}
-	}
-
-	require.NoError(t, runExecute(context.Background(), o))
-
-	require.Len(t, ops.reportOutcomes, 1)
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-	assert.Equal(t, "win", rows[0].Result)
-	assert.True(t, rows[0].VerifyPass, "the gate ran and passed on the coder's own work")
-}
-
-// TestSoloFinishReportsNoVerifyPassOnAnInconclusiveGate is the other half of
-// the same honesty, and the reason passing a literal true would have been
-// wrong: reaching the report site means the gate did not FAIL, which is not the
-// same as its having PASSED. A timed-out run is not evidence of a pass.
-func TestSoloFinishReportsNoVerifyPassOnAnInconclusiveGate(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	client := &planLLM{responses: []llm.Response{finishResp("feat: subtask done", 0.01)}}
-	d := execTestDeps(ops, git, client)
-	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("simple")}}, 0)
-
-	seedResolvedVerifyPlan(o)
-	o.runVerify = func(context.Context, string, []string, time.Duration, []string) verifyexec.Outcome {
-		return verifyexec.Outcome{TimedOut: true, ExitCode: -1}
-	}
-
-	require.NoError(t, runExecute(context.Background(), o))
-
-	require.Len(t, ops.reportOutcomes, 1)
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-	assert.Equal(t, "win", rows[0].Result, "an inconclusive gate is not a failure")
-	assert.False(t, rows[0].VerifyPass, "an inconclusive gate is not a pass either")
-}
-
-// TestSoloFinishReportsNoVerifyPassWhenNoCommandResolved covers the skip tier:
-// an empty resolved argv means no subprocess started, so there is no verdict to
-// report. The plan stays empty because detectVerifyCommand finds no marker
-// file: execTestDeps leaves Cfg.Workspace unset, so detection walks the
-// package directory, which carries no go.mod, Makefile or package.json.
-func TestSoloFinishReportsNoVerifyPassWhenNoCommandResolved(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	client := &planLLM{responses: []llm.Response{finishResp("feat: subtask done", 0.01)}}
-	d := execTestDeps(ops, git, client)
-	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("simple")}}, 0)
-
-	ran := false
-	o.runVerify = func(context.Context, string, []string, time.Duration, []string) verifyexec.Outcome {
-		ran = true
-
-		return verifyexec.Outcome{ExitCode: 0}
-	}
-
-	require.NoError(t, runExecute(context.Background(), o))
-
-	assert.False(t, ran, "an empty resolved argv means there is nothing to run")
-
-	require.Len(t, ops.reportOutcomes, 1)
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-	assert.Equal(t, "win", rows[0].Result)
-	assert.False(t, rows[0].VerifyPass, "no command ran, so nothing passed")
-}
-
-// TestGateEvidenceDoesNotLeakBetweenSubtasks proves the evidence is per
-// subtask. One solverCtx drives every subtask in a run, so a verdict left
-// standing from an earlier subtask would let a later one claim a pass it never
-// earned - the exact class of false record this change exists to end.
-func TestGateEvidenceDoesNotLeakBetweenSubtasks(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	client := &planLLM{responses: []llm.Response{
-		finishResp("feat: first subtask", 0.01),
-		finishResp("feat: second subtask", 0.01),
-	}}
-	d := execTestDeps(ops, git, client)
-	o := newExecRun(d, []subtaskRef{
-		{ID: "SUB-1", Title: "First", Sizing: seedSizing("simple")},
-		{ID: "SUB-2", Title: "Second", Sizing: seedSizing("simple")},
-	}, 0)
-
-	seedResolvedVerifyPlan(o)
-
-	runs := 0
-	o.runVerify = func(context.Context, string, []string, time.Duration, []string) verifyexec.Outcome {
-		runs++
-		if runs == 1 {
-			return verifyexec.Outcome{ExitCode: 0}
-		}
-
-		return verifyexec.Outcome{TimedOut: true, ExitCode: -1}
-	}
-
-	require.NoError(t, runExecute(context.Background(), o))
-
-	require.Len(t, ops.reportOutcomes, 2)
-	require.Len(t, ops.reportOutcomes[0], 1)
-	require.Len(t, ops.reportOutcomes[1], 1)
-	assert.True(t, ops.reportOutcomes[0][0].VerifyPass, "the first subtask's gate passed")
-	assert.False(t, ops.reportOutcomes[1][0].VerifyPass,
-		"the second subtask's gate was inconclusive and must not inherit the first's pass")
-}
-
-// TestRepairedSubtaskDoesNotRecordACoderWin pins that a coder whose red work had
-// to be repaired by a fix model records `failed`, not a win: the row answers
-// whether THIS model's work stood on its own.
-func TestRepairedSubtaskDoesNotRecordACoderWin(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	client := &planLLM{responses: []llm.Response{
-		finishResp("feat: subtask done", 0.01),
-		stopResp("coder: fixed the failing test", 0.02),
-	}}
-	d := execTestDeps(ops, git, client)
-	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("simple")}}, 0)
-
-	seedResolvedVerifyPlan(o)
-
-	runs := 0
-	o.runVerify = func(context.Context, string, []string, time.Duration, []string) verifyexec.Outcome {
-		runs++
-		if runs == 1 {
-			return verifyexec.Outcome{ExitCode: 1, Output: "--- FAIL: TestThing"}
-		}
-
-		return verifyexec.Outcome{ExitCode: 0}
-	}
-
-	require.NoError(t, runExecute(context.Background(), o))
-	require.Equal(t, 1, verifyFixPasses(client), "exactly one fix pass ran")
-
-	require.Len(t, ops.reportOutcomes, 1)
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-	assert.Equal(t, "failed", rows[0].Result, "the coder's own work did not pass the gate")
-	assert.False(t, rows[0].VerifyPass, "what passed was the repaired tree, not the coder's work")
-	assert.InDelta(t, 0.03, rows[0].CostUSD, 1e-9,
-		"the fix model's spend stays folded into the subtask's delta - the subtask really cost that")
-}
-
-// TestRepairedSubtaskStillCompletes guards against over-correcting. A failed
-// MODEL outcome is not a failed subtask: the work was repaired, committed and
-// pushed, and the card still completes. Only the outcome row changes.
+// TestRepairedSubtaskStillCompletes: a red gate the fix pass repaired is not a
+// failed subtask - the work commits, pushes and completes.
 func TestRepairedSubtaskStillCompletes(t *testing.T) {
 	ops := &fakeOps{}
 	git := &fakeGit{committed: true}
@@ -3325,14 +2926,13 @@ func TestRepairedSubtaskStillCompletes(t *testing.T) {
 	require.Len(t, git.pushBranches, 1, "the repaired work is pushed; git=%v", git.recorded())
 	assert.Equal(t, "cm/card-1", git.pushBranches[0])
 	assert.GreaterOrEqual(t, indexOfCall(ops.recorded(), "CompleteTask:SUB-1"), 0,
-		"a failed model outcome is not a failed subtask")
+		"a repaired subtask completes")
 }
 
-// TestRedGateWithAnInconclusiveRecheckStillReportsFailed pins the arm where the
-// fix pass ran but the re-run could not confirm it. The coder's work was
-// demonstrably red before the fix; an inconclusive recheck does not undo that,
-// so the row must not fall back to a win.
-func TestRedGateWithAnInconclusiveRecheckStillReportsFailed(t *testing.T) {
+// TestRedGateWithAnInconclusiveRecheckStillCommits pins the arm where the fix
+// pass ran but the re-run could not confirm it: an inconclusive recheck is not
+// evidence of a defect, so the work commits.
+func TestRedGateWithAnInconclusiveRecheckStillCommits(t *testing.T) {
 	ops := &fakeOps{}
 	git := &fakeGit{committed: true}
 	client := &planLLM{responses: []llm.Response{
@@ -3356,58 +2956,12 @@ func TestRedGateWithAnInconclusiveRecheckStillReportsFailed(t *testing.T) {
 
 	require.NoError(t, runExecute(context.Background(), o))
 	require.Equal(t, 1, verifyFixPasses(client), "the red gate earned one fix pass")
-
-	require.Len(t, ops.reportOutcomes, 1)
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-	assert.Equal(t, "failed", rows[0].Result)
-	assert.False(t, rows[0].VerifyPass)
-}
-
-// TestRepairedEvidenceDoesNotLeakToTheNextSubtask proves the gate's verdict is
-// per subtask on the arm that actually needs the reset. coderFailed is set only
-// when the gate goes red, and no passing run clears it, so a subtask following a
-// repaired one would otherwise report a failure it did not earn.
-func TestRepairedEvidenceDoesNotLeakToTheNextSubtask(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	client := &planLLM{responses: []llm.Response{
-		finishResp("feat: first subtask", 0.01),
-		stopResp("coder: fixed the failing test", 0.02),
-		finishResp("feat: second subtask", 0.01),
-	}}
-	d := execTestDeps(ops, git, client)
-	o := newExecRun(d, []subtaskRef{
-		{ID: "SUB-1", Title: "First", Sizing: seedSizing("simple")},
-		{ID: "SUB-2", Title: "Second", Sizing: seedSizing("simple")},
-	}, 0)
-
-	seedResolvedVerifyPlan(o)
-
-	runs := 0
-	o.runVerify = func(context.Context, string, []string, time.Duration, []string) verifyexec.Outcome {
-		runs++
-		if runs == 1 {
-			return verifyexec.Outcome{ExitCode: 1, Output: "--- FAIL: TestThing"}
-		}
-
-		return verifyexec.Outcome{ExitCode: 0}
-	}
-
-	require.NoError(t, runExecute(context.Background(), o))
-	require.Equal(t, 1, verifyFixPasses(client), "only the first subtask needed a fix pass")
-
-	require.Len(t, ops.reportOutcomes, 2)
-	require.Len(t, ops.reportOutcomes[0], 1)
-	require.Len(t, ops.reportOutcomes[1], 1)
-	assert.Equal(t, "failed", ops.reportOutcomes[0][0].Result, "the first subtask's coder work was red")
-	assert.Equal(t, "win", ops.reportOutcomes[1][0].Result,
-		"the second subtask passed on its own and must not inherit the first's failure")
-	assert.True(t, ops.reportOutcomes[1][0].VerifyPass)
+	assert.Len(t, git.commitMsgs, 1, "the work commits; git=%v", git.recorded())
+	assert.GreaterOrEqual(t, indexOfCall(ops.recorded(), "CompleteTask:SUB-1"), 0)
 }
 
 // ---------------------------------------------------------------------------
-// Still-red gate outcome reporting
+// Still-red gate parks
 // ---------------------------------------------------------------------------
 
 // stillRedResponses is the LLM script shared by the still-red fixtures: one
@@ -3435,51 +2989,11 @@ func stillRedFixture(t *testing.T, maxCost float64) (*run, *fakeOps, *fakeGit, *
 	return o, ops, git, client
 }
 
-// TestStillRedGateReportsOneFailedRowWhileTheClaimIsHeld encodes the settled
-// decision on the last silent terminal shape: a subtask whose gate went red on
-// the coder's work and STAYED red through the one fix pass parks the run, but
-// it must not teach selection nothing while the repaired case records a
-// `failed`. The row keys on the coder's slug, verify_pass is false, and the
-// cost delta folds the fix model's spend in - the subtask really cost that.
-func TestStillRedGateReportsOneFailedRowWhileTheClaimIsHeld(t *testing.T) {
-	o, ops, git, _ := stillRedFixture(t, 0)
-	o.runVerify = func(context.Context, string, []string, time.Duration, []string) verifyexec.Outcome {
-		return verifyexec.Outcome{ExitCode: 1, Output: "--- FAIL: TestThing"}
-	}
-
-	err := runExecute(context.Background(), o)
-	require.Error(t, err, "a subtask still red after one fix pass parks")
-
-	assert.Empty(t, git.commitMsgs, "nothing may be committed while the verify is red; git=%v", git.recorded())
-	assert.Empty(t, git.pushBranches, "a red tree is never pushed")
-	assert.Equal(t, -1, indexOfCall(ops.recorded(), "CompleteTask:SUB-1"), "a parked subtask is not completed")
-
-	require.Len(t, ops.reportOutcomes, 1,
-		"the repaired case records failed - the still-red case must not be the one recording nothing")
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-
-	assert.Equal(t, "default/model", rows[0].Model, "the row names the selected coder slug")
-	assert.Equal(t, "failed", rows[0].Result)
-	assert.False(t, rows[0].VerifyPass, "what produced the tree was refused; nothing passed")
-	assert.Equal(t, 1, rows[0].NCandidates, "a solo row is never scaled by candidate count")
-	assert.InDelta(t, 0.03, rows[0].CostUSD, 1e-9,
-		"the delta carries the coder's 0.01 AND the fix model's 0.02")
-
-	report := indexOfCall(ops.recorded(), "ReportModelOutcomes:SUB-1")
-	release := indexOfCall(ops.recorded(), "ReleaseCard:SUB-1")
-	require.GreaterOrEqual(t, report, 0, "calls=%v", ops.recorded())
-	require.GreaterOrEqual(t, release, 0, "calls=%v", ops.recorded())
-	assert.Less(t, report, release,
-		"report_model_outcome is claim-gated: the row must land while the claim is still held")
-}
-
-// TestStillRedGateUnderResourceExhaustionReportsNothing pins the environmental
-// exemption: when the final failing verify output carries the container
-// resource-exhaustion signature, the still-red park is the environment's, not
-// the coder's - no row, and a card-log line naming the classification so the
-// log agrees with the suppression, exactly as salvageSoloCapped writes its own.
-func TestStillRedGateUnderResourceExhaustionReportsNothing(t *testing.T) {
+// TestStillRedGateUnderResourceExhaustionParksAsEnvironmental: when the final
+// failing verify output carries the container resource-exhaustion signature,
+// the still-red park is the environment's, not the coder's - the park says so
+// and the subtask's sizing is not raised.
+func TestStillRedGateUnderResourceExhaustionParksAsEnvironmental(t *testing.T) {
 	withFastVerifyRetryWait(t) // the exhausted signature earns the runner's one retry
 
 	o, ops, _, _ := stillRedFixture(t, 0)
@@ -3491,19 +3005,18 @@ func TestStillRedGateUnderResourceExhaustionReportsNothing(t *testing.T) {
 	}
 
 	err := runExecute(context.Background(), o)
-	require.Error(t, err, "the exhausted verify still parks the run")
 
-	assert.Empty(t, ops.reportOutcomes,
-		"a pids limit killed the command, not the coder - no model outcome row")
+	var vpe *VerifyParkedError
+	require.ErrorAs(t, err, &vpe, "the exhausted verify still parks the run")
+	assert.True(t, vpe.Environmental, "a pids limit killed the command, not the coder")
+	assert.Zero(t, countCalls(ops.recorded(), "UpdateCardBody:SUB-1"),
+		"an environmental park raises no sizing")
 }
 
-// TestStillRedGateBudgetParkBeforeTheFixPassReportsNothing pins one of the
-// non-reporting arms: a ledger breach between the first red verify and the fix
-// pass parks the run with the bounded second chance never having run, so the
-// outcome claim "a fix pass could not rescue this work" was never earned.
-// gateEvidence carries nothing on this exit and no row is written.
-func TestStillRedGateBudgetParkBeforeTheFixPassReportsNothing(t *testing.T) {
-	o, ops, _, client := stillRedFixture(t, 0.005)
+// TestStillRedGateBudgetParkBeforeTheFixPass: a ledger breach between the first
+// red verify and the fix pass parks the run before the fix model is bought.
+func TestStillRedGateBudgetParkBeforeTheFixPass(t *testing.T) {
+	o, _, _, client := stillRedFixture(t, 0.005)
 	o.runVerify = func(context.Context, string, []string, time.Duration, []string) verifyexec.Outcome {
 		return verifyexec.Outcome{ExitCode: 1, Output: "--- FAIL: TestThing"}
 	}
@@ -3512,17 +3025,16 @@ func TestStillRedGateBudgetParkBeforeTheFixPassReportsNothing(t *testing.T) {
 
 	var be *BudgetExceededError
 	require.ErrorAs(t, err, &be, "a mid-gate breach parks the run")
-	assert.Empty(t, ops.reportOutcomes, "no fix pass ran, so no failed row was earned")
 	assert.Equal(t, 0, verifyFixPasses(client), "the park fired before the fix model was bought")
 }
 
-// TestStillRedGateOnAResolutionErrorReportsNothing covers the remaining silent
-// exit: a verify that never produces a code verdict because the worker lacks a
-// container runtime surfaces preCommitVerify's error without ever classifying
-// the coder's work as unrescuable - the same reasoning salvageSoloCapped
-// applies to its ToolchainMissingError branches.
-func TestStillRedGateOnAResolutionErrorReportsNothing(t *testing.T) {
-	o, ops, _, client := stillRedFixture(t, 0)
+// TestStillRedGateOnAResolutionErrorParksAsToolchain: a verify that never
+// produces a code verdict because the worker lacks a container runtime surfaces
+// preCommitVerify's error without classifying the coder's work or buying a fix
+// pass - the same reasoning salvageSoloCapped applies to its
+// ToolchainMissingError branches.
+func TestStillRedGateOnAResolutionErrorParksAsToolchain(t *testing.T) {
+	o, _, _, client := stillRedFixture(t, 0)
 	o.runVerify = func(context.Context, string, []string, time.Duration, []string) verifyexec.Outcome {
 		return verifyexec.Outcome{
 			ExitCode: 1,
@@ -3535,49 +3047,7 @@ func TestStillRedGateOnAResolutionErrorReportsNothing(t *testing.T) {
 
 	var tme *ToolchainMissingError
 	require.ErrorAs(t, err, &tme, "an unreachable container runtime is a toolchain park, not a red gate")
-
-	assert.Empty(t, ops.reportOutcomes,
-		"the command never produced a code verdict - there is nothing for the outcome ledger to record")
 	assert.Equal(t, 0, verifyFixPasses(client))
-}
-
-// TestStillRedGateOnAnExhaustedWindowStillReports pins the other half of the
-// settled decision: a coder that spent its whole turn window and STILL left the
-// gate red is reported, not excused. Volume has never been an exemption in this
-// taxonomy - salvageSoloCapped reports failed on both its cap arms - and the
-// exhaustion flag's job is choosing which sizing axes applyPrecommitVerifyEvidence
-// raises, not whether the outcome ledger hears about it.
-//
-// Without this, an exemption keyed on the spent window would restore the exact
-// silence this reporting exists to end, and nothing else in the suite objects.
-func TestStillRedGateOnAnExhaustedWindowStillReports(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	// 9 burns then the terminal call: the coder lands finish on its last turn,
-	// so the window is fully spent on a run the harness reports as complete.
-	client := &planLLM{responses: append(burnResps(9),
-		finishResp("feat: subtask done", 0.01),
-		stopResp("coder: attempted the fix", 0.02),
-	)}
-	d := execTestDeps(ops, git, client)
-	d.Cfg.MaxTurns = 10
-	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("simple")}}, 0)
-
-	seedResolvedVerifyPlan(o)
-	o.runVerify = func(context.Context, string, []string, time.Duration, []string) verifyexec.Outcome {
-		return verifyexec.Outcome{ExitCode: 1, Output: "--- FAIL: TestThing"}
-	}
-
-	require.Error(t, runExecute(context.Background(), o))
-
-	_, got := readMeta(ops.bodyFor("SUB-1"))
-	require.Equal(t, 1, got.Budget, "the fixture must actually exhaust the window, or this pins nothing")
-
-	require.Len(t, ops.reportOutcomes, 1, "a spent window does not excuse work that stayed red")
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-	assert.Equal(t, "failed", rows[0].Result)
-	assert.False(t, rows[0].VerifyPass)
 }
 
 // TestStillRedGateParksThroughTheTypedSentinel pins the park SHAPE. A plain
@@ -3617,211 +3087,6 @@ func TestStillRedGateParksThroughTheTypedSentinel(t *testing.T) {
 	assert.Equal(t, -1, indexOfCall(ops.recorded(), "CompleteTask:SUB-1"), "a parked subtask is not completed")
 }
 
-// belowBarSubtask is a subtask asking for the complex bar, which
-// priorTestRegistry(0.70) cannot serve: the ladder walks down to simple and
-// the coder runs on a model rated for far less than this work.
-func belowBarSubtask() []subtaskRef {
-	return []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("complex")}}
-}
-
-// repairedRunVerify is the pre-commit gate script that produces a "failed"
-// coder row: the coder's own tree is red, the bounded fix pass repairs it, and
-// the subtask ships. The row is about the CODER's work, so it says failed.
-func repairedRunVerify() func(context.Context, string, []string, time.Duration, []string) verifyexec.Outcome {
-	runs := 0
-
-	return func(context.Context, string, []string, time.Duration, []string) verifyexec.Outcome {
-		runs++
-		if runs == 1 {
-			return verifyexec.Outcome{ExitCode: 1, Output: "--- FAIL: TestThing"}
-		}
-
-		return verifyexec.Outcome{ExitCode: 0}
-	}
-}
-
-func repairedResponses() []llm.Response {
-	return []llm.Response{
-		finishResp("feat: subtask done", 0.01),
-		stopResp("coder: fixed the failing test", 0.02),
-	}
-}
-
-// TestBelowBarFailureIsNotChargedToTheModel pins the suppression. When the
-// requested rung is empty the selector walks DOWN and hands the work to a model
-// rated for less; its failure is the search's shortfall, not the model's record.
-func TestBelowBarFailureIsNotChargedToTheModel(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	d := execTestDeps(ops, git, &planLLM{responses: repairedResponses()})
-	d.Registry = priorTestRegistry(0.70)
-
-	o := newExecRun(d, belowBarSubtask(), 0)
-	seedResolvedVerifyPlan(o)
-	o.runVerify = repairedRunVerify()
-
-	require.NoError(t, runExecute(context.Background(), o))
-
-	assert.Empty(t, ops.reportOutcomes,
-		"a model that was walked down the ladder must not be charged a loss for work it was never rated for")
-}
-
-// TestBelowBarSubtaskStillCompletes guards against over-correcting: skipping
-// the outcome row changes nothing about the work itself.
-func TestBelowBarSubtaskStillCompletes(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	d := execTestDeps(ops, git, &planLLM{responses: repairedResponses()})
-	d.Registry = priorTestRegistry(0.70)
-
-	o := newExecRun(d, belowBarSubtask(), 0)
-	seedResolvedVerifyPlan(o)
-	o.runVerify = repairedRunVerify()
-
-	require.NoError(t, runExecute(context.Background(), o))
-
-	assert.GreaterOrEqual(t, indexOfCall(ops.recorded(), "CompleteTask:SUB-1"), 0,
-		"the repaired work still ships; only the outcome row is skipped")
-	assert.NotEmpty(t, git.pushBranches, "the subtask is still pushed")
-}
-
-// TestBelowBarWinIsStillRecorded pins the asymmetry. The suppression protects a
-// model from a failure record it did not earn; it is not a blanket exemption
-// from measurement. A model that succeeded ABOVE the rung it was rated for is
-// the most valuable evidence the outcome ledger can collect, and dropping it
-// would hide from the operator that the model outperforms its rating.
-func TestBelowBarWinIsStillRecorded(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	d := execTestDeps(ops, git, &planLLM{responses: []llm.Response{finishResp("feat(x): add y", 0.10)}})
-	d.Registry = priorTestRegistry(0.70)
-
-	o := newExecRun(d, belowBarSubtask(), 0)
-	require.NoError(t, runExecute(context.Background(), o))
-
-	require.Len(t, ops.reportOutcomes, 1)
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-	assert.Equal(t, "win", rows[0].Result)
-	assert.Equal(t, "default/model", rows[0].Model)
-}
-
-// TestAtBarFailureIsStillRecorded is the unchanged-behaviour guard: a model
-// that got exactly the bar it asked for and still failed earned its row, and
-// this change must not have widened into a general amnesty.
-func TestAtBarFailureIsStillRecorded(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	d := execTestDeps(ops, git, &planLLM{responses: repairedResponses()})
-	d.Registry = priorTestRegistry(0.90) // clears the complex bar outright
-
-	o := newExecRun(d, belowBarSubtask(), 0)
-	seedResolvedVerifyPlan(o)
-	o.runVerify = repairedRunVerify()
-
-	require.NoError(t, runExecute(context.Background(), o))
-
-	require.Len(t, ops.reportOutcomes, 1)
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-	assert.Equal(t, "failed", rows[0].Result, "an at-bar coder whose work was red still earns its loss row")
-}
-
-// TestPinnedPickIsNotAWalkDownSoItsFailureIsRecorded is one half of the
-// boundary, stated as a name so the next reader does not have to infer it. A
-// pin is operator intent: the selector never walked anywhere, so there is no
-// walk-down to suppress. It matters because the synthesized pins this package
-// builds carry no measured prior, so every one of them reports BelowBar -
-// suppressing on that alone would silently stop recording outcomes for every
-// pinned run, which is exactly the operator who most needs to learn their pin
-// is failing. Same reading the authoritative fix gate and panelBelowBar take.
-func TestPinnedPickIsNotAWalkDownSoItsFailureIsRecorded(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	d := execTestDeps(ops, git, &planLLM{responses: repairedResponses()})
-	d.Registry = priorTestRegistry(0.70)
-
-	o := newExecRun(d, belowBarSubtask(), 0)
-	o.tc.ModelCoder = "pinned/model"
-	seedResolvedVerifyPlan(o)
-	o.runVerify = repairedRunVerify()
-
-	require.NoError(t, runExecute(context.Background(), o))
-
-	require.Len(t, ops.reportOutcomes, 1)
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-	assert.Equal(t, "failed", rows[0].Result)
-	assert.Equal(t, "pinned/model", rows[0].Model, "the operator's pin is what ran and what is measured")
-}
-
-// TestBelowBarCapFailureIsNotChargedToTheModel covers the OTHER failed-row
-// producer on the solo path. salvageSoloCapped receives its pick down a
-// different route - the error return of the coder loop rather than its success
-// return - so a slug threaded correctly through one path proves nothing about
-// the other.
-func TestBelowBarCapFailureIsNotChargedToTheModel(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{} // clean tree: nothing to salvage-commit, so the cap parks
-	d := execTestDeps(ops, git, &planLLM{responses: burnResps(20)})
-	d.Registry = priorTestRegistry(0.70)
-	d.Cfg.MaxTurns = 5
-
-	o := newExecRun(d, belowBarSubtask(), 0)
-
-	err := runExecute(context.Background(), o)
-	require.Error(t, err, "a capped subtask with nothing committed still parks")
-
-	assert.Empty(t, ops.reportOutcomes,
-		"the turn-cap arm must respect the same rule as the pre-commit gate")
-}
-
-// TestAtBarCapFailureIsStillRecorded is its unchanged-behaviour twin: the cap
-// arm still charges a model that got the bar it asked for.
-func TestAtBarCapFailureIsStillRecorded(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{}
-	d := execTestDeps(ops, git, &planLLM{responses: burnResps(20)})
-	d.Registry = priorTestRegistry(0.90)
-	d.Cfg.MaxTurns = 5
-
-	o := newExecRun(d, belowBarSubtask(), 0)
-
-	err := runExecute(context.Background(), o)
-	require.Error(t, err)
-
-	require.Len(t, ops.reportOutcomes, 1)
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-	assert.Equal(t, "failed", rows[0].Result)
-}
-
-// TestCapableDefaultIsNotAWalkDownSoItsFailureIsRecorded is the other half of
-// the boundary. The capable default is reached only when NO rung had anything,
-// so it clears no configured bar and reports BelowBar like the pins do - but it
-// sits in no rung, so it was never walked down to. Its rows are the only
-// evidence that exists about the operator's fallback model, and dropping them
-// would leave a failing fallback invisible.
-//
-// planTestRegistry carries no priors, so it resolves to exactly this shape.
-func TestCapableDefaultIsNotAWalkDownSoItsFailureIsRecorded(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	d := execTestDeps(ops, git, &planLLM{responses: repairedResponses()})
-
-	o := newExecRun(d, belowBarSubtask(), 0)
-	seedResolvedVerifyPlan(o)
-	o.runVerify = repairedRunVerify()
-
-	require.NoError(t, runExecute(context.Background(), o))
-
-	require.Len(t, ops.reportOutcomes, 1)
-	rows := ops.reportOutcomes[0]
-	require.Len(t, rows, 1)
-	assert.Equal(t, "failed", rows[0].Result)
-	assert.Equal(t, "default/model", rows[0].Model, "the operator's fallback is what ran and what is measured")
-}
-
 func TestSolverScopeIsItsWorkspaceAndLedger(t *testing.T) {
 	l := NewLedger(1, 0)
 	sc := &solverCtx{workspace: "/ws/c3", ledger: l}
@@ -3847,7 +3112,7 @@ func TestRunCoderWithRunsInTheSolverWorkspace(t *testing.T) {
 	}
 	sub := subtaskRef{ID: "SUB-1", Title: "Only", Sizing: seedSizing("moderate"), PlannerBar: "moderate"}
 
-	_, _, _, err := o.runCoderWith(t.Context(), sc, sub, "p")
+	_, _, err := o.runCoderWith(t.Context(), sc, sub, "p")
 	require.NoError(t, err)
 	require.Len(t, rec.runs, 1)
 	assert.Equal(t, "/ws/cand-1", rec.runs[0].Dir)
