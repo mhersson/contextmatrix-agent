@@ -98,26 +98,16 @@ func reviewerCatalog() llm.Catalog {
 	}
 }
 
-// reviewerRegistry scores the four rev/* models as reviewers and runs the
-// orchestrator seats and the review panel on them in the same order.
+// reviewerRegistry lists the four rev/* models and runs the orchestrator seats
+// and the review panel on them in revRow order.
 func reviewerRegistry() *registry.Registry {
-	alpha, beta, gamma, delta := 0.90, 0.88, 0.86, 0.84
-	priors := registry.Priors{
-		Models: map[string]registry.PriorEntry{
-			"rev/alpha": {Reviewer: &alpha},
-			"rev/beta":  {Reviewer: &beta},
-			"rev/gamma": {Reviewer: &gamma},
-			"rev/delta": {Reviewer: &delta},
-		},
-	}
-
-	return registry.NewRegistryFromParts(reviewerCatalog(), priors, nil, nil, "default/model").
+	return registry.NewRegistryFromParts(reviewerCatalog(), nil, "default/model").
 		WithRow(registry.RoleOrchestrator, modelRow(revRow...)).
 		WithRow(registry.RoleReviewer, modelRow(revRow...))
 }
 
-// revRow is the four rev/* models in prior order: reviewerRegistry's
-// orchestrator and reviewer rows.
+// revRow is the four rev/* models: reviewerRegistry's orchestrator and
+// reviewer rows.
 var revRow = []string{"rev/alpha", "rev/beta", "rev/gamma", "rev/delta"}
 
 // TestReviewSubagentsInheritReasoning pins the propagation contract: the three
@@ -478,14 +468,7 @@ func fixRowRegistry(row ...string) *registry.Registry {
 		cat = append(cat, llm.CatalogEntry{ID: m, ContextLength: 200000, SupportedParameters: []string{"tools"}})
 	}
 
-	priors := registry.Priors{Models: map[string]registry.PriorEntry{
-		"rev/alpha": reviewerPrior(0.90),
-		"rev/beta":  reviewerPrior(0.88),
-		"rev/gamma": reviewerPrior(0.86),
-		"rev/delta": reviewerPrior(0.84),
-	}}
-
-	return registry.NewRegistryFromParts(cat, priors, nil, nil, "default/model").
+	return registry.NewRegistryFromParts(cat, nil, "default/model").
 		WithRow(registry.RoleOrchestrator, modelRow(revRow...)).
 		WithRow(registry.RoleReviewer, modelRow(revRow...)).
 		WithRow(registry.RoleCoder, modelRow(row...))
@@ -1884,15 +1867,6 @@ func TestRoundTwoCarriesFixDelta(t *testing.T) {
 // (markFixFailed - the preceding fix left the verify red), runs the next
 // entry: a moved fix position shows in which model each fix round ran.
 func verifyRedFixRegistry() *registry.Registry {
-	revAlpha, revBeta, revGamma := 0.90, 0.88, 0.86
-	priors := registry.Priors{
-		Models: map[string]registry.PriorEntry{
-			"rev/alpha": {Reviewer: &revAlpha},
-			"rev/beta":  {Reviewer: &revBeta},
-			"rev/gamma": {Reviewer: &revGamma},
-		},
-	}
-
 	catalog := llm.Catalog{
 		{ID: "rev/alpha", ContextLength: 200000, SupportedParameters: []string{"tools"}},
 		{ID: "rev/beta", ContextLength: 200000, SupportedParameters: []string{"tools"}},
@@ -1901,7 +1875,7 @@ func verifyRedFixRegistry() *registry.Registry {
 		{ID: "coder/beta", ContextLength: 200000, SupportedParameters: []string{"tools"}},
 	}
 
-	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "coder/alpha").
+	return registry.NewRegistryFromParts(catalog, nil, "coder/alpha").
 		WithRow(registry.RoleReviewer, modelRow("rev/alpha", "rev/beta", "rev/gamma")).
 		WithRow(registry.RoleCoder, modelRow("coder/alpha", "coder/beta"))
 }
@@ -2306,7 +2280,7 @@ func reviewerRowRegistry(blacklisted []string, row ...string) *registry.Registry
 		bl[m] = true
 	}
 
-	return registry.NewRegistryFromParts(cat, registry.Priors{}, bl, nil, "default/model").
+	return registry.NewRegistryFromParts(cat, bl, "default/model").
 		WithRow(registry.RoleReviewer, modelRow(row...))
 }
 
@@ -2688,10 +2662,9 @@ func TestReviewPanelRunsAtTheReviewerRowsEffort(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reg, faults := registry.FromSelection(&protocol.SelectionContext{
+			reg := registry.FromSelection(&protocol.SelectionContext{
 				Rows: &protocol.ModelRows{Reviewer: protocol.ModelRow{Models: []string{"sonnet", "opus"}, Effort: "max"}},
-			}, "haiku", false, true)
-			require.Empty(t, faults)
+			}, "haiku", true)
 
 			rec := &recordingExec{}
 			d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reg)
@@ -3022,7 +2995,7 @@ func TestPOCAdoptedApprovalRunsNoCleanupPass(t *testing.T) {
 // reviewer row and no channel default, so the panel is empty on the very
 // first seat.
 func TestRunSpecialistsNoReviewerParksInstead(t *testing.T) {
-	reg := registry.NewRegistryFromParts(reviewerCatalog(), registry.Priors{}, nil, nil, "")
+	reg := registry.NewRegistryFromParts(reviewerCatalog(), nil, "")
 	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reg)
 
 	tc := cmclient.TaskContext{Title: "Parent", Description: "body", State: "in_progress"}
@@ -4444,7 +4417,7 @@ func escalationRegistry() *registry.Registry {
 		{ID: "capable/default", ContextLength: 200000, SupportedParameters: []string{"tools"}},
 	}
 
-	return registry.NewRegistryFromParts(catalog, registry.Priors{}, nil, nil, "capable/default").
+	return registry.NewRegistryFromParts(catalog, nil, "capable/default").
 		WithRow(registry.RoleCoder, modelRow("alpha/coder", "beta/coder"))
 }
 
@@ -4968,11 +4941,6 @@ func TestReviewAuthoritativeApprovedWithFindingsFramesSummary(t *testing.T) {
 	assert.Contains(t, o.reviewSummary, "a.go", "the finding rides the summary")
 }
 
-// reviewerPrior builds a PriorEntry with only the reviewer role scored.
-func reviewerPrior(v float64) registry.PriorEntry {
-	return registry.PriorEntry{Reviewer: &v}
-}
-
 // TestReviewPanelIsEmptyWhenNoReviewerIsSelectable: when no reviewer-row entry
 // is usable and the channel default may not run either, the panel has no seat
 // and the review parks for a human with the no-reviewer reason.
@@ -4984,7 +4952,7 @@ func TestReviewPanelIsEmptyWhenNoReviewerIsSelectable(t *testing.T) {
 	}{
 		{
 			name: "no reviewer row and no channel default",
-			reg:  registry.NewRegistryFromParts(reviewerCatalog(), registry.Priors{}, nil, nil, ""),
+			reg:  registry.NewRegistryFromParts(reviewerCatalog(), nil, ""),
 		},
 		{
 			name:     "every entry and the channel default excluded in the run",
@@ -5021,7 +4989,7 @@ func TestReviewPanelIsEmptyWhenNoReviewerIsSelectable(t *testing.T) {
 // (blocked park), no fix model means the code is already written and pushed, so
 // a human taking it from review is the right destination.
 func TestRefusalSentinelsDifferByPhase(t *testing.T) {
-	reg := registry.NewRegistryFromParts(llm.Catalog{}, registry.Priors{}, nil, nil, "")
+	reg := registry.NewRegistryFromParts(llm.Catalog{}, nil, "")
 
 	t.Run("coder refusal parks the card as blocked", func(t *testing.T) {
 		d := execTestDeps(&fakeOps{}, &fakeGit{}, &planLLM{})
@@ -8304,7 +8272,7 @@ func TestReviewPanelReportsNoExclusionForAnUnusedDefault(t *testing.T) {
 		}
 	}
 
-	reg := registry.NewRegistryFromParts(cat, registry.Priors{}, nil, nil, "default/model").
+	reg := registry.NewRegistryFromParts(cat, nil, "default/model").
 		WithRow(registry.RoleReviewer, modelRow(revRow...))
 
 	client := &planLLM{responses: []llm.Response{

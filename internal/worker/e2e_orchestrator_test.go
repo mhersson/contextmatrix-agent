@@ -27,11 +27,11 @@ import (
 // are OpenRouter (a content-aware httptest SSE server) and the CM card-ops
 // surface (an in-process recorder satisfying worker.CardOps, which embeds
 // orchestrator.Ops). Git is REAL - a temp clone against a local bare origin -
-// and so is the SSE wire client, the harness loop, the registry/selector, and
-// the verify-command subprocess. runOrchestrator is NOT swapped here: the true
-// orchestrator.Run executes, so this is the real-stack "autonomous completes a
-// card" coverage that the HITL conversion (worker_test.go / e2e_test.go) set
-// aside.
+// and so is the SSE wire client, the harness loop, the registry and its row
+// walk, and the verify-command subprocess. runOrchestrator is NOT swapped
+// here: the true orchestrator.Run executes, so this is the real-stack
+// "autonomous completes a card" coverage that the HITL conversion
+// (worker_test.go / e2e_test.go) set aside.
 //
 // The whole suite is guarded behind testing.Short() so `go test -short` skips
 // it; `make test` (plain `go test ./...`, no -short) runs it.
@@ -80,8 +80,8 @@ type chatRequest struct {
 func (b *scriptedBackend) handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/chat/completions" {
-			// No /models endpoint: FetchCatalog 404s, the registry degrades to
-			// priors/capabilities, and model resolution falls back to the default.
+			// Only /chat/completions is served: a worker run never fetches
+			// /models, because its registry is built from the payload alone.
 			http.NotFound(w, r)
 
 			return
@@ -622,9 +622,6 @@ const e2eCapableDefault = "default/model"
 // every seat run a distinct model: the panel prefers models that did not write
 // the code, and seats a writer only when the row offers nothing else.
 //
-// No seat picks from the candidates or their priors; the worker reads them only
-// for its ladder and reachability checks.
-//
 // The SSE stub matches on prompt content, never on the model, so which slug
 // reaches it changes nothing about the scripted replies.
 func e2eSelection() *protocol.SelectionContext {
@@ -638,12 +635,6 @@ func e2eSelection() *protocol.SelectionContext {
 			Orchestrator: protocol.ModelRow{Models: []string{"e2e/reviewer-a"}},
 			Coder:        protocol.ModelRow{Models: []string{"e2e/coder"}},
 			Reviewer:     protocol.ModelRow{Models: []string{"e2e/reviewer-a", "e2e/reviewer-b", "e2e/reviewer-c"}},
-		},
-		Candidates: []protocol.CandidateModel{
-			{Slug: "e2e/coder", ContextWindow: window, PromptPricePerTok: price, CompletionPricePerTok: price, CoderPrior: 0.90},
-			{Slug: "e2e/reviewer-a", ContextWindow: window, PromptPricePerTok: price, CompletionPricePerTok: price, ReviewerPrior: 0.88},
-			{Slug: "e2e/reviewer-b", ContextWindow: window, PromptPricePerTok: price, CompletionPricePerTok: price, ReviewerPrior: 0.86},
-			{Slug: "e2e/reviewer-c", ContextWindow: window, PromptPricePerTok: price, CompletionPricePerTok: price, ReviewerPrior: 0.84},
 		},
 		Models: []protocol.ModelInfo{
 			{Slug: "e2e/coder", ContextWindow: window, PromptPricePerTok: price, CompletionPricePerTok: price},
@@ -790,14 +781,14 @@ func TestOrchestratorEndToEndHappyPath(t *testing.T) {
 		3*backend.specialistCost + backend.synthesisCost
 	assert.InDelta(t, expected, reported, 1e-9, "the total reported cost matches the scripted script")
 
-	assertRealSelectorSeats(t, ops)
+	assertDistinctRowSeats(t, ops)
 }
 
-// assertRealSelectorSeats pins that the coder and every review seat were
+// assertDistinctRowSeats pins that the coder and every review seat were
 // distinct models from e2eSelection's rows. Without this a fixture edit can
 // leave the panel collapsed onto the capable default three times over while
 // the run still reaches "completed" and every other assertion holds.
-func assertRealSelectorSeats(t *testing.T, ops *stubOps) {
+func assertDistinctRowSeats(t *testing.T, ops *stubOps) {
 	t.Helper()
 
 	logs := strings.Join(cardLogMessages(ops), "\n")
@@ -979,7 +970,7 @@ func TestOrchestratorEndToEndFixLoop(t *testing.T) {
 	last := ops.pushCalls[len(ops.pushCalls)-1]
 	assert.Equal(t, branch, last.branch)
 
-	assertRealSelectorSeats(t, ops)
+	assertDistinctRowSeats(t, ops)
 }
 
 var _ CardOps = (*stubOps)(nil)

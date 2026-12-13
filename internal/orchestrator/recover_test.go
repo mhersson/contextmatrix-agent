@@ -96,7 +96,7 @@ func twoCoderRegistry() *registry.Registry {
 		{ID: "capable/default", ContextLength: 200000, SupportedParameters: []string{"tools"}},
 	}
 
-	return registry.NewRegistryFromParts(catalog, registry.Priors{}, nil, nil, "capable/default").
+	return registry.NewRegistryFromParts(catalog, nil, "capable/default").
 		WithRow(registry.RoleCoder, modelRow("alpha/coder", "beta/coder"))
 }
 
@@ -245,14 +245,7 @@ func reviewFixRegistry() *registry.Registry {
 		{ID: "capable/default", ContextLength: 200000, SupportedParameters: []string{"tools"}},
 	}
 
-	judge := 0.92
-	priors := registry.Priors{
-		Models: map[string]registry.PriorEntry{
-			"rev/judge": {Reviewer: &judge},
-		},
-	}
-
-	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "capable/default").
+	return registry.NewRegistryFromParts(catalog, nil, "capable/default").
 		WithRow(registry.RoleReviewer, modelRow("rev/judge")).
 		WithRow(registry.RoleCoder, modelRow("fix/alpha", "fix/beta"))
 }

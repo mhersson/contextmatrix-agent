@@ -1463,11 +1463,9 @@ func TestToolchainMissingMapsToBlocked(t *testing.T) {
 	require.GreaterOrEqual(t, releaseIdx, 0)
 	assert.Less(t, transitionIdx, releaseIdx, "TransitionCard must happen before ReleaseCard: ownership may be required")
 
-	// No blacklist call is recorded for this arm, so the full
-	// call list mirrors the other park arms exactly. The first AddLog is the
-	// reachability preflight (baseSpec carries no catalog, so no tier is
-	// reachable); the second says where the park left the card.
-	assert.ElementsMatch(t, []string{"ClaimCard", "GetTaskContext", "AddLog", "TransitionCard", "AddLog", "ReportPush", "ReleaseCard"}, calls)
+	// No blacklist call is recorded for this arm, so the full call list mirrors
+	// the other park arms exactly. The AddLog says where the park left the card.
+	assert.ElementsMatch(t, []string{"ClaimCard", "GetTaskContext", "TransitionCard", "AddLog", "ReportPush", "ReleaseCard"}, calls)
 	assert.Contains(t, ops.logMessages(), parkLine(parkOutcome{blocked: true}))
 
 	args := ops.argsOf("TransitionCard")
@@ -2197,10 +2195,9 @@ func TestRunFSMWiresAttemptOrdinalIntoSeatDebugWriter(t *testing.T) {
 }
 
 // TestBuildRegistryFallbackPrecedence verifies that buildRegistry resolves the
-// capable default with the correct precedence: spec.Model (trigger default_model)
-// first, then spec.DefaultModel (serve-config), then config.DefaultCapableModel
-// (compiled-in guard). With a nil Selection, the registry has an empty candidate
-// pool so SelectByComplexity returns the capable default directly.
+// capable default with the correct precedence: spec.Model (the trigger payload's
+// `model`, CM_MODEL) first, then spec.DefaultModel (serve-config), then
+// config.DefaultCapableModel (compiled-in guard).
 func TestBuildRegistryFallbackPrecedence(t *testing.T) {
 	tests := []struct {
 		name string
@@ -2208,7 +2205,7 @@ func TestBuildRegistryFallbackPrecedence(t *testing.T) {
 		want string
 	}{
 		{
-			name: "trigger default_model only",
+			name: "trigger payload model only",
 			spec: RunSpec{Model: "payload/model"},
 			want: "payload/model",
 		},
@@ -2229,16 +2226,9 @@ func TestBuildRegistryFallbackPrecedence(t *testing.T) {
 		},
 	}
 
-	in := registry.SelectInput{Role: registry.RoleCoder, Tier: registry.TierSimple}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r, faults := buildRegistry(tt.spec)
-			require.Empty(t, faults)
-
-			got := r.SelectByComplexity(in)
-			assert.Equal(t, tt.want, got.Model,
-				"buildRegistry capable default: want %q, got %q", tt.want, got.Model)
+			assert.Equal(t, tt.want, buildRegistry(tt.spec).Default())
 		})
 	}
 }
@@ -2266,174 +2256,12 @@ func TestBuildRegistryReadsTheRunsChannel(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r, faults := buildRegistry(RunSpec{LLMType: tt.llmType, Model: "opus", Selection: selection})
-			require.Empty(t, faults)
+			r := buildRegistry(RunSpec{LLMType: tt.llmType, Model: "opus", Selection: selection})
 
 			assert.Equal(t, tt.wantEffort, r.RowEffort(registry.RoleOrchestrator))
 			assert.Equal(t, tt.wantWindow, r.ContextWindow("anthropic/claude-opus-5.5"))
 		})
 	}
-}
-
-// ladderSpec is a one-candidate payload with the given per-role ladders.
-// mid/model carries 0.85 for both roles, so a complex request (built-in bar
-// 0.82) is met directly, and a coder ladder raised to 0.99 (critical raised
-// with it to keep the ladder monotone) forces a clamp to moderate.
-func ladderSpec(bars map[string]map[string]float64) RunSpec {
-	return RunSpec{Selection: &protocol.SelectionContext{
-		Candidates: []protocol.CandidateModel{{
-			Slug:                  "mid/model",
-			PromptPricePerTok:     0.000001,
-			CompletionPricePerTok: 0.000002,
-			ContextWindow:         200000,
-			CoderPrior:            0.85,
-			ReviewerPrior:         0.85,
-		}},
-		TierBars: bars,
-	}}
-}
-
-// TestBuildRegistryAppliesPayloadLaddersPerRole proves the ladders on the
-// payload reach the registry buildRegistry returns, role by role: the
-// registry-level tests never exercise buildRegistry, so a build that dropped
-// the wire field would pass every test in that package while the admin page
-// changed nothing.
-func TestBuildRegistryAppliesPayloadLaddersPerRole(t *testing.T) {
-	r, faults := buildRegistry(ladderSpec(map[string]map[string]float64{
-		"coder": {"complex": 0.99, "critical": 0.99},
-	}))
-	require.Empty(t, faults)
-
-	coder := r.SelectByComplexity(registry.SelectInput{Role: registry.RoleCoder, Tier: registry.TierComplex})
-	require.True(t, coder.OK)
-	assert.False(t, coder.AtBar(), "the raised coder bar must not be silently satisfied by the built-in ladder")
-	assert.Equal(t, registry.TierModerate, coder.MetTier)
-
-	reviewer := r.SelectByComplexity(registry.SelectInput{Role: registry.RoleReviewer, Tier: registry.TierComplex})
-	require.True(t, reviewer.OK)
-	assert.True(t, reviewer.AtBar(), "the reviewer ladder is not on the wire and stays built-in")
-}
-
-// TestBuildRegistryFallsBackPerRoleOnAnInvalidPayloadLadder proves an
-// invalid ladder can no longer stop the worker: the role it belongs to runs
-// on the built-in bars, the other role's ladder still applies, and the
-// fault comes back for the card log.
-func TestBuildRegistryFallsBackPerRoleOnAnInvalidPayloadLadder(t *testing.T) {
-	r, faults := buildRegistry(ladderSpec(map[string]map[string]float64{
-		"coder":    {"complex": 0.99, "critical": 0.99},
-		"reviewer": {"simple": 0.90, "critical": 0.10}, // inverted: fails the monotone check
-	}))
-	require.Len(t, faults, 1)
-	assert.Equal(t, "reviewer", faults[0].Role)
-	assert.Contains(t, faults[0].Error(), "ladder must not decrease")
-
-	coder := r.SelectByComplexity(registry.SelectInput{Role: registry.RoleCoder, Tier: registry.TierComplex})
-	assert.Equal(t, registry.TierModerate, coder.MetTier, "the valid coder ladder still applies")
-
-	reviewer := r.SelectByComplexity(registry.SelectInput{Role: registry.RoleReviewer, Tier: registry.TierComplex})
-	assert.True(t, reviewer.AtBar(), "the failed reviewer ladder is the built-in bars")
-}
-
-// addLogs returns the message of every recorded AddLog call, in order.
-func (s *stubOps) addLogs() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	var out []string
-
-	for _, c := range s.log {
-		if c.op != "AddLog" || len(c.args) != 2 {
-			continue
-		}
-
-		if msg, ok := c.args[1].(string); ok {
-			out = append(out, msg)
-		}
-	}
-
-	return out
-}
-
-// TestLogLadderFaultsWritesOneCardLinePerRole pins the wording the operator
-// reads on the card, one line per failed role, in fault order.
-func TestLogLadderFaultsWritesOneCardLinePerRole(t *testing.T) {
-	ops := newStubOps()
-	faults := []registry.LadderFault{
-		{Role: "coder", Reason: errors.New(`tier bars: unknown tier "epic"`)},
-		{Role: "reviewer", Reason: errors.New("tier bars: ladder must not decrease: critical 0.1 is below complex 0.82")},
-	}
-
-	logLadderFaults(context.Background(), faults, ops, "CMX-001")
-
-	lines := ops.addLogs()
-	require.Len(t, lines, 2)
-	assert.Equal(t, `selector: coder tier ladder from the payload did not validate (tier bars: unknown tier "epic") - using the built-in bars`, lines[0])
-	assert.Equal(t, "selector: reviewer tier ladder from the payload did not validate (tier bars: ladder must not decrease: critical 0.1 is below complex 0.82) - using the built-in bars", lines[1])
-}
-
-// TestLogLadderFaultsWritesNothingWithoutFaults: no faults means no card line.
-func TestLogLadderFaultsWritesNothingWithoutFaults(t *testing.T) {
-	ops := newStubOps()
-	logLadderFaults(context.Background(), nil, ops, "CMX-001")
-	assert.Equal(t, 0, ops.count("AddLog"))
-}
-
-// TestRunLogsAnInvalidPayloadLadderOnTheCard proves the wiring in Run: the
-// fault buildRegistry returns reaches the card before any phase runs, and
-// the run itself proceeds (the orchestrator is swapped out and returns nil).
-// The reachability preflight writes its own line beside it.
-func TestRunLogsAnInvalidPayloadLadderOnTheCard(t *testing.T) {
-	remote := setupBareRemote(t)
-	wsParent := t.TempDir()
-	ops := newStubOps()
-
-	swapRunOrchestrator(t, func(context.Context, orchestrator.Deps) error { return nil })
-
-	emit := events.NewEmitter(io.Discard, io.Discard)
-
-	spec := baseSpec(t, remote, wsParent)
-	spec.Selection = &protocol.SelectionContext{
-		TierBars: map[string]map[string]float64{"reviewer": {"simple": 0.90, "critical": 0.10}},
-	}
-
-	res, err := Run(context.Background(), spec, ops, &scriptedLLM{}, emit, openStdin(t))
-	require.NoError(t, err)
-	assert.Equal(t, "completed", res.Reason)
-
-	lines := ops.addLogs()
-	idx := slices.IndexFunc(lines, func(l string) bool {
-		return strings.HasPrefix(l, "selector: reviewer tier ladder from the payload did not validate (")
-	})
-	require.NotEqual(t, -1, idx, "the ladder fault must land on the card; logs=%v", lines)
-	assert.Contains(t, lines[idx], "ladder must not decrease")
-	assert.True(t, strings.HasSuffix(lines[idx], ") - using the built-in bars"), "line=%q", lines[idx])
-}
-
-// TestLogReachabilityLogsCardOnlyWhenSomeTierIsUnreachable pins the worker-side
-// gate on top of registry.Reachability: a catalog that clears every configured
-// tier logs no card line at all, and a catalog that cannot reach any tier
-// (nothing injected, so every request falls to the capable default) logs
-// exactly one.
-func TestLogReachabilityLogsCardOnlyWhenSomeTierIsUnreachable(t *testing.T) {
-	catalog := llm.Catalog{
-		{ID: "top/one", ContextLength: 200000, SupportedParameters: []string{"tools"}},
-	}
-	prior := new(0.95)
-	priors := registry.Priors{Models: map[string]registry.PriorEntry{
-		"top/one": {Coder: prior, Reviewer: prior},
-	}}
-
-	reachable := registry.NewRegistryFromParts(catalog, priors, nil, nil, "top/one")
-
-	ops := newStubOps()
-	logReachability(context.Background(), reachable, ops, "CMX-001")
-	assert.Equal(t, 0, ops.count("AddLog"), "every tier reachable means no card log")
-
-	unreachable := registry.NewRegistryFromParts(nil, registry.Priors{}, nil, nil, "top/one")
-
-	ops2 := newStubOps()
-	logReachability(context.Background(), unreachable, ops2, "CMX-001")
-	assert.Equal(t, 1, ops2.count("AddLog"), "an unreachable tier logs exactly one card line")
 }
 
 // stubVerifyTool stands in for the orchestrator's verify tool. writeToolsFor

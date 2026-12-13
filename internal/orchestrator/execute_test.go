@@ -676,7 +676,7 @@ func blacklistedCoderRowRegistry(blacklisted []string, row ...string) *registry.
 		bl[m] = true
 	}
 
-	return registry.NewRegistryFromParts(cat, registry.Priors{}, bl, nil, "default/model").
+	return registry.NewRegistryFromParts(cat, bl, "default/model").
 		WithRow(registry.RoleCoder, modelRow(row...))
 }
 
@@ -2173,8 +2173,8 @@ func TestResolveCoderModelParksOnlyWhenEvenTheDefaultIsBarred(t *testing.T) {
 
 	t.Run("a blacklisted default parks the run", func(t *testing.T) {
 		d := execTestDeps(&fakeOps{}, &fakeGit{}, &planLLM{})
-		d.Registry = registry.NewRegistryFromParts(planTestCatalog(), registry.Priors{},
-			map[string]bool{"default/model": true, "payload/model": true}, nil, "default/model").
+		d.Registry = registry.NewRegistryFromParts(planTestCatalog(),
+			map[string]bool{"default/model": true, "payload/model": true}, "default/model").
 			WithRow(registry.RoleCoder, modelRow("payload/model"))
 		o := newExecRun(d, nil, 5)
 
@@ -2208,7 +2208,7 @@ func TestNoModelErrorNamesTheWindowWhenThatIsTheCause(t *testing.T) {
 					{ID: "small/window", ContextLength: 8000, SupportedParameters: []string{"tools"}},
 					{ID: "tiny/default", ContextLength: 8000, SupportedParameters: []string{"tools"}},
 				},
-				registry.Priors{}, nil, nil, "tiny/default").
+				nil, "tiny/default").
 				WithRow(registry.RoleCoder, modelRow("small/window"))
 			o := newExecRun(d, nil, 5)
 			o.excluded = tt.excluded
@@ -3366,10 +3366,9 @@ func TestCoderSeatsRunAtTheCoderRowsEffort(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reg, faults := registry.FromSelection(&protocol.SelectionContext{
+			reg := registry.FromSelection(&protocol.SelectionContext{
 				Rows: &protocol.ModelRows{Coder: protocol.ModelRow{Models: []string{"sonnet", "opus"}, Effort: "max"}},
-			}, "haiku", false, true)
-			require.Empty(t, faults)
+			}, "haiku", true)
 
 			rec := &recordingExec{}
 			d := execTestDeps(&fakeOps{}, &fakeGit{committed: true}, &planLLM{})
@@ -3410,10 +3409,9 @@ func TestCardFixRoundsRunAtTheCoderRowsEffort(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reg, faults := registry.FromSelection(&protocol.SelectionContext{
+			reg := registry.FromSelection(&protocol.SelectionContext{
 				Rows: &protocol.ModelRows{Coder: protocol.ModelRow{Models: []string{"sonnet", "opus"}, Effort: "max"}},
-			}, "haiku", false, true)
-			require.Empty(t, faults)
+			}, "haiku", true)
 
 			rec := &recordingExec{}
 			d := reviewTestDeps(t, &fakeOps{}, &fakeGit{committed: true}, &planLLM{}, reg)
@@ -3468,7 +3466,7 @@ func TestVerifyFixWalksTheCoderRow(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			d := execTestDeps(&fakeOps{}, &fakeGit{}, &planLLM{})
-			d.Registry = registry.NewRegistryFromParts(cat, registry.Priors{}, nil, nil, "default/model").
+			d.Registry = registry.NewRegistryFromParts(cat, nil, "default/model").
 				WithRow(registry.RoleCoder, modelRow(tt.row...))
 			o := newExecRun(d, nil, 0)
 			o.excluded = tt.excluded

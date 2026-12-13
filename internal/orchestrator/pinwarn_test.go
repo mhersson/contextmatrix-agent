@@ -50,17 +50,12 @@ func TestWarnUnresolvablePinOncePerPinType(t *testing.T) {
 
 // claudePinRegistry is a Claude Code registry with nothing listed: pins on
 // Claude Code apply by form, not membership.
-func claudePinRegistry(t *testing.T) *registry.Registry {
-	t.Helper()
-
-	reg, faults := registry.FromSelection(nil, "claude-opus-5-5", false, true)
-	require.Empty(t, faults)
-
-	return reg
+func claudePinRegistry() *registry.Registry {
+	return registry.FromSelection(nil, "claude-opus-5-5", true)
 }
 
 func TestClaudeCodePins(t *testing.T) {
-	reg := claudePinRegistry(t)
+	reg := claudePinRegistry()
 
 	coder := func(tc *cmclient.TaskContext) *string { return &tc.ModelCoder }
 	reviewer := func(tc *cmclient.TaskContext) *string { return &tc.ModelReviewer }
@@ -112,7 +107,7 @@ func TestNewRunMapsPinsOnlyInClaudeCodeMode(t *testing.T) {
 	t.Run("claude code", func(t *testing.T) {
 		ops := &fakeOps{}
 		d := execTestDeps(ops, &fakeGit{}, &planLLM{})
-		d.Registry = claudePinRegistry(t)
+		d.Registry = claudePinRegistry()
 		d.Cfg.ClaudeCode = true
 
 		o := newRun(t.Context(), d, tc)
@@ -124,7 +119,7 @@ func TestNewRunMapsPinsOnlyInClaudeCodeMode(t *testing.T) {
 	t.Run("endpoint", func(t *testing.T) {
 		ops := &fakeOps{}
 		d := execTestDeps(ops, &fakeGit{}, &planLLM{})
-		d.Registry = claudePinRegistry(t)
+		d.Registry = claudePinRegistry()
 
 		o := newRun(t.Context(), d, tc)
 		assert.Equal(t, tc.ModelCoder, o.tc.ModelCoder)
@@ -156,8 +151,7 @@ func TestEndpointOrchestratorPinAcrossSeats(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reg, faults := registry.FromSelection(&protocol.SelectionContext{Models: tt.models}, "payload/model", false, false)
-			require.Empty(t, faults)
+			reg := registry.FromSelection(&protocol.SelectionContext{Models: tt.models}, "payload/model", false)
 
 			ops := &fakeOps{}
 			o := newReviewRun(reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, reg),

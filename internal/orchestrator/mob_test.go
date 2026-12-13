@@ -239,7 +239,7 @@ func windowRowRegistry() *registry.Registry {
 			{ID: "small/window", ContextLength: 40000, SupportedParameters: []string{"tools"}},
 			{ID: "large/window", ContextLength: 200000, SupportedParameters: []string{"tools"}},
 		},
-		registry.Priors{}, nil, nil, "").
+		nil, "").
 		WithRow(registry.RoleReviewer, modelRow("small/window", "large/window"))
 }
 
@@ -340,7 +340,7 @@ func TestMobDiscussQuorumFallback(t *testing.T) {
 func TestMobDiscussNoPanelSelectableRunsSolo(t *testing.T) {
 	ops := &fakeOps{}
 	o := mobTestRun(ops, MobConfig{Participants: 2, Plan: true, Rounds: 2, BudgetFactor: 0.75}, 2.0)
-	o.d.Registry = registry.NewRegistryFromParts(llm.Catalog{}, registry.Priors{}, nil, nil, "")
+	o.d.Registry = registry.NewRegistryFromParts(llm.Catalog{}, nil, "")
 
 	out, ok := o.mobDiscuss(context.Background(), mob.Topic{
 		Kind: "plan", Lenses: planLenses[:2], Rounds: 2, Blind: true, Briefing: "b",
@@ -735,7 +735,7 @@ func TestBuildEngineConfigContinuesSoloWhenNoSeatIsSelectable(t *testing.T) {
 		wantOK    bool
 		wantSeats []string
 	}{
-		{name: "no reviewer row and no channel default", reg: registry.NewRegistryFromParts(llm.Catalog{}, registry.Priors{}, nil, nil, "")},
+		{name: "no reviewer row and no channel default", reg: registry.NewRegistryFromParts(llm.Catalog{}, nil, "")},
 		{name: "the entry and the channel default are excluded", reg: reviewerRowRegistry(nil, alpha), excluded: map[string]bool{alpha: true, def: true}},
 		{name: "the entry and the channel default are blacklisted", reg: reviewerRowRegistry([]string{alpha, def}, alpha)},
 		{name: "no reviewer row: the channel default seats", reg: reviewerRowRegistry(nil), wantOK: true, wantSeats: []string{def, def, def}},
@@ -857,13 +857,12 @@ func TestMobRunsRouteThroughTheExecutor(t *testing.T) {
 // backstop call carry the reviewer row's effort, and the moderator keeps the
 // orchestrator row's.
 func TestMobSeatsRunAtTheReviewerRowsEffort(t *testing.T) {
-	reg, faults := registry.FromSelection(&protocol.SelectionContext{
+	reg := registry.FromSelection(&protocol.SelectionContext{
 		Rows: &protocol.ModelRows{
 			Orchestrator: protocol.ModelRow{Models: []string{"opus"}, Effort: "high"},
 			Reviewer:     protocol.ModelRow{Models: []string{"sonnet", "fable"}, Effort: "max"},
 		},
-	}, "haiku", false, true)
-	require.Empty(t, faults)
+	}, "haiku", true)
 
 	rec := &recordingExec{results: []execResult{done(""), done("late"), done("VERDICT")}}
 	o := mobTestRun(&fakeOps{}, MobConfig{Participants: 2, Plan: true}, 0)

@@ -7,7 +7,7 @@ import (
 )
 
 // RoleOrchestrator is the orchestrator row's role. It exists only on the
-// agent side: the shared selector knows coder and reviewer only.
+// agent side: the protocol's role vocabulary has coder and reviewer only.
 const RoleOrchestrator Role = "orchestrator"
 
 // Row, RowEffort, Usable, Walk, Seats, Default and DefaultUsable, like Has and

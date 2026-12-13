@@ -20,7 +20,7 @@ Read the relevant one before working in its area:
 | ------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `docs/orchestrator.md`    | The FSM: phases, git workflow, review loop, verify resolution, plan split, HITL gates, budget/context bounds, repo grounding, task skills, POC projects. |
 | `docs/pr-gates.md`        | The `pr_gates` phase: CI gate, Copilot gate, triage verdicts, thread replies.                                    |
-| `docs/model-selection.md` | Selection policy: model rows, seat fills, channel default, pins, effort, the tier selector inputs.              |
+| `docs/model-selection.md` | Selection policy: model rows, seat fills, channel default, pins, effort.                                        |
 | `docs/secrets.md`         | Credential staging, the LLM proxy, env scrubbing, redaction, `verify.env` pass-throughs.                         |
 | `docs/observability.md`   | Prometheus metrics and the admin listener.                                                                       |
 | `docs/custom-images.md`   | Custom worker images and `CMX_READ_ONLY_ROOTS`.                                                                  |
@@ -46,7 +46,7 @@ cmd/contextmatrix-agent/main.go → entrypoint; builds the cobra root command
 
 internal/cli/        → cobra commands: run, serve, work
 internal/config/     → koanf config; Config (harness) and ServiceConfig (serve); CMX_* env tags
-internal/registry/   → the agent's model selection: FromSelection reads the run payload for the run's channel - the per-role model rows with their walk and seat fill (rows.go), the model list (context windows, and on the endpoint whether a card pin applies), the blacklist - and builds the shared contextmatrix-protocol/selection tier selector (candidates, priors, favorites, per-role tier ladders, price headroom), which picks no seat; its ladder validation and reachability logging stay agent-side
+internal/registry/   → the agent's model selection: FromSelection reads the run payload for the run's channel - the per-role model rows with their walk and seat fill (rows.go), the model list (context windows, and on the endpoint whether a card pin applies) and the blacklist - beside the channel default
 
 # Autonomous executor - the FSM and its container lifecycle
 internal/orchestrator/ → hand-written FSM plan → execute → document → review → integrate → pr_gates → done; phase persistence; git finalize

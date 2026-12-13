@@ -314,12 +314,6 @@ resolves with precedence: the trigger payload's `model` first, then the
 service's `default_model` (`CMX_DEFAULT_MODEL`), then the compiled-in
 `deepseek/deepseek-v4-flash`.
 
-Each trigger payload's `SelectionContext` also carries the shared tier
-selector's inputs (candidates with per-role quality priors, operator
-favorites, per-role tier ladders and the price headroom), and the card may set
-`max_capability`; `registry.FromSelection` builds the selector from them, but
-no seat picks from it.
-
 The blacklist is self-learning: when a model proves harness-incapable mid-run
 (for example, it cannot reliably call tools), the agent reports it back so it is
 excluded and a replacement is re-selected.

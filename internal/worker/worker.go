@@ -86,7 +86,7 @@ type RunSpec struct {
 	CreateBaseBranch bool   // CM_CREATE_BASE_BRANCH ("true")
 	BaseBranchFrom   string // CM_BASE_BRANCH_FROM (optional)
 	Interactive      bool   // CM_INTERACTIVE ("true")
-	Model            string // CM_MODEL (optional; the channel default: the orchestrator fallback when no pin or row entry applies, and the first-choice selector fallback in buildRegistry)
+	Model            string // CM_MODEL (optional; the channel default: the fallback when no pin or row entry applies)
 
 	// Attempt is this container's ordinal for the card: 1 for the first run, 2
 	// for a container that replaced it, and so on (CMX_ATTEMPT). It is stamped
@@ -154,7 +154,7 @@ type RunSpec struct {
 	// gates_copilot_thread_replies; on unless set to exactly "false".
 	GatesCopilotThreadReplies bool
 
-	MaxCapability bool // CM_MAX_CAPABILITY; every pick chooses the most capable model in the tier regardless of price
+	MaxCapability bool // CM_MAX_CAPABILITY; no pick reads it
 
 	POC bool // CM_POC ("true"); the card's project is a proof of concept
 
@@ -174,12 +174,13 @@ type RunSpec struct {
 	Workspace       string // CMX_WORKSPACE; parent dir for the clone (default /home/user/workspace)
 	CACertFile      string // CMX_CA_CERT_FILE; in-container path to an extra CA PEM (empty = disabled)
 
-	// Selection carries the CM-resolved model selection inputs (candidates,
-	// favorites, blacklist). Nil when CM sends none (old CM).
+	// Selection carries CM's model selection for the run: the per-role rows,
+	// the model list and the blacklist. Nil when the trigger carries none or
+	// CMX_SELECTION does not parse: no rows and nothing listed.
 	Selection *protocol.SelectionContext // CMX_SELECTION (JSON-encoded)
 
 	// Verify carries CM's card-over-project verify config for this run. Nil when
-	// absent (nothing declared, or an old CM). Delivered via CMX_VERIFY.
+	// nothing is declared. Delivered via CMX_VERIFY.
 	Verify *protocol.VerifyConfig
 
 	// VerifyConfigError is set when CMX_VERIFY was present but unusable: bad
@@ -482,13 +483,7 @@ func runFSM(ctx context.Context, runCtx context.Context, a fsmArgs) (Result, err
 		deadline = time.Now().Add(a.spec.ContainerTimeout - gatesFinalizeMargin)
 	}
 
-	// The registry is built from the payload alone and cannot fail: a role
-	// whose ladder does not validate runs on the built-in bars and is
-	// reported on the card here, before any phase runs.
-	reg, faults := buildRegistry(a.spec)
-
-	logLadderFaults(ctx, faults, a.ops, a.spec.CardID)
-	logReachability(ctx, reg, a.ops, a.spec.CardID)
+	reg := buildRegistry(a.spec)
 
 	exec, err := newExecutor(a.spec, tools.ScrubbedEnv(verifyEnv))
 	if err != nil {
@@ -1202,22 +1197,15 @@ func buildSkillTool(spec RunSpec, ops CardOps) tools.Tool {
 }
 
 // buildRegistry assembles the model registry the FSM selects from, on the
-// run's channel. The SelectionContext on the spec (injected by CM at trigger
-// time) is the only source: the rows, the model list, candidates, priors,
-// favorites, blacklist and the per-role tier ladders all come from the
-// payload. No live catalog fetch or embedded baseline is consulted, and
-// nothing on the agent host configures the ladder.
+// run's channel, from the SelectionContext CM put on the spec at trigger time:
+// the rows, the model list and the blacklist. Nothing on the agent host or in
+// the binary adds to them.
 //
-// The capable default (the fallback when the candidate pool is empty) resolves
-// with precedence: (1) spec.Model (the trigger's default_model), when non-empty;
-// (2) spec.DefaultModel (the serve-config default); (3) config.DefaultCapableModel
-// (a compiled-in guard).
-//
-// A payload ladder that does not validate cannot fail the run: the registry
-// falls back to the built-in bars for that role and reports it as a fault
-// the caller puts on the card.
-func buildRegistry(spec RunSpec) (*registry.Registry, []registry.LadderFault) {
-	return registry.FromSelection(spec.Selection, capableDefault(spec), spec.MaxCapability, claudeCodeMode(spec))
+// The capable default resolves with precedence: (1) spec.Model (the trigger
+// payload's `model`, CM_MODEL), when non-empty; (2) spec.DefaultModel (the
+// serve-config default); (3) config.DefaultCapableModel (a compiled-in guard).
+func buildRegistry(spec RunSpec) *registry.Registry {
+	return registry.FromSelection(spec.Selection, capableDefault(spec), claudeCodeMode(spec))
 }
 
 // capableDefault is the capable default buildRegistry resolves.
@@ -1242,47 +1230,6 @@ func claudeCodeModel(slug string) bool {
 	_, ok := registry.ClaudeCodeModelID(slug)
 
 	return ok
-}
-
-// logLadderFaults puts each payload ladder that failed validation on the
-// card, one line per role, so the operator learns that the built-in bars
-// ran instead of the ladder they saved. Advisory only: the run continues on
-// the fallback.
-func logLadderFaults(ctx context.Context, faults []registry.LadderFault, ops orchestrator.Ops, cardID string) {
-	for _, f := range faults {
-		slog.Warn("selector: payload tier ladder did not validate; using the built-in bars",
-			"card_id", cardID, "role", f.Role, "error", f.Reason)
-
-		_ = ops.AddLog(ctx, cardID, "selector: "+f.Error()+" - using the built-in bars") //nolint:errcheck // advisory
-	}
-}
-
-// logReachability reports structural tier unreachability BEFORE the first
-// model call. It never gates the run: refusing to start because `critical`
-// is unreachable would block every `simple` card too.
-func logReachability(ctx context.Context, reg *registry.Registry, ops orchestrator.Ops, cardID string) {
-	var unreachable []string
-
-	for _, tr := range reg.Reachability() {
-		slog.Info("selector: tier reachability",
-			"card_id", cardID, "role", string(tr.Role), "tier", string(tr.Tier),
-			"bar", tr.Bar, "candidates", tr.Count, "best_available", tr.Best)
-
-		if tr.Count == 0 {
-			unreachable = append(unreachable,
-				fmt.Sprintf("%s/%s bar %.2f (best available %.2f)", tr.Role, tr.Tier, tr.Bar, tr.Best))
-		}
-	}
-
-	for _, t := range reg.OrphanFavoriteTiers() {
-		slog.Warn("selector: favorite configured for an unknown tier; it can never be consulted",
-			"card_id", cardID, "tier", string(t))
-	}
-
-	if len(unreachable) > 0 {
-		_ = ops.AddLog(ctx, cardID, //nolint:errcheck // advisory
-			"model catalog cannot reach every tier: "+strings.Join(unreachable, ", "))
-	}
 }
 
 // declaredVerify maps the protocol verify config onto the orchestrator-local

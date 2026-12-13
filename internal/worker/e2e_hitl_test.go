@@ -176,8 +176,8 @@ func TestE2EHITLFullFlow(t *testing.T) {
 	spec.MaxCardCost = 0
 	spec.MaxTurns = 6
 	// Coder and reviewer roles are served by different models, so the review
-	// panel still has candidates once the coder is excluded from reviewing its
-	// own work. See e2eSelection in e2e_orchestrator_test.go.
+	// panel seats models that did not write the code. See e2eSelection in
+	// e2e_orchestrator_test.go.
 	spec.Selection = e2eSelection()
 
 	var transcript syncBuffer
@@ -237,7 +237,7 @@ func TestE2EHITLFullFlow(t *testing.T) {
 	assert.Contains(t, tx, "## Design", "the design section was presented")
 	assert.True(t, remoteHasBranch(t, remote, "cm/cmx-001"), "the card branch was pushed")
 	assert.Equal(t, "palette\n", branchFile(t, remote, "cm/cmx-001", "palette.txt"))
-	assertRealSelectorSeats(t, ops)
+	assertDistinctRowSeats(t, ops)
 }
 
 // TestE2EHITLPromoteMidRunCompletesAutonomously drives a HITL card through the
@@ -337,7 +337,7 @@ func TestE2EHITLPromoteMidRunCompletesAutonomously(t *testing.T) {
 	assert.Equal(t, []string{"plan", "execute", "document", "review", "integrate", "pr_gates", "done"}, ops.phases,
 		"the promoted run drives the whole FSM, review included")
 	assert.Equal(t, 1, ops.count("StartReview"), "the review panel actually convened")
-	assertRealSelectorSeats(t, ops)
+	assertDistinctRowSeats(t, ops)
 }
 
 // waitForAwaiting blocks until the transcript shows at least n awaiting-human

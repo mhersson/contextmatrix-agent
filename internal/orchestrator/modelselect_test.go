@@ -76,19 +76,16 @@ func selectionsForPhase(sels []modelSelection, phase string) []modelSelection {
 	return out
 }
 
-// coderPriorRegistry has one catalogued coder model, the coder row's only
-// entry, so a coder selection is a row pick rather than the channel default.
-func coderPriorRegistry() *registry.Registry {
-	strong := 0.90
-	priors := registry.Priors{
-		Models: map[string]registry.PriorEntry{"coder/strong": {Coder: &strong, Reviewer: &strong}},
-	}
+// strongCoderRegistry lists coder/strong, the coder row's only entry, and
+// pinned/model, so a coder selection is a row pick rather than the channel
+// default.
+func strongCoderRegistry() *registry.Registry {
 	catalog := llm.Catalog{
 		{ID: "coder/strong", ContextLength: 200000, SupportedParameters: []string{"tools"}, PromptPricePerTok: 1e-6, CompletionPricePerTok: 1e-6},
 		{ID: "pinned/model", ContextLength: 200000, SupportedParameters: []string{"tools"}},
 	}
 
-	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "default/model").
+	return registry.NewRegistryFromParts(catalog, nil, "default/model").
 		WithRow(registry.RoleCoder, modelRow("coder/strong"))
 }
 
@@ -98,7 +95,7 @@ func coderPriorRegistry() *registry.Registry {
 func offCatalogDefaultRegistry(capable string) *registry.Registry {
 	return registry.NewRegistryFromParts(llm.Catalog{
 		{ID: "cat/model", ContextLength: 131072, SupportedParameters: []string{"tools"}},
-	}, registry.Priors{}, nil, nil, capable)
+	}, nil, capable)
 }
 
 // TestCoderSelectionReachesTheTranscript is the core of this event: a subtask
@@ -111,7 +108,7 @@ func TestCoderSelectionReachesTheTranscript(t *testing.T) {
 	git := &fakeGit{committed: true}
 
 	d := execTestDeps(ops, git, &planLLM{})
-	d.Registry = coderPriorRegistry()
+	d.Registry = strongCoderRegistry()
 	d.Emit = events.NewEmitter(nil, &transcript)
 
 	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("simple")}}, 0)
@@ -139,7 +136,7 @@ func TestCoderSelectionKeepsTheCardLogEntry(t *testing.T) {
 	git := &fakeGit{committed: true}
 
 	d := execTestDeps(ops, git, &planLLM{})
-	d.Registry = coderPriorRegistry()
+	d.Registry = strongCoderRegistry()
 	d.Emit = events.NewEmitter(nil, &transcript)
 
 	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("simple")}}, 0)
@@ -163,7 +160,7 @@ func TestCoderSelectionKeepsTheCardLogEntry(t *testing.T) {
 }
 
 // TestPinnedCoderReportsPinSource pins the provenance of an operator override:
-// the selector never ran, and the transcript must say so.
+// the row was never walked, and the transcript must say so.
 func TestPinnedCoderReportsPinSource(t *testing.T) {
 	var transcript bytes.Buffer
 
@@ -171,7 +168,7 @@ func TestPinnedCoderReportsPinSource(t *testing.T) {
 	git := &fakeGit{committed: true}
 
 	d := execTestDeps(ops, git, &planLLM{})
-	d.Registry = coderPriorRegistry()
+	d.Registry = strongCoderRegistry()
 	d.Emit = events.NewEmitter(nil, &transcript)
 
 	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("simple")}}, 0)
@@ -239,7 +236,7 @@ func TestReviewPanelSelectionsReachTheTranscript(t *testing.T) {
 }
 
 // TestPinnedReviewPanelReachesTheTranscript covers the panel's pin path, which
-// returns three synthesized seats without consulting the selector.
+// returns three synthesized seats without walking the reviewer row.
 func TestPinnedReviewPanelReachesTheTranscript(t *testing.T) {
 	var transcript bytes.Buffer
 
@@ -445,15 +442,10 @@ func TestEmitOrchestratorModelSelectionProvenance(t *testing.T) {
 
 // claudeOrchestratorRegistry is a Claude Code registry whose orchestrator row
 // is [opus, sonnet] at effort high.
-func claudeOrchestratorRegistry(t *testing.T) *registry.Registry {
-	t.Helper()
-
-	reg, faults := registry.FromSelection(&protocol.SelectionContext{
+func claudeOrchestratorRegistry() *registry.Registry {
+	return registry.FromSelection(&protocol.SelectionContext{
 		Rows: &protocol.ModelRows{Orchestrator: protocol.ModelRow{Models: []string{"opus", "sonnet"}, Effort: "high"}},
-	}, "haiku", false, true)
-	require.Empty(t, faults)
-
-	return reg
+	}, "haiku", true)
 }
 
 // done is a finished run whose final reply is out.
@@ -635,7 +627,7 @@ func TestOrchestratorSeatsRunTheRowWithItsEffort(t *testing.T) {
 			t.Run(seat.name+" "+name, func(t *testing.T) {
 				rec := &recordingExec{results: slices.Clone(seat.results)}
 				o := seat.run(t, &fakeOps{}, cmclient.TaskContext{Title: "T", Description: "b", ModelOrchestrator: seat.pin})
-				o.d.Registry = claudeOrchestratorRegistry(t)
+				o.d.Registry = claudeOrchestratorRegistry()
 				o.d.Executor = rec
 				o.d.Cfg.ClaudeCode = true
 				o.excluded = maps.Clone(ex.excluded)

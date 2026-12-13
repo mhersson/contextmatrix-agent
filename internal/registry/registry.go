@@ -1,12 +1,10 @@
 // Package registry is the agent's model-selection seam. It owns the pick
 // vocabulary the orchestrator uses (Pick, PickSource) and reads the run's
-// selection from CM's SelectionContext (FromSelection) or
-// from harness catalog parts in tests (NewRegistryFromParts): the per-role
+// selection from CM's SelectionContext (FromSelection) or from harness catalog
+// parts in tests (NewRegistryFromParts): the channel default, the per-role
 // model rows with the walk over them (rows.go), the model list that gives
 // context windows and, on the endpoint, whether a card pin applies
-// (PinApplies), and the blacklist. It also holds the shared tier selector from
-// contextmatrix-protocol/selection, which picks no seat; legacy.go wraps it,
-// and the per-role ladder fallback is the agent policy on top of it.
+// (PinApplies), and the blacklist.
 package registry
 
 import (
@@ -17,12 +15,10 @@ import (
 	"github.com/mhersson/contextmatrix-protocol/selection"
 )
 
-// The selector's request vocabulary, aliased so every call site keeps its name.
+// The role and tier vocabulary, shared with CM through the protocol module.
 type (
-	Role            = selection.Role
-	Tier            = selection.Tier
-	SelectInput     = selection.SelectInput
-	SelectionReport = selection.SelectionReport
+	Role = selection.Role
+	Tier = selection.Tier
 )
 
 const (
@@ -44,7 +40,7 @@ const (
 	SourceAuto     PickSource = iota // best-value pick from a rung's pool
 	SourceFavorite                   // an eligible operator favorite at the rung
 	SourcePinned                     // an operator pin
-	SourceDefault                    // the operator's capable default; off the ladder
+	SourceDefault                    // the channel default
 	SourceRow                        // an entry of the role's model row
 )
 
@@ -98,14 +94,6 @@ func (p Pick) AtBar() bool { return p.OK && p.MetTier == p.RequestedTier }
 // the requested bar.
 func (p Pick) BelowBar() bool { return p.OK && p.MetTier != p.RequestedTier }
 
-// SeatReport pairs one panel seat with the SelectionReport of the selection
-// that chose it. A seat filled by duplication carries no report: the seat it
-// repeats already logged that pool.
-type SeatReport struct {
-	Pick   Pick
-	Report SelectionReport
-}
-
 // DistinctModels counts the distinct models across picks; a panel whose
 // seats collapse onto one model is not a panel.
 func DistinctModels(picks []Pick) int {
@@ -121,36 +109,9 @@ func DistinctModels(picks []Pick) int {
 // or the normalised claude-* id); ok is false for anything else.
 func ClaudeCodeModelID(slug string) (id string, ok bool) { return selection.ClaudeCodeModelID(slug) }
 
-// SeatPicks strips a seat list to its picks, for callers that consume a
-// panel positionally.
-func SeatPicks(seats []SeatReport) []Pick {
-	if seats == nil {
-		return nil
-	}
-
-	picks := make([]Pick, 0, len(seats))
-	for _, s := range seats {
-		picks = append(picks, s.Pick)
-	}
-
-	return picks
-}
-
-// favKey indexes favorites by complexity tier and optional role, the shape
-// NewRegistryFromParts takes. A zero Role applies the favorite
-// list to every role at that tier. FromSelection never builds one: the wire
-// FavoriteRule goes straight to the shared selector.
-type favKey struct {
-	Tier Tier
-	Role Role // "" = applies to all roles
-}
-
 // Registry is the agent's handle on model selection. It is immutable once
-// built. The shared selector it holds is reached only through the wrappers in
-// legacy.go.
+// built.
 type Registry struct {
-	sel *selection.Selector
-
 	claudeCode bool
 	capable    string
 	rows       protocol.ModelRows
@@ -242,14 +203,9 @@ func blacklistSet(slugs []string) map[string]bool {
 
 // NewRegistryFromParts builds an endpoint registry with no rows from harness
 // catalog parts. It is the test-facing constructor; production goes through
-// FromSelection. The conversion to the wire shape drops entries without tool
-// support from both the candidates and the model list (CM ships only
-// tool-capable models) and writes a nil role prior as 0, which the shared
-// selector reads as "no measured prior" - the same convention CM uses on the
-// wire.
-func NewRegistryFromParts(cat llm.Catalog, pr Priors, blacklist map[string]bool, favorites map[favKey][]string, capable string) *Registry {
-	in := selection.Input{Capable: capable}
-
+// FromSelection. The model list keeps only the entries with tool support, as CM
+// ships only tool-capable models.
+func NewRegistryFromParts(cat llm.Catalog, blacklist map[string]bool, capable string) *Registry {
 	var models []protocol.ModelInfo
 
 	for _, e := range cat {
@@ -263,45 +219,19 @@ func NewRegistryFromParts(cat llm.Catalog, pr Priors, blacklist map[string]bool,
 			PromptPricePerTok:     e.PromptPricePerTok,
 			CompletionPricePerTok: e.CompletionPricePerTok,
 		})
-
-		p := pr.Models[e.ID]
-
-		in.Candidates = append(in.Candidates, protocol.CandidateModel{
-			Slug:                  e.ID,
-			PromptPricePerTok:     e.PromptPricePerTok,
-			CompletionPricePerTok: e.CompletionPricePerTok,
-			ContextWindow:         e.ContextLength,
-			CoderPrior:            priorOrZero(p.Coder),
-			ReviewerPrior:         priorOrZero(p.Reviewer),
-		})
 	}
+
+	barred := make(map[string]bool, len(blacklist))
 
 	for slug, on := range blacklist {
 		if on {
-			in.Blacklist = append(in.Blacklist, slug)
+			barred[slug] = true
 		}
 	}
 
-	for key, favs := range favorites {
-		in.Favorites = append(in.Favorites, protocol.FavoriteRule{
-			Tier: string(key.Tier), Role: string(key.Role), Models: favs,
-		})
-	}
-
 	return &Registry{
-		sel:       selection.New(in),
 		capable:   capable,
 		models:    modelIndex(models),
-		blacklist: blacklistSet(in.Blacklist),
+		blacklist: barred,
 	}
-}
-
-// priorOrZero reads one role's pointer prior as the wire float: nil and 0
-// both mean unmeasured to the shared selector.
-func priorOrZero(p *float64) float64 {
-	if p == nil {
-		return 0
-	}
-
-	return *p
 }

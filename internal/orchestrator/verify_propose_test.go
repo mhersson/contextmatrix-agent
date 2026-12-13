@@ -202,7 +202,7 @@ func TestProposeVerifySkipsWhenNoModelIsSelectable(t *testing.T) {
 		reg      *registry.Registry
 		excluded map[string]bool
 	}{
-		{name: "no reviewer row and no channel default", reg: registry.NewRegistryFromParts(llm.Catalog{}, registry.Priors{}, nil, nil, "")},
+		{name: "no reviewer row and no channel default", reg: registry.NewRegistryFromParts(llm.Catalog{}, nil, "")},
 		{name: "the entry and the channel default are excluded", reg: reviewerRowRegistry(nil, alpha), excluded: map[string]bool{alpha: true, def: true}},
 		{name: "the entry and the channel default are blacklisted", reg: reviewerRowRegistry([]string{alpha, def}, alpha)},
 	}
@@ -279,10 +279,9 @@ func TestProposeVerifyRunsAtTheReviewerRowsEffort(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reg, faults := registry.FromSelection(&protocol.SelectionContext{
+			reg := registry.FromSelection(&protocol.SelectionContext{
 				Rows: &protocol.ModelRows{Reviewer: protocol.ModelRow{Models: []string{"sonnet"}, Effort: "max"}},
-			}, "haiku", false, true)
-			require.Empty(t, faults)
+			}, "haiku", true)
 
 			rec := &recordingExec{results: []execResult{done(`{"command":""}`)}}
 			o := newProposeRun(t, &fakeOps{}, &planLLM{}, t.TempDir())

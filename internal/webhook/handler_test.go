@@ -1973,8 +1973,7 @@ func newHarnessWithBudget(t *testing.T, maxCardCost float64) *harness {
 }
 
 func TestBuildLaunchSpec_BudgetEnvEmitted(t *testing.T) {
-	// A non-zero MaxCardCost reaches the container env; the selector's price
-	// headroom is not a launch knob any more, it arrives on the payload.
+	// A non-zero MaxCardCost reaches the container env.
 	h := newHarnessWithBudget(t, 5.0)
 
 	w := h.do(t, http.MethodPost, "/trigger", provisionedPayload("PROJ-010"))
@@ -1986,10 +1985,6 @@ func TestBuildLaunchSpec_BudgetEnvEmitted(t *testing.T) {
 
 	spec := h.exec.launchedSpecs()[0]
 	assert.Contains(t, spec.Env, "CMX_MAX_CARD_COST=5", "max_card_cost must be formatted without trailing decimal")
-
-	for _, e := range spec.Env {
-		assert.NotContains(t, e, "CMX_SELECTOR_", "no selector setting travels as env: they arrive on the payload")
-	}
 }
 
 func TestBuildLaunchSpec_VerifyEnvEmitted(t *testing.T) {
@@ -2254,27 +2249,6 @@ func TestBuildLaunchSpec_ReviewAttemptsCapEnv(t *testing.T) {
 			assert.NotContains(t, e, "CMX_REVIEW_ATTEMPTS_CAP")
 		}
 	})
-}
-
-func TestBuildLaunchSpec_NeverEmitsASelectorKnob(t *testing.T) {
-	// The ladder and headroom travel on the selection payload CM sends per run;
-	// serve has no selector setting of its own to forward, so no CMX_SELECTOR_
-	// env var must appear in any launch.
-	s := NewServer(Config{
-		APIKey:   "k",
-		Executor: &fakeExecutor{},
-		Tracker:  executor.NewTracker(1),
-		LaunchEnv: LaunchEnv{
-			BaseImage: "img",
-			MCPURL:    "http://mcp",
-		},
-	})
-
-	spec := s.buildLaunchSpec(protocol.TriggerPayload{CardID: "C1", Project: "p"}, "corr", "")
-
-	for _, e := range spec.Env {
-		assert.NotContains(t, e, "CMX_SELECTOR_", "neither the ladder nor the headroom is a launch knob")
-	}
 }
 
 func TestBuildLaunchSpec_MaxCapabilityEnvEmitted(t *testing.T) {
