@@ -76,9 +76,8 @@ func selectionsForPhase(sels []modelSelection, phase string) []modelSelection {
 	return out
 }
 
-// coderPriorRegistry has one catalogued coder model whose prior clears every
-// bar up to complex, so a coder selection is a real ladder pick rather than
-// the capable default.
+// coderPriorRegistry has one catalogued coder model, the coder row's only
+// entry, so a coder selection is a row pick rather than the channel default.
 func coderPriorRegistry() *registry.Registry {
 	strong := 0.90
 	priors := registry.Priors{
@@ -89,12 +88,13 @@ func coderPriorRegistry() *registry.Registry {
 		{ID: "pinned/model", ContextLength: 200000, SupportedParameters: []string{"tools"}},
 	}
 
-	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "default/model")
+	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "default/model").
+		WithRow(registry.RoleCoder, modelRow("coder/strong"))
 }
 
-// offCatalogDefaultRegistry gives the operator a capable default the live
-// catalog does not carry, and a catalogue with no priors, so every selection
-// walks the whole ladder dry and lands on that default.
+// offCatalogDefaultRegistry gives the operator a channel default the model
+// list does not carry, and no coder row, so every coder selection lands on
+// that default.
 func offCatalogDefaultRegistry(capable string) *registry.Registry {
 	return registry.NewRegistryFromParts(llm.Catalog{
 		{ID: "cat/model", ContextLength: 131072, SupportedParameters: []string{"tools"}},
@@ -103,7 +103,7 @@ func offCatalogDefaultRegistry(capable string) *registry.Registry {
 
 // TestCoderSelectionReachesTheTranscript is the core of this event: a subtask
 // coder run must record, on the transcript alone, which model ran, for which
-// subtask, at which tier, what that model was worth, and where it came from.
+// subtask, and where it came from. A row pick asks for no tier.
 func TestCoderSelectionReachesTheTranscript(t *testing.T) {
 	var transcript bytes.Buffer
 
@@ -122,12 +122,10 @@ func TestCoderSelectionReachesTheTranscript(t *testing.T) {
 	require.Len(t, sels, 1, "one coder attempt records exactly one selection")
 
 	assert.Equal(t, modelSelection{
-		Phase:         "coder",
-		Subtask:       "SUB-1",
-		Model:         "coder/strong",
-		Source:        "auto",
-		TierRequested: "simple",
-		MetTier:       "simple",
+		Phase:   "coder",
+		Subtask: "SUB-1",
+		Model:   "coder/strong",
+		Source:  "row",
 	}, sels[0])
 }
 
@@ -190,14 +188,14 @@ func TestPinnedCoderReportsPinSource(t *testing.T) {
 }
 
 // TestFallbackEqualToThePinIsNotReportedAsAPin is the guard against deriving
-// the source by comparing the chosen model to the pin string. The operator's
-// capable default and an unresolvable pin are the same slug here - exactly the
+// the source by comparing the chosen model to the pin string. The channel
+// default and an unresolvable pin are the same slug here - exactly the
 // collision that made the recorded runs unreadable - and the truth is that the
-// pin was rejected and the off-ladder default ran.
+// pin was rejected and the channel default ran.
 //
-// The ladder variant of this collision is unconstructible here: in these
-// fixtures every candidate the ladder can select is also in the model list, so
-// a pin naming it applies and never reaches the selector at all.
+// The row variant of this collision is unconstructible here: a row entry the
+// walk can run is in the model list, so a pin naming it applies and never
+// reaches the walk at all.
 func TestFallbackEqualToThePinIsNotReportedAsAPin(t *testing.T) {
 	var transcript bytes.Buffer
 

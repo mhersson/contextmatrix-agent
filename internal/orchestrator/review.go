@@ -1907,8 +1907,10 @@ func (o *run) runFixModel(ctx context.Context, prompt string, req fixRequest) (s
 		o.pendingFixBar = fs.Bar
 	}
 
+	est := estimateTokens(prompt)
+
 	for attempt := 0; attempt <= reselectCap; attempt++ {
-		fp, rerr := o.resolveFixModel(ctx, req)
+		fp, rerr := o.resolveFixModel(ctx, req, est)
 		if rerr != nil {
 			return "", nil, rerr
 		}
@@ -1940,7 +1942,7 @@ func (o *run) runFixModel(ctx context.Context, prompt string, req fixRequest) (s
 				fs.Bar, model, priorClause(p))
 		}
 
-		res, dur, err := o.runModelCoder(ctx, o.mainScope(), d.WriteTools, prompt, model, "", fixWrapUpMessage, fs.Budget)
+		res, dur, err := o.runModelCoder(ctx, o.mainScope(), d.WriteTools, prompt, model, o.coderEffort(), fixWrapUpMessage, fs.Budget)
 
 		o.spendAndReport(ctx, o.ledger, cfg.CardID, "review: report fix usage failed", res, model, "main", dur)
 
@@ -2008,7 +2010,7 @@ func (o *run) runFix(ctx context.Context, req fixRequest) (bool, string, error) 
 	// Keyed on the BAR counter alone: a widened budget is not a reason to refuse
 	// to re-run the same model - running it wider is precisely the correction.
 	if !req.NoEscalate && o.fixBarSteps > 0 {
-		fp, rerr := o.resolveFixModel(ctx, req)
+		fp, rerr := o.resolveFixModel(ctx, req, 0)
 		if rerr != nil || o.fixFailed[fp.Pick.Model] {
 			d.logCard(ctx, "%s", reviewParkNote(
 				fmt.Sprintf("review parked: the previous fix round %s and no other fix model is available (tried: %s) - outstanding findings:\n",
@@ -2185,12 +2187,16 @@ type fixPick struct {
 }
 
 // resolveFixModel picks the coder model for the fix run: the card's coder pin
-// when it applies to the run's channel, else the best-value coder selection at this round's
-// fix bar (see fixSizing). Once the bar has climbed, the pick also prefers a
-// vendor that has not failed this card - unless the request declines to
-// escalate, which opts a call site out of the whole correction, the vendor
-// preference included.
-func (o *run) resolveFixModel(ctx context.Context, req fixRequest) (fixPick, error) {
+// when it applies to the run's channel. Otherwise a subtask-scoped round (the
+// pre-commit verify fix) walks the coder row from the subtask's position, with
+// only the in-run exclusion and the blacklist skipped and a window estimate of
+// estTokens, and falls back to the channel default when it is usable. A
+// card-scoped round takes the best-value coder selection at this round's fix
+// bar (see fixSizing); once the bar has climbed, the pick also prefers a vendor
+// that has not failed this card - unless the request declines to escalate,
+// which opts a call site out of the whole correction, the vendor preference
+// included.
+func (o *run) resolveFixModel(ctx context.Context, req fixRequest, estTokens int) (fixPick, error) {
 	tier := o.fixSizing(req).Bar
 
 	if resolvePin(o.d.Registry, o.tc.ModelCoder) {
@@ -2203,6 +2209,15 @@ func (o *run) resolveFixModel(ctx context.Context, req fixRequest) (fixPick, err
 
 	if o.tc.ModelCoder != "" {
 		o.warnUnresolvablePin(ctx, "coder", o.tc.ModelCoder, "")
+	}
+
+	if req.Subtask != "" {
+		cp, ok := o.walkCoderRow(req.Position, o.excludedModels(), estTokens)
+		if !ok {
+			return fixPick{}, &ReviewParkedError{Reason: reviewParkedNoFixModel, NoModel: true}
+		}
+
+		return fixPick{Pick: cp.Pick}, nil
 	}
 
 	in := registry.SelectInput{
@@ -2256,8 +2271,11 @@ type fixRequest struct {
 	// its measurement row has to report that subtask's estimate rather than the
 	// card's. Both are empty on a card-scoped round (a review round or a gate
 	// round), which is what makes the round's scope readable off the row.
-	Subtask       string
-	PlannerBar    string
+	Subtask    string
+	PlannerBar string
+	// Position is the coder-row position a subtask-scoped round walks from:
+	// the subtask's own. Unused on a card-scoped round.
+	Position      int
 	Authoritative bool
 	// NoEscalate marks a call site that must neither climb the counters nor be
 	// refused by the exhausted-fixers park: the post-approval cleanup pass runs

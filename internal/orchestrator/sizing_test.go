@@ -99,6 +99,32 @@ func TestReadMetaIsTotal(t *testing.T) {
 	}
 }
 
+// A row position is read off a body a human can edit, so like the sizing it
+// never fails: anything that is not a non-negative integer is the first entry.
+func TestReadPosIsTotal(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"no marker", "Do the thing.", 0},
+		{"key missing", "<!-- cm:meta bar=complex budget=2 -->\n", 0},
+		{"set", "<!-- cm:meta bar=complex budget=2 coder=2 -->\n", 2},
+		{"zero", "<!-- cm:meta coder=0 -->\n", 0},
+		{"empty", "<!-- cm:meta coder= -->\n", 0},
+		{"garbage", "<!-- cm:meta coder=two -->\n", 0},
+		{"negative", "<!-- cm:meta coder=-3 -->\n", 0},
+		{"past any row", "<!-- cm:meta coder=99 -->\n", 99},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kv, _ := readMeta(tc.body)
+			assert.Equal(t, tc.want, readPos(kv, coderPosKey))
+		})
+	}
+}
+
 // A later stage adds keys to this marker. A writer that re-serialises only the
 // keys it understands silently deletes them - and the writers that run most
 // often are the escalation paths, i.e. exactly the rows a later analysis needs.

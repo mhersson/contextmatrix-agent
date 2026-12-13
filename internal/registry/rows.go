@@ -10,7 +10,7 @@ import (
 // agent side: the shared selector knows coder and reviewer only.
 const RoleOrchestrator Role = "orchestrator"
 
-// Row, RowEffort, Usable, Walk, Seats and DefaultUsable, like Has and
+// Row, RowEffort, Usable, Walk, Seats, Default and DefaultUsable, like Has and
 // ContextWindow, are safe on a nil *Registry, which reads as no rows and
 // nothing known about any model.
 
@@ -153,6 +153,17 @@ func (r *Registry) Seats(role Role, n int, avoid, skip map[string]bool, estToken
 	}
 
 	return seats, broke
+}
+
+// Default is the channel default the registry was built with (the payload
+// model, else the serve default, else the compiled-in one); "" on a nil
+// registry.
+func (r *Registry) Default() string {
+	if r == nil {
+		return ""
+	}
+
+	return r.capable
 }
 
 // DefaultUsable reports whether the channel default may run: it is not in skip

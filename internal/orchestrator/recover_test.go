@@ -84,11 +84,11 @@ func (m *modelAwareLLM) recordedModels() []string {
 	return out
 }
 
-// twoCoderRegistry builds a registry with two tools-capable coder candidates of
-// equal price and distinct quality (alpha > beta), so SelectByComplexity picks
-// alpha first; excluding alpha forces beta. capableDefault is a third, distinct
-// model that is NOT a scored candidate, so it is only reached when every
-// candidate is excluded (the cap path) - letting the cap test starve the loop.
+// twoCoderRegistry builds a registry whose coder row is [alpha/coder,
+// beta/coder], so the coder runs alpha first and beta once alpha is excluded.
+// The channel default is a third, distinct model outside the row, so it is
+// only reached when every entry is excluded (the cap path) - letting the cap
+// test starve the loop.
 func twoCoderRegistry() *registry.Registry {
 	catalog := llm.Catalog{
 		{ID: "alpha/coder", ContextLength: 200000, SupportedParameters: []string{"tools"}, PromptPricePerTok: 1e-6, CompletionPricePerTok: 1e-6},
@@ -96,21 +96,15 @@ func twoCoderRegistry() *registry.Registry {
 		{ID: "capable/default", ContextLength: 200000, SupportedParameters: []string{"tools"}},
 	}
 
-	alpha, beta := 0.90, 0.80
-	priors := registry.Priors{
-		Models: map[string]registry.PriorEntry{
-			"alpha/coder": {Coder: &alpha, Reviewer: &alpha},
-			"beta/coder":  {Coder: &beta, Reviewer: &beta},
-		},
-	}
-
-	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "capable/default")
+	return registry.NewRegistryFromParts(catalog, registry.Priors{}, nil, nil, "capable/default").
+		WithRow(registry.RoleCoder, modelRow("alpha/coder", "beta/coder"))
 }
 
 // TestExecuteRecoversFromIncapableCoder pins the in-run recovery: the first
-// selected coder model is harness-incapable, so the orchestrator blacklists it,
-// excludes it, re-selects a DIFFERENT model, and re-runs the same subtask, which
-// then succeeds. One recovery -> reselects == 1.
+// coder-row entry is harness-incapable, so the orchestrator blacklists it,
+// excludes it, walks on to the next entry, and re-runs the same subtask, which
+// then succeeds. One recovery -> reselects == 1. The recovery moves no saved
+// position: nothing is written to the subtask's marker.
 func TestExecuteRecoversFromIncapableCoder(t *testing.T) {
 	ops := &fakeOps{}
 	git := &fakeGit{committed: true}
@@ -135,22 +129,23 @@ func TestExecuteRecoversFromIncapableCoder(t *testing.T) {
 	// completed on that model.
 	models := llmFake.recordedModels()
 	require.NotEmpty(t, models)
-	assert.Equal(t, "alpha/coder", models[0], "the first attempt uses the best-value pick")
+	assert.Equal(t, "alpha/coder", models[0], "the first attempt runs the first row entry")
 
 	last := models[len(models)-1]
 	assert.NotEqual(t, "alpha/coder", last, "the retry must switch off the incapable model")
-	assert.Equal(t, "beta/coder", last, "the retry must use the next-best candidate")
+	assert.Equal(t, "beta/coder", last, "the retry runs the next row entry")
 
 	// The subtask completed (via the second model).
 	assert.Contains(t, ops.recorded(), "CompleteTask:SUB-1")
+	assert.Zero(t, countCalls(ops.recorded(), "UpdateCardBody:SUB-1"), "an incapable model moves no position")
 }
 
 // TestExecuteParksWhenIncapableModelsDrainTheCatalog pins how an
-// always-incapable catalog ends: every model the selector can return, the
-// operator's capable default included, is excluded as it proves incapable, and
-// the next selection has nothing left to hand back. The exclusion set is
-// absolute over the capable default too, so the run parks on the selector's
-// refusal rather than being handed the same barred model again.
+// always-incapable row ends: every entry, then the channel default, is
+// excluded as it proves incapable, and the next walk has nothing left to hand
+// back. The exclusion set is absolute over the channel default too, so the run
+// parks on the coder's refusal rather than being handed the same barred model
+// again.
 //
 // Every incapable model is still reported to the board on its way out. That
 // guarantee is independent of which park ends the run: the blacklist call
@@ -173,10 +168,10 @@ func TestExecuteParksWhenIncapableModelsDrainTheCatalog(t *testing.T) {
 	require.Error(t, err, "an always-incapable catalog must park")
 
 	var nme *NoModelError
-	require.ErrorAs(t, err, &nme, "the park names the selector's refusal, not the re-selection cap")
+	require.ErrorAs(t, err, &nme, "the park names the coder's refusal, not the re-selection cap")
 	assert.Equal(t, registry.RoleCoder, nme.Role)
 	assert.Equal(t, 3, nme.Excluded, "all three models were excluded before the refusal")
-	assert.False(t, nme.WindowLimited, "the pool emptied on exclusions, not on window fit")
+	assert.False(t, nme.WindowLimited, "the row emptied on exclusions, not on window fit")
 
 	assert.Equal(t, reselectCap, o.reselects, "each incapable model spent one re-selection")
 
@@ -193,8 +188,9 @@ func TestExecuteParksWhenIncapableModelsDrainTheCatalog(t *testing.T) {
 // reaches the re-selection cap end to end. An operator pin is honoured even
 // once it is excluded - the run never substitutes an auto-selected model for an
 // explicit choice - so a pinned model that cannot drive the tool loop is
-// re-selected until the cap stops it. Auto-selected coders cannot reach this
-// branch any more: exclusions drain the catalog and the selector refuses first.
+// re-selected until the cap stops it. Unpinned coders cannot reach this branch
+// any more: exclusions drain the row and the default, and the coder refuses
+// first.
 func TestExecutePinnedIncapableModelExhaustsTheCap(t *testing.T) {
 	const pin = "alpha/coder"
 

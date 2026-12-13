@@ -13,9 +13,9 @@ progress back to the board over MCP.
 
 It is for operators who run [ContextMatrix](https://github.com/mhersson/contextmatrix)
 and want model-flexible, cost-optimized autonomous execution: any
-OpenAI-compatible model per role - an operator-ordered row for the
-orchestrator, external quality priors for the coder and reviewer - rather than
-a hard-coded vendor.
+OpenAI-compatible model per role - operator-ordered rows for the orchestrator
+and the subtask coder, external quality priors for the review and fix seats -
+rather than a hard-coded vendor.
 
 ## How it fits ContextMatrix
 
@@ -296,10 +296,13 @@ running. A second signal skips the wait.
 The agent never asks a model to name a model. The orchestrator seats -
 planning, the review gate and synthesis, the mob moderator, documentation, the
 PR body and Copilot triage - run the first usable entry of the orchestrator
-model row ContextMatrix sends, else the channel default. During planning, that
-model emits a **complexity tier per subtask** (plus an overall card tier) -
-simple / moderate / complex / critical; deterministic code then maps each tier
-to the cost-optimal coder or reviewer model. A
+model row ContextMatrix sends, else the channel default. Each subtask's coder
+and its pre-commit verify fix run the coder row from the subtask's saved
+position, which moves past the entry that ran after a quality failure. During
+planning, the orchestrator model emits a **complexity tier per subtask** (plus
+an overall card tier) - simple / moderate / complex / critical; deterministic
+code then maps the tier to the cost-optimal model for the card's fix rounds and
+the reviewer seats. A
 candidate must be tool-capable, not blacklisted, fit the work's context window,
 and carry an external quality **prior** for the role that clears the tier's bar
 (the built-in bars rise with the tier, from 0.50 for simple up to 0.90 for critical).

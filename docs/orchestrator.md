@@ -33,7 +33,8 @@ WIP, so a resumed coder can rightly find nothing left to change. A subtask
 that ends unfinished therefore records, once, the HEAD its run started from
 (a `start` key in its card's sizing marker); a resumed run completes it
 instead of parking when HEAD has moved past that start and the pre-commit
-verify passes.
+verify passes. The same marker holds the subtask's coder-row position (a
+`coder` key, see [Coder row position](#coder-row-position)).
 
 The planner is told that every subtask commits only once the pre-commit verify
 passes, so it cuts subtasks that each leave the verify command green. In an
@@ -55,6 +56,35 @@ what it describes, or as a docs-only subtask when no code changes accompany
 it. The best-effort document phase runs after execution and decides only
 whether unrequested documentation is warranted; it never rewrites or restates
 documentation the branch already changed for the card's own criteria.
+
+## Coder row position
+
+Each subtask's coder walks the coder row (see
+[model-selection.md](model-selection.md)) from the subtask's position: the
+`coder` key in its sizing marker, the 0-based index of the entry to start from.
+A missing key, garbage or a negative value reads as the first entry, and a
+position past the end of a shortened row runs the row's last entry. A fresh
+plan, and so a re-plan, starts every subtask at the first entry. A resumed run
+reads the key and writes nothing on load. The pre-commit verify fix and the mob
+checkpoint's revise pass walk from the same position. The card log names the
+entry that ran, numbered from 1 as ContextMatrix shows the row.
+
+A quality failure moves the position once, when it is recorded: a pre-commit
+verify still red after its fix pass, or a turn cap whose verify then failed on
+the model's work. The new position is one past the entry that ran, never
+behind the saved position (a position never moves back within its subtask),
+clamped to the row's last entry; it lands in the same body write that raises
+the subtask's `bar`, which still sizes the verify fix's turns and gates mob
+checkpoints. A saved position past the end of the row is rewritten clamped.
+Nothing else moves it: a turn cap with nothing committed or no
+verify to confirm the work, an environmental verify failure, an empty subtask,
+a HITL round, an incapable model (the walk skips it for the rest of the run
+instead), a row of fewer than two entries, a channel default that ran because
+no entry was usable, or a `model_coder` pin that applies, which beats the row.
+On the last entry a rerun runs the same model, and gets more turns only when
+the coder spent its turn window. When a failure moves nothing - every axis it
+raises at its ceiling and the next attempt on the entry that ran - the card log
+says so.
 
 ## Git workflow
 
@@ -470,8 +500,10 @@ sets, else the endpoint's `effort` (CM's `claude_code.effort`, staged as
 the endpoint's with a warning. A role's row `effort` applies to the seats that
 read its row, whichever model runs there (a row entry, the role's pin or the
 channel default): the orchestrator seats and the run kinds (see
-[run-kinds.md](run-kinds.md)) take the orchestrator row's. The coder and
-reviewer seats set none yet, so their runs take the endpoint's.
+[run-kinds.md](run-kinds.md)) take the orchestrator row's, and every
+coder-role run (the subtask coder, the pre-commit verify fix and the card's
+fix rounds) takes the coder row's. The reviewer seats set none yet, so their
+runs take the endpoint's.
 `CMX_REASONING_EFFORT` does not apply, and no effort leaves Claude Code at its
 default.
 The phase registry splits into Claude Code built-ins (Read, Write, Edit, Bash)

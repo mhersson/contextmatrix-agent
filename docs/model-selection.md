@@ -2,18 +2,21 @@
 
 Selection is **deterministic**: the LLM never names a model, and there is no
 measured-capability gate. The orchestrator seats and the run kinds run the
-operator's orchestrator row (Rows, below). The coder and reviewer seats are
-**priors-only**: during planning, the orchestrator model emits a complexity
-tier per subtask - simple / moderate / complex / critical - and deterministic
-code maps the tier to a cost-optimal coder or reviewer model.
+operator's orchestrator row, and each subtask's coder and its pre-commit verify
+fix run the coder row (Rows, below). The card's fix rounds and the reviewer
+seats are **priors-only**: during planning, the orchestrator model emits a
+complexity tier per subtask - simple / moderate / complex / critical - and
+deterministic code maps the tier to a cost-optimal coder or reviewer model.
 
 ## Rows
 
 CM also sends each run a model row per role, the order in which the operator
 wants that role's models tried. The registry reads the rows and walks them
 (`internal/registry/rows.go`). The orchestrator seats and the run kinds read
-the orchestrator row (Orchestrator seats, below). The coder and reviewer seats
-still pick by tier, as the sections after Rows describe.
+the orchestrator row (Orchestrator seats, below); the subtask coder and the
+pre-commit verify fix read the coder row (Subtask coder seats, below). The
+card's fix rounds and the reviewer seats still pick by tier, as the sections
+after Rows describe.
 
 ### Row inputs
 
@@ -56,18 +59,20 @@ fills three seats as `B, C, B`. No seat fills its seats from a row yet.
 The channel default (the payload `model`, else the serve default, else the
 compiled-in default) runs when a role's row gives no model. The registry's
 check for it (`DefaultUsable`) skips it when it is excluded in this run or
-blacklisted (endpoint only), never as not served and never for its window; no
-seat calls that check yet. The orchestrator seats and the run kinds, the only
-seats that walk a row so far, have no refusal to fall back to and run the
-default even when it is excluded or blacklisted. The coder and reviewer seats
-reach the default through the tier selector (see Fallback and pins), which
-also bars it when its window cannot hold the work.
+blacklisted (endpoint only), never as not served and never for its window. The
+subtask coder seats run the default only when that check passes, and refuse
+otherwise (Subtask coder seats, below). The orchestrator seats and the run
+kinds have no refusal to fall back to and run the default even when it is
+excluded or blacklisted. The card's fix rounds and the reviewer seats reach the
+default through the tier selector (see Fallback and pins), which also bars it
+when its window cannot hold the work.
 
 On Claude Code a row may carry an `effort` level for its role; empty leaves the
 channel's effort (`claude_code.effort`). The orchestrator seats and the run
-kinds run at the orchestrator row's effort whichever model runs: a row entry,
-the `model_orchestrator` pin or the channel default. The coder and reviewer
-seats apply no row effort yet.
+kinds run at the orchestrator row's effort, and every coder-role run (the
+subtask coder, the pre-commit verify fix and the card's fix rounds) at the
+coder row's, whichever model runs: a row entry, the role's pin or the channel
+default. The reviewer seats apply no row effort yet.
 
 ### Orchestrator seats
 
@@ -87,6 +92,30 @@ incapable report walks on to the next usable entry: the plan phase re-resolves
 after an incapable diagnosis, and synthesis retries once on the re-resolved
 model. The run kinds `investigate` and `analyse` walk the same row with no pin
 and no exclusion (`internal/runkind/model.go`).
+
+### Subtask coder seats
+
+Each subtask's coder, its pre-commit verify fix and the mob checkpoint's revise
+pass resolve, first match wins (`resolveCoderModel` in
+`internal/orchestrator/execute.go`, and the subtask branch of
+`resolveFixModel`):
+
+1. the card's `model_coder` pin, when it applies (Fallback and pins, below);
+2. the first usable coder-row entry at or after the subtask's position, for
+   the work's context-window estimate;
+3. the channel default, when `DefaultUsable` passes.
+
+Nothing usable parks the run with the stop cause `no_model`: the coder with
+`NoModelError`, the verify fix with the no-fix-model review park. Every
+resolution passes the run's exclusion set, so a coder re-selected after an
+incapable report walks on to the next usable entry. The walk skips no model
+for having failed a fix pass.
+
+The position is the subtask's `coder` marker key. A quality failure moves it
+one past the entry that ran, never behind the saved position, once, when the
+failure is recorded; a pin, a row of fewer than two entries, a volume-only turn
+cap and an incapable model move nothing. [orchestrator.md](orchestrator.md#coder-row-position) has the full
+rule.
 
 ### Context windows
 
@@ -188,9 +217,10 @@ slug. Whether it applies depends on the run's channel:
 
 A pin that applies beats the in-run incapable exclusion and the blacklist. A
 pin that does not apply is skipped with one card note per pin per run, and its
-seat falls back as it would without a pin: the orchestrator seats to their row,
-else the channel default, the coder and reviewer seats to tier selection. On
-Claude Code the note comes at run start, where the pin is cleared.
+seat falls back as it would without a pin: the orchestrator seats and the
+subtask coder seats to their row, else the channel default, the card's fix
+rounds and the reviewer seats to tier selection. On Claude Code the note comes
+at run start, where the pin is cleared.
 
 ## Reading a pick in the logs
 
@@ -200,9 +230,9 @@ field correlate in the log. The `selector: pick` line reports the winner;
 the `selector: pool` line explains why it won.
 
 ```text
-selector: pick card_id=... phase=coder model=high/one \
+selector: pick card_id=... phase="fix coder" model=high/one \
   requested_tier=complex met_tier=complex bar=0.82 prior=0.85 has_prior=true source=auto
-selector: pool card_id=... phase=coder model=high/one \
+selector: pool card_id=... phase="fix coder" model=high/one \
   requested_tier=complex rung=complex rung_bar=0.82 role=coder \
   pool_top/one="prior=0.93 price=1.5e-05 outcome=out-of-band" \
   pool_high/one="prior=0.85 price=3e-06 outcome=selected" \
@@ -229,7 +259,7 @@ seats already seated. Exactly one pool line per pick; a pin or an off-ladder
 capable-default pick consulted no rung and produces no pool line.
 
 The line is emitted alongside every pick that went through the rung ladder:
-coder, fix coder, mob discussion seats, review panel seats, and
+the card's fix rounds, mob discussion seats, review panel seats, and
 verify-propose.
 
 ## Orchestrator seats on the transcript
@@ -254,3 +284,9 @@ two). `subtask` is empty for these card-level phases, and `tier_requested` and
 `met_tier` are empty because nothing scored the model against a bar. These
 picks produce no `selector: pick` or `selector: pool` line. Emitting the event
 does not change which model is chosen or whether the pin note fires.
+
+The subtask coder (phase `coder`, with its subtask) and the pre-commit verify
+fix (phase `fix coder`) consult no rung either. Their events carry `source`
+`row`, `pinned` or `capable-default` and an empty `met_tier`; `tier_requested`
+is empty except on a pin, which carries the bar the seat ran at. They write a
+`selector: pick` line and no `selector: pool` line.

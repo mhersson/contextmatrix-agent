@@ -152,6 +152,7 @@ func (o *run) reconcile(ctx context.Context) error {
 				ref.Sizing = s
 				ref.PlannerBar = kv["seed"]
 				ref.StartHead = kv[startHeadKey]
+				ref.Coder = readPos(kv, coderPosKey)
 
 				if body := stripMeta(tc.Description); body != "" {
 					ref.Body = body

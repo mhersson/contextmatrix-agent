@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"runtime"
 	"slices"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	"github.com/mhersson/contextmatrix-harness/harness"
 	"github.com/mhersson/contextmatrix-harness/llm"
 	"github.com/mhersson/contextmatrix-harness/tools"
+	protocol "github.com/mhersson/contextmatrix-protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -654,11 +656,36 @@ func TestExecuteRecordsTheStartOfAnUnfinishedSubtask(t *testing.T) {
 	}
 }
 
+// coderRowRegistry is an endpoint registry listing the plan test catalog plus
+// coder/a, coder/b and coder/c, whose coder row is row and whose channel
+// default is default/model.
+func coderRowRegistry(row ...string) *registry.Registry {
+	return blacklistedCoderRowRegistry(nil, row...)
+}
+
+// blacklistedCoderRowRegistry is coderRowRegistry with the instance blacklist
+// set to blacklisted.
+func blacklistedCoderRowRegistry(blacklisted []string, row ...string) *registry.Registry {
+	cat := planTestCatalog()
+	for _, m := range []string{"coder/a", "coder/b", "coder/c"} {
+		cat = append(cat, llm.CatalogEntry{ID: m, ContextLength: 200000, SupportedParameters: []string{"tools"}})
+	}
+
+	bl := map[string]bool{}
+	for _, m := range blacklisted {
+		bl[m] = true
+	}
+
+	return registry.NewRegistryFromParts(cat, registry.Priors{}, bl, nil, "default/model").
+		WithRow(registry.RoleCoder, modelRow(row...))
+}
+
 func TestExecuteModelSelectionPin(t *testing.T) {
 	ops := &fakeOps{}
 	git := &fakeGit{committed: true}
 	llmFake := &planLLM{responses: []llm.Response{finishResp("feat: x", 0.01)}}
 	d := execTestDeps(ops, git, llmFake)
+	d.Registry = coderRowRegistry("coder/a", "coder/b")
 	// The card pins a coder model the run's model list holds.
 	tc := cmclient.TaskContext{Title: "Parent", Description: "body", ModelCoder: "pinned/model"}
 	d.Cfg.MaxCardCost = 0
@@ -669,41 +696,43 @@ func TestExecuteModelSelectionPin(t *testing.T) {
 	require.NoError(t, runExecute(context.Background(), o))
 
 	require.NotEmpty(t, llmFake.models)
-	assert.Equal(t, "pinned/model", llmFake.models[0], "harness must run on the pinned coder model")
+	assert.Equal(t, "pinned/model", llmFake.models[0], "a pin that applies beats the coder row")
 }
 
-func TestExecuteModelSelectionByComplexity(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: true}
-	llmFake := &planLLM{responses: []llm.Response{finishResp("feat: x", 0.01)}}
-
-	// A registry where exactly one tools-capable model has a prior coder score
-	// that clears every tier bar, so SelectByComplexity is forced to pick it.
-	catalog := llm.Catalog{
-		{ID: "the/coder", ContextLength: 200000, SupportedParameters: []string{"tools"}},
+// TestExecuteModelSelectionWalksTheCoderRow proves the unpinned coder walks the
+// coder row from the subtask's saved position, skips an entry excluded in the
+// run, and runs the channel default only when no entry is usable.
+func TestExecuteModelSelectionWalksTheCoderRow(t *testing.T) {
+	tests := []struct {
+		name     string
+		row      []string
+		pos      int
+		excluded map[string]bool
+		want     string
+	}{
+		{name: "a fresh subtask runs the first entry", row: []string{"coder/a", "coder/b"}, want: "coder/a"},
+		{name: "a saved position runs its entry", row: []string{"coder/a", "coder/b", "coder/c"}, pos: 1, want: "coder/b"},
+		{name: "an excluded entry is skipped", row: []string{"coder/a", "coder/b"}, excluded: map[string]bool{"coder/a": true}, want: "coder/b"},
+		{name: "a position past a shortened row runs the last entry", row: []string{"coder/a", "coder/b"}, pos: 5, want: "coder/b"},
+		{name: "no row runs the channel default", want: "default/model"},
+		{name: "a row with nothing usable runs the channel default", row: []string{"coder/a"}, excluded: map[string]bool{"coder/a": true}, want: "default/model"},
 	}
-	coderScore := 0.95
-	priors := registry.Priors{
-		Models: map[string]registry.PriorEntry{
-			"the/coder": {Coder: &coderScore},
-		},
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := &recordingExec{}
+			d := execTestDeps(&fakeOps{}, &fakeGit{committed: true}, &planLLM{})
+			d.Executor = rec
+			d.Registry = coderRowRegistry(tt.row...)
+			o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "First", Sizing: seedSizing("moderate"), Coder: tt.pos}}, 0)
+			o.excluded = maps.Clone(tt.excluded)
+
+			require.NoError(t, runExecute(context.Background(), o))
+
+			require.Len(t, rec.runs, 1)
+			assert.Equal(t, tt.want, rec.runs[0].Config.Model)
+		})
 	}
-	reg := registry.NewRegistryFromParts(catalog, priors, nil, nil, "fallback/default")
-
-	d := execTestDeps(ops, git, llmFake)
-	d.Registry = reg
-	// No coder pin -> complexity selection path.
-	tc := cmclient.TaskContext{Title: "Parent", Description: "body"}
-	d.Cfg.MaxCardCost = 0
-	o := newRun(t.Context(), d, tc)
-	isolateVerify(o)
-	o.subtasks = []subtaskRef{{ID: "SUB-1", Title: "First", Sizing: seedSizing("moderate")}}
-
-	require.NoError(t, runExecute(context.Background(), o))
-
-	require.NotEmpty(t, llmFake.models)
-	assert.Equal(t, "the/coder", llmFake.models[0],
-		"with no pin the coder model must come from SelectByComplexity")
 }
 
 func TestExecuteWindowEstimatePositive(t *testing.T) {
@@ -1384,33 +1413,130 @@ func TestSalvageDeclineOnUnresolvableVerifyRaisesBudgetOnly(t *testing.T) {
 		"an unresolvable verify is not evidence about the model")
 }
 
-// TestResizeAtTheCeilingIsLoggedNotSilent proves a resize that cannot move is
-// announced rather than skipped silently. The card-log line is the PRIMARY
-// product of this whole path - there is no in-run retry - so a park with no
-// line reads exactly like a park where the board write failed.
+// TestResizeAtTheCeilingIsLoggedNotSilent proves a resize that cannot move
+// anything is announced rather than skipped silently. The card-log line is the
+// PRIMARY product of this whole path - there is no in-run retry - so a park
+// with no line reads exactly like a park where the board write failed. A
+// quality trigger is at its ceiling only when the bar is and the next attempt
+// would run the same coder: a pin applies, the row has no entry after the one
+// that ran, or the coder that ran was the channel default. A ceiling writes
+// nothing, except a missing or stale coder key, which is set to the entry that
+// ran.
 func TestResizeAtTheCeilingIsLoggedNotSilent(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{committed: false}
-	// The in-memory ref opens at critical's rung, which scales the base cap of 5
-	// to 10, so it takes 10 burn turns - not the base 5 - to trip the cap.
-	client := &planLLM{responses: burnResps(10)}
-	d := execTestDeps(ops, git, client)
-	d.Cfg.MaxTurns = 5
-	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("critical")}}, 0)
-	ops.taskContext = cmclient.TaskContext{
-		Description: writeMeta("Implement the thing.",
-			metaKV{"bar": "critical", "budget": strconv.Itoa(maxBudgetStep), "seed": "critical"}),
+	top := strconv.Itoa(maxBudgetStep)
+
+	cases := map[string]struct {
+		marker      metaKV
+		row         []string
+		blacklisted []string
+		pin         string
+		raise       func(*run, subtaskRef)
+		// wantKey is the stored coder key after the ceiling: set only when the
+		// ceiling writes it.
+		wantKey string
+	}{
+		"budget at its ceiling": {
+			marker: metaKV{"bar": "moderate", "budget": top},
+			row:    []string{"coder/a", "coder/b"},
+			raise:  func(o *run, s subtaskRef) { o.raiseSubtaskBudget(context.Background(), s, "turn cap") },
+		},
+		"bar at its ceiling on the last entry": {
+			marker: metaKV{"bar": "critical", "budget": "0", "coder": "1"},
+			row:    []string{"coder/a", "coder/b"},
+			raise:  func(o *run, s subtaskRef) { o.raiseSubtaskBar(context.Background(), s, 1, "verify failed") },
+		},
+		"bar at its ceiling on a one-entry row": {
+			marker: metaKV{"bar": "critical", "budget": "0"},
+			row:    []string{"coder/a"},
+			raise:  func(o *run, s subtaskRef) { o.raiseSubtaskBar(context.Background(), s, 0, "verify failed") },
+		},
+		"bar at its ceiling under a pin": {
+			marker: metaKV{"bar": "critical", "budget": "0"},
+			row:    []string{"coder/a", "coder/b"},
+			pin:    "pinned/model",
+			raise:  func(o *run, s subtaskRef) { o.raiseSubtaskBar(context.Background(), s, notARowEntry, "verify failed") },
+		},
+		"bar at its ceiling after the channel default ran": {
+			marker: metaKV{"bar": "critical", "budget": "0"},
+			raise:  func(o *run, s subtaskRef) { o.raiseSubtaskBar(context.Background(), s, notARowEntry, "verify failed") },
+		},
+		"both at their ceilings on the last entry": {
+			marker: metaKV{"bar": "critical", "budget": top, "coder": "1"},
+			row:    []string{"coder/a", "coder/b"},
+			raise:  func(o *run, s subtaskRef) { o.raiseSubtaskBoth(context.Background(), s, 1, "turn cap") },
+		},
+		"bar at its ceiling on the last entry after an unusable first entry": {
+			marker:      metaKV{"bar": "critical", "budget": "0"},
+			row:         []string{"coder/a", "coder/b"},
+			blacklisted: []string{"coder/a"},
+			raise:       func(o *run, s subtaskRef) { o.raiseSubtaskBar(context.Background(), s, 1, "verify failed") },
+			wantKey:     "1",
+		},
 	}
 
-	require.Error(t, runExecute(context.Background(), o))
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ops := &fakeOps{taskContexts: map[string]cmclient.TaskContext{
+				"SUB-1": {Description: writeMeta("Do it.", tc.marker)},
+			}}
 
-	assert.Zero(t, countCalls(ops.recorded(), "UpdateCardBody:SUB-1"),
-		"a no-op write burns a request and promises what a resume cannot keep")
-	// A ceiling raises nothing and emits nothing, so this line is the whole
-	// observable outcome of the path. Which axis it names is covered by
-	// TestCeilingLineNamesTheExhaustedAxis.
-	assert.True(t, ops.loggedContains("the turn budget cannot be raised any further"),
-		"the operator's only signal that automatic correction is exhausted; logs=%v", ops.logs)
+			var transcript bytes.Buffer
+
+			d := execTestDeps(ops, &fakeGit{}, &planLLM{})
+			d.Emit = events.NewEmitter(nil, &transcript)
+			d.Registry = blacklistedCoderRowRegistry(tc.blacklisted, tc.row...)
+			o := newExecRun(d, nil, 0)
+			o.tc.ModelCoder = tc.pin
+
+			tc.raise(o, subtaskRef{ID: "SUB-1", Title: "t"})
+
+			assert.Len(t, ops.logs, 1,
+				"the operator's only signal that automatic correction is exhausted; logs=%v", ops.logs)
+			assert.Empty(t, eventsOfKind(t, &transcript, sizingEscalationKind),
+				"no correction happened, so nothing is emitted")
+
+			writes := countCalls(ops.recorded(), "UpdateCardBody:SUB-1")
+			if tc.wantKey == "" {
+				assert.Zero(t, writes, "a no-op write burns a request and promises what a resume cannot keep")
+
+				return
+			}
+
+			require.Equal(t, 1, writes, "the stale key is rewritten once")
+
+			kv, got := readMeta(ops.bodyFor("SUB-1"))
+			_, before := readMeta(writeMeta("Do it.", tc.marker))
+			assert.Equal(t, before, got, "the write sets only the key")
+			assert.Equal(t, tc.wantKey, kv[coderPosKey])
+		})
+	}
+}
+
+// TestAStoredPositionAheadOfTheEntryThatRanIsNoCeiling proves the ceiling is
+// judged on what the next attempt runs: a stored position past the entry that
+// ran (a resume whose position fetch failed) means the next attempt runs
+// another entry, so the bar at its ceiling is no ceiling, and the key already
+// holds the position, so nothing is written.
+func TestAStoredPositionAheadOfTheEntryThatRanIsNoCeiling(t *testing.T) {
+	var transcript bytes.Buffer
+
+	ops := &fakeOps{taskContexts: map[string]cmclient.TaskContext{
+		"SUB-1": {Description: writeMeta("Do it.", metaKV{"bar": "critical", "budget": "0", "coder": "1"})},
+	}}
+
+	d := execTestDeps(ops, &fakeGit{}, &planLLM{})
+	d.Emit = events.NewEmitter(nil, &transcript)
+	d.Registry = coderRowRegistry("coder/a", "coder/b", "coder/c")
+	o := newExecRun(d, nil, 0)
+
+	o.raiseSubtaskBar(context.Background(), subtaskRef{ID: "SUB-1", Title: "t"}, 0, "verify failed")
+
+	assert.Zero(t, countCalls(ops.recorded(), "UpdateCardBody:SUB-1"), "the key already holds the position")
+
+	rec := onlyEvent(t, &transcript, sizingEscalationKind)
+	assert.Equal(t, "coder", rec["axis"])
+	assert.EqualValues(t, 0, rec["from_coder"])
+	assert.EqualValues(t, 1, rec["to_coder"])
 }
 
 // TestResizePreservesForeignMarkerKeys proves a resize rewrites the whole body
@@ -1420,18 +1546,21 @@ func TestResizeAtTheCeilingIsLoggedNotSilent(t *testing.T) {
 func TestResizePreservesForeignMarkerKeys(t *testing.T) {
 	ops := &fakeOps{taskContexts: map[string]cmclient.TaskContext{
 		"SUB-1": {Description: writeMeta("Do it.", metaKV{
-			"bar": "moderate", "budget": "0", "seed": "moderate",
+			"bar": "moderate", "budget": "0", "seed": "moderate", "coder": "1",
 			"coupling": "53", "coupling_src": "paths",
 		})},
 	}}
 
-	o := newExecRun(execTestDeps(ops, &fakeGit{}, &planLLM{}), nil, 0)
+	d := execTestDeps(ops, &fakeGit{}, &planLLM{})
+	d.Registry = coderRowRegistry("coder/a", "coder/b", "coder/c")
+	o := newExecRun(d, nil, 0)
 	o.raiseSubtaskBudget(context.Background(),
-		subtaskRef{ID: "SUB-1", Title: "t", Sizing: seedSizing("moderate")}, "turn cap")
+		subtaskRef{ID: "SUB-1", Title: "t", Sizing: seedSizing("moderate"), Coder: 1}, "turn cap")
 
 	kv, got := readMeta(ops.bodyFor("SUB-1"))
 	assert.Equal(t, 1, got.Budget)
 	assert.Equal(t, registry.TierModerate, got.Bar, "the untouched axis round-trips")
+	assert.Equal(t, "1", kv[coderPosKey], "a volume raise leaves the coder position as it was")
 	assert.Equal(t, "moderate", kv["seed"], "the write-once planner estimate round-trips")
 	assert.Equal(t, "53", kv["coupling"], "a key this stage does not understand must survive")
 	assert.Equal(t, "paths", kv["coupling_src"])
@@ -1469,7 +1598,7 @@ func TestPrecommitVerifyEvidenceMovesTheAxisTheEvidenceIsAbout(t *testing.T) {
 
 			o := newExecRun(execTestDeps(ops, &fakeGit{}, &planLLM{}), nil, 0)
 			o.applyPrecommitVerifyEvidence(context.Background(),
-				subtaskRef{ID: "SUB-1", Title: "t", Sizing: seedSizing("moderate")}, tc.environmental, tc.exhausted)
+				subtaskRef{ID: "SUB-1", Title: "t", Sizing: seedSizing("moderate")}, notARowEntry, tc.environmental, tc.exhausted)
 
 			writes := countCalls(ops.recorded(), "UpdateCardBody:SUB-1")
 			if !tc.wantWrite {
@@ -1486,21 +1615,20 @@ func TestPrecommitVerifyEvidenceMovesTheAxisTheEvidenceIsAbout(t *testing.T) {
 	}
 }
 
-// TestBarRaiseUnderACoderPinNamesThePin proves the card log says when a bar
-// raise cannot change anything, and says nothing when it can. A pin that
-// applies wins over the ladder whatever bar is asked for, so naming it is the
-// difference between an operator seeing a correction and an operator seeing a
-// correction that will do nothing. A pin that does NOT apply is warned about
-// and falls through to the laddered selection, which does honour the raise -
-// claiming otherwise would contradict the raise on the same card log.
+// TestBarRaiseUnderACoderPinNamesThePin proves a quality failure under a coder
+// pin raises the bar but leaves the coder position where it is, and that the
+// card log names the pin, the reason the coder does not move. A pin that does
+// NOT apply falls through to the coder row, which the move does reach, so it
+// is not named and the position moves.
 func TestBarRaiseUnderACoderPinNamesThePin(t *testing.T) {
 	cases := map[string]struct {
 		pin       string
 		wantNamed bool
+		wantPos   string
 	}{
-		"a pin that applies wins over the raise": {"pinned/model", true},   // listed, via planTestCatalog
-		"a pin that does not apply does not":     {"vendor/pinned", false}, // not listed
-		"no pin at all":                          {"", false},
+		"a pin that applies keeps the coder":     {"pinned/model", true, ""},    // listed, via planTestCatalog
+		"a pin that does not apply lets it move": {"vendor/pinned", false, "1"}, // not listed
+		"no pin at all lets it move":             {"", false, "1"},
 	}
 
 	for name, tc := range cases {
@@ -1509,68 +1637,20 @@ func TestBarRaiseUnderACoderPinNamesThePin(t *testing.T) {
 				"SUB-1": {Description: writeMeta("Do it.", metaKV{"bar": "moderate", "budget": "0"})},
 			}}
 
-			o := newExecRun(execTestDeps(ops, &fakeGit{}, &planLLM{}), nil, 0)
+			d := execTestDeps(ops, &fakeGit{}, &planLLM{})
+			d.Registry = coderRowRegistry("coder/a", "coder/b")
+			o := newExecRun(d, nil, 0)
 			o.tc.ModelCoder = tc.pin
 			o.raiseSubtaskBar(context.Background(),
-				subtaskRef{ID: "SUB-1", Title: "t", Sizing: seedSizing("moderate")}, "verify failed")
+				subtaskRef{ID: "SUB-1", Title: "t", Sizing: seedSizing("moderate")}, 0, "verify failed")
 
-			_, got := readMeta(ops.bodyFor("SUB-1"))
+			kv, got := readMeta(ops.bodyFor("SUB-1"))
 			require.Equal(t, registry.TierComplex, got.Bar,
 				"the raise itself always lands on the card marker")
+			assert.Equal(t, tc.wantPos, kv[coderPosKey])
 
-			// Whether a pin makes the raise moot changes nothing that is
-			// persisted or emitted - the card line is its only observable.
-			assert.Equal(t, tc.wantNamed, ops.loggedContains("will not change the pick"),
-				"logs=%v", ops.logs)
-		})
-	}
-}
-
-// TestCeilingLineNamesTheExhaustedAxis proves the ceiling line names the axis
-// the trigger actually tried to move and offers the lever for THAT axis. The
-// noun phrase, the advice and the transform are one literal per trigger; if
-// they were paired only by convention, a budget cap could announce an exhausted
-// model bar and send the operator after the wrong knob.
-func TestCeilingLineNamesTheExhaustedAxis(t *testing.T) {
-	top := strconv.Itoa(maxBudgetStep)
-
-	cases := map[string]struct {
-		marker metaKV
-		raise  func(*run, subtaskRef)
-		// want is the axis phrase and the lever that go with this trigger.
-		// A ceiling persists nothing and emits nothing, so the line is the
-		// only observable each row has.
-		want string
-	}{
-		"budget exhausted": {
-			metaKV{"bar": "moderate", "budget": top},
-			func(o *run, s subtaskRef) { o.raiseSubtaskBudget(context.Background(), s, "turn cap") },
-			"the turn budget cannot be raised any further; re-triggering will repeat this attempt. " +
-				"Split the subtask or raise the configured turn cap.",
-		},
-		"bar exhausted": {
-			metaKV{"bar": "critical", "budget": "0"},
-			func(o *run, s subtaskRef) { o.raiseSubtaskBar(context.Background(), s, "verify failed") },
-			"the model bar cannot be raised any further; re-triggering will repeat this attempt. " +
-				"Split the subtask or pin a coder model for it.",
-		},
-		"both exhausted": {
-			metaKV{"bar": "critical", "budget": top},
-			func(o *run, s subtaskRef) { o.raiseSubtaskBoth(context.Background(), s, "turn cap") },
-			"the turn budget and model bar cannot be raised any further",
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			ops := &fakeOps{taskContexts: map[string]cmclient.TaskContext{
-				"SUB-1": {Description: writeMeta("Do it.", tc.marker)},
-			}}
-
-			o := newExecRun(execTestDeps(ops, &fakeGit{}, &planLLM{}), nil, 0)
-			tc.raise(o, subtaskRef{ID: "SUB-1", Title: "t"})
-
-			assert.True(t, ops.loggedContains(tc.want), "logs=%v", ops.logs)
+			named := tc.pin != "" && ops.loggedContains(tc.pin)
+			assert.Equal(t, tc.wantNamed, named, "logs=%v", ops.logs)
 		})
 	}
 }
@@ -1592,7 +1672,7 @@ func TestResizeEmitsTheEscalationToTheTranscript(t *testing.T) {
 
 	o := newExecRun(d, nil, 0)
 	o.raiseSubtaskBoth(context.Background(),
-		subtaskRef{ID: "SUB-1", Title: "t", Sizing: seedSizing("moderate")}, "verify failed after the turn cap")
+		subtaskRef{ID: "SUB-1", Title: "t", Sizing: seedSizing("moderate")}, notARowEntry, "verify failed after the turn cap")
 
 	rec := onlyEvent(t, &transcript, sizingEscalationKind)
 	assert.Equal(t, "SUB-1", rec["subtask"])
@@ -1602,6 +1682,30 @@ func TestResizeEmitsTheEscalationToTheTranscript(t *testing.T) {
 	assert.EqualValues(t, 0, rec["from_budget"])
 	assert.EqualValues(t, 1, rec["to_budget"])
 	assert.Equal(t, "verify failed after the turn cap", rec["why"])
+}
+
+// TestResizeEmitsTheCoderMove proves a landed coder-row move reaches the
+// transcript with the entry that ran and the position the next attempt walks
+// from, also when the bar has no rung left to climb.
+func TestResizeEmitsTheCoderMove(t *testing.T) {
+	var transcript bytes.Buffer
+
+	ops := &fakeOps{taskContexts: map[string]cmclient.TaskContext{
+		"SUB-1": {Description: writeMeta("Do it.", metaKV{"bar": "critical", "budget": "0", "coder": "1"})},
+	}}
+
+	d := execTestDeps(ops, &fakeGit{}, &planLLM{})
+	d.Emit = events.NewEmitter(nil, &transcript)
+	d.Registry = coderRowRegistry("coder/a", "coder/b", "coder/c")
+
+	o := newExecRun(d, nil, 0)
+	o.raiseSubtaskBar(context.Background(),
+		subtaskRef{ID: "SUB-1", Title: "t", Sizing: seedSizing("critical"), Coder: 1}, 1, "verify failed")
+
+	rec := onlyEvent(t, &transcript, sizingEscalationKind)
+	assert.Equal(t, "coder", rec["axis"], "only the coder moved")
+	assert.EqualValues(t, 1, rec["from_coder"])
+	assert.EqualValues(t, 2, rec["to_coder"])
 }
 
 // TestResizeAtTheCeilingEmitsNothing proves a resize that changed nothing
@@ -2026,39 +2130,31 @@ func TestResolveCoderModelPinResolvableNoAdvisory(t *testing.T) {
 	assert.Empty(t, ops.logs, "resolvable pin produces no advisory logs")
 }
 
-// subFloorCoderRegistry seeds one coder model whose prior sits below every
-// configured bar, so the only employable answer is the operator's capable
-// default.
-func subFloorCoderRegistry() *registry.Registry {
-	return registry.NewRegistryFromParts(
-		llm.Catalog{{ID: "weak/model", ContextLength: 200000, SupportedParameters: []string{"tools"}}},
-		registry.Priors{Models: map[string]registry.PriorEntry{"weak/model": coderPrior(0.30)}},
-		nil, nil, "operator/default")
-}
-
 // TestResolveCoderModelParksOnlyWhenEvenTheDefaultIsBarred pins the narrow
-// refusal: a sub-floor catalog still runs on the operator's default, and the
-// run parks only when that default is itself barred this run.
+// refusal: a coder row with nothing usable still runs on the channel default,
+// and the run parks only when that default is itself barred this run.
 func TestResolveCoderModelParksOnlyWhenEvenTheDefaultIsBarred(t *testing.T) {
 	sub := subtaskRef{ID: "SUB-1", Title: "First", Sizing: seedSizing("moderate")}
 
-	t.Run("sub-floor catalog falls to the operator default", func(t *testing.T) {
+	t.Run("an unusable row falls to the channel default", func(t *testing.T) {
 		d := execTestDeps(&fakeOps{}, &fakeGit{}, &planLLM{})
-		d.Registry = subFloorCoderRegistry()
+		d.Registry = coderRowRegistry("coder/a")
 		o := newExecRun(d, nil, 5)
+		o.excluded = map[string]bool{"coder/a": true}
 
 		pick, err := o.resolveCoderModel(context.Background(), sub, "prompt")
 		require.NoError(t, err)
-		assert.Equal(t, "operator/default", pick.Model,
-			"the capable default is the trigger's default_model - operator intent, not junk")
+		assert.Equal(t, "default/model", pick.Model,
+			"the channel default is the trigger's default_model - operator intent, not junk")
+		assert.Equal(t, registry.SourceDefault, pick.Source)
 	})
 
 	t.Run("an excluded default parks the run", func(t *testing.T) {
 		ops := &fakeOps{}
 		d := execTestDeps(ops, &fakeGit{}, &planLLM{})
-		d.Registry = subFloorCoderRegistry()
+		d.Registry = coderRowRegistry("coder/a")
 		o := newExecRun(d, nil, 5)
-		o.excluded = map[string]bool{"operator/default": true, "weak/model": true}
+		o.excluded = map[string]bool{"default/model": true, "coder/a": true}
 
 		pick, err := o.resolveCoderModel(context.Background(), sub, "prompt")
 		require.Error(t, err)
@@ -2068,55 +2164,80 @@ func TestResolveCoderModelParksOnlyWhenEvenTheDefaultIsBarred(t *testing.T) {
 
 		require.ErrorAs(t, err, &nme)
 		assert.Equal(t, registry.RoleCoder, nme.Role)
-		assert.Equal(t, registry.TierModerate, nme.Tier)
 		assert.Equal(t, 2, nme.Excluded)
 		assert.False(t, nme.WindowLimited)
 
 		assert.True(t, isParkError(err),
 			"a run with no selectable coder must park, not walk into the next phase")
 	})
+
+	t.Run("a blacklisted default parks the run", func(t *testing.T) {
+		d := execTestDeps(&fakeOps{}, &fakeGit{}, &planLLM{})
+		d.Registry = registry.NewRegistryFromParts(planTestCatalog(), registry.Priors{},
+			map[string]bool{"default/model": true, "payload/model": true}, nil, "default/model").
+			WithRow(registry.RoleCoder, modelRow("payload/model"))
+		o := newExecRun(d, nil, 5)
+
+		_, err := o.resolveCoderModel(context.Background(), sub, "prompt")
+
+		var nme *NoModelError
+
+		require.ErrorAs(t, err, &nme)
+		assert.Zero(t, nme.Excluded, "the blacklist bars both, with nothing excluded in the run")
+	})
 }
 
 // TestNoModelErrorNamesTheWindowWhenThatIsTheCause proves the refusal does not
-// send the operator to look at priors when the actual constraint is context
-// size - the ladder cannot buy a bigger window.
+// send the operator after exclusions when the actual constraint is context
+// size - no position in the row buys a bigger window.
 func TestNoModelErrorNamesTheWindowWhenThatIsTheCause(t *testing.T) {
-	d := execTestDeps(&fakeOps{}, &fakeGit{}, &planLLM{})
-	// Both the scored model and the capable default are window-short, so the
-	// pool empties on fit rather than on quality.
-	d.Registry = registry.NewRegistryFromParts(
-		llm.Catalog{
-			{ID: "small/window", ContextLength: 8000, SupportedParameters: []string{"tools"}},
-			{ID: "tiny/default", ContextLength: 8000, SupportedParameters: []string{"tools"}},
-		},
-		registry.Priors{Models: map[string]registry.PriorEntry{"small/window": coderPrior(0.90)}},
-		nil, nil, "tiny/default")
-	o := newExecRun(d, nil, 5)
-
-	in := registry.SelectInput{
-		Role: registry.RoleCoder, Tier: registry.TierModerate, EstTokens: 500000,
+	tests := []struct {
+		name       string
+		excluded   map[string]bool
+		wantWindow bool
+	}{
+		{name: "every entry is too small", excluded: map[string]bool{"tiny/default": true}, wantWindow: true},
+		{name: "every entry is excluded", excluded: map[string]bool{"small/window": true, "tiny/default": true}},
 	}
 
-	p := d.Registry.SelectByComplexity(in)
-	require.False(t, p.OK, "the fixture must actually refuse, or the classification is never exercised")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := execTestDeps(&fakeOps{}, &fakeGit{}, &planLLM{})
+			d.Registry = registry.NewRegistryFromParts(
+				llm.Catalog{
+					{ID: "small/window", ContextLength: 8000, SupportedParameters: []string{"tools"}},
+					{ID: "tiny/default", ContextLength: 8000, SupportedParameters: []string{"tools"}},
+				},
+				registry.Priors{}, nil, nil, "tiny/default").
+				WithRow(registry.RoleCoder, modelRow("small/window"))
+			o := newExecRun(d, nil, 5)
+			o.excluded = tt.excluded
 
-	nme := o.noModelError(in, p)
+			// A prompt whose estimate is far past both 8000-token windows.
+			_, err := o.resolveCoderModel(context.Background(),
+				subtaskRef{ID: "SUB-1", Title: "First", Sizing: seedSizing("moderate")}, strings.Repeat("x", 400000))
 
-	assert.True(t, nme.WindowLimited,
-		"a pool that is non-empty at EstTokens 0 emptied on window fit, not on quality")
+			var nme *NoModelError
+
+			require.ErrorAs(t, err, &nme, "the fixture must actually refuse, or the classification is never exercised")
+			assert.Equal(t, tt.wantWindow, nme.WindowLimited)
+		})
+	}
 }
 
-// midTierCoderDeps wires an execute run whose only scored coder clears the
-// moderate bar (0.76) but neither complex (0.82) nor critical (0.90), so every
-// selection above moderate reports a shortfall.
-func midTierCoderDeps(ops *fakeOps) Deps {
-	d := execTestDeps(ops, &fakeGit{}, &planLLM{})
-	d.Registry = registry.NewRegistryFromParts(
-		llm.Catalog{{ID: "mid/model", ContextLength: 200000, SupportedParameters: []string{"tools"}}},
-		registry.Priors{Models: map[string]registry.PriorEntry{"mid/model": coderPrior(0.78)}},
-		nil, nil, "capable/default")
-
-	return d
+// belowBarPick is a selection that asked for complex and cleared only moderate:
+// the shape the shortfall advisory reports. No coder seat produces one - a
+// row pick asks for no tier - so the advisory tests feed it in directly.
+func belowBarPick() registry.Pick {
+	return registry.Pick{
+		ModelSpec:     registry.ModelSpec{Model: "mid/model"},
+		Role:          registry.RoleCoder,
+		RequestedTier: registry.TierComplex,
+		MetTier:       registry.TierModerate,
+		HasPrior:      true,
+		Prior:         0.78,
+		OK:            true,
+	}
 }
 
 // TestShortfallAdvisoryIsOncePerPhaseRoleAndTier mirrors the pin-advisory
@@ -2126,13 +2247,11 @@ func midTierCoderDeps(ops *fakeOps) Deps {
 func TestShortfallAdvisoryIsOncePerPhaseRoleAndTier(t *testing.T) {
 	t.Run("repeated selections at one tier advise once", func(t *testing.T) {
 		ops := &fakeOps{}
-		o := newExecRun(midTierCoderDeps(ops), nil, 5)
+		o := newExecRun(execTestDeps(ops, &fakeGit{}, &planLLM{}), nil, 5)
 		ctx := context.Background()
 
 		for _, id := range []string{"SUB-1", "SUB-2", "SUB-3"} {
-			pick, err := o.resolveCoderModel(ctx, subtaskRef{ID: id, Title: id, Sizing: seedSizing("complex")}, "prompt")
-			require.NoError(t, err)
-			assert.Equal(t, "mid/model", pick.Model, "the clamped pick is still a measured model")
+			o.noteShortfall(ctx, "coder", id, belowBarPick(), registry.SelectionReport{})
 		}
 
 		require.Len(t, ops.logs, 1,
@@ -2142,81 +2261,17 @@ func TestShortfallAdvisoryIsOncePerPhaseRoleAndTier(t *testing.T) {
 
 	t.Run("two requested tiers in one phase advise separately", func(t *testing.T) {
 		ops := &fakeOps{}
-		o := newExecRun(midTierCoderDeps(ops), nil, 5)
+		o := newExecRun(execTestDeps(ops, &fakeGit{}, &planLLM{}), nil, 5)
 		ctx := context.Background()
 
-		_, err := o.resolveCoderModel(ctx, subtaskRef{ID: "SUB-1", Title: "First", Sizing: seedSizing("complex")}, "prompt")
-		require.NoError(t, err)
+		critical := belowBarPick()
+		critical.RequestedTier = registry.TierCritical
 
-		_, err = o.resolveCoderModel(ctx, subtaskRef{ID: "SUB-2", Title: "Second", Sizing: seedSizing("critical")}, "prompt")
-		require.NoError(t, err)
+		o.noteShortfall(ctx, "coder", "SUB-1", belowBarPick(), registry.SelectionReport{})
+		o.noteShortfall(ctx, "coder", "SUB-2", critical, registry.SelectionReport{})
 
 		require.Len(t, ops.logs, 2,
 			"a different requested bar is a different fact and earns its own line; logs=%v", ops.logs)
-	})
-}
-
-// tierNamingRegistry prices one model per tier so that exactly one is
-// affordable at each rung: the best-value band around the cheapest candidate
-// excludes everything above it. The model that comes back therefore NAMES the
-// tier that went in, which is what lets a test observe the tier a call site
-// asked for without a spy.
-func tierNamingRegistry() *registry.Registry {
-	return registry.NewRegistryFromParts(
-		llm.Catalog{
-			{ID: "tier/simple", ContextLength: 200000, PromptPricePerTok: 5e-10, CompletionPricePerTok: 5e-10, SupportedParameters: []string{"tools"}},
-			{ID: "tier/moderate", ContextLength: 200000, PromptPricePerTok: 5e-7, CompletionPricePerTok: 5e-7, SupportedParameters: []string{"tools"}},
-			{ID: "tier/complex", ContextLength: 200000, PromptPricePerTok: 5e-4, CompletionPricePerTok: 5e-4, SupportedParameters: []string{"tools"}},
-			{ID: "capable/default", ContextLength: 200000, SupportedParameters: []string{"tools"}},
-		},
-		registry.Priors{Models: map[string]registry.PriorEntry{
-			"tier/simple":   coderPrior(0.70),
-			"tier/moderate": coderPrior(0.80),
-			"tier/complex":  coderPrior(0.90),
-		}},
-		nil, nil, "capable/default")
-}
-
-// TestCoderTierIsAlwaysDerivedFromTheWork guards the distinction this whole
-// selection design rests on.
-//
-// An AUTHORING tier is a claim about how hard the work is. The run can check
-// that claim against what actually happens, so it is measured and corrected -
-// never pinned to a constant. A JUDGMENT bar is a claim about how good the
-// judgement has to be; nothing in the run measures that, so it is stated
-// policy with a stated reason.
-//
-// Every coder selection is authoring, so it must keep deriving its tier from
-// the subtask. Flooring it at a constant would silently overpay on trivial
-// work and, worse, make the tier stop meaning anything the run could correct.
-//
-// The one deliberate exception is the authoritative fix pass, which pins the
-// complex tier because it is the last round before a human takes the card.
-// That is precedent for nothing else and this guard does not cover it.
-func TestCoderTierIsAlwaysDerivedFromTheWork(t *testing.T) {
-	tiers := []struct {
-		tier      string
-		wantModel string
-	}{
-		{tier: "simple", wantModel: "tier/simple"},
-		{tier: "moderate", wantModel: "tier/moderate"},
-		{tier: "complex", wantModel: "tier/complex"},
-	}
-
-	t.Run("the subtask coder derives from the subtask", func(t *testing.T) {
-		for _, tt := range tiers {
-			t.Run(tt.tier, func(t *testing.T) {
-				d := execTestDeps(&fakeOps{}, &fakeGit{}, &planLLM{})
-				d.Registry = tierNamingRegistry()
-				o := newExecRun(d, nil, 0)
-
-				pick, err := o.resolveCoderModel(context.Background(),
-					subtaskRef{ID: "SUB-1", Title: "First", Sizing: seedSizing(tt.tier)}, "prompt")
-				require.NoError(t, err)
-				assert.Equal(t, tt.wantModel, pick.Model,
-					"the coder tier must be the subtask's, not a constant")
-			})
-		}
 	})
 }
 
@@ -2225,7 +2280,7 @@ func TestCoderTierIsAlwaysDerivedFromTheWork(t *testing.T) {
 // lock, raise an advisory from another goroutine, and wait. It returns only if
 // the advisory takes some other mutex.
 func TestShortfallAdvisoryNeverTakesTheSelectionLock(t *testing.T) {
-	o := newExecRun(midTierCoderDeps(&fakeOps{}), nil, 5)
+	o := newExecRun(execTestDeps(&fakeOps{}, &fakeGit{}, &planLLM{}), nil, 5)
 
 	o.selMu.Lock()
 	defer o.selMu.Unlock()
@@ -2235,14 +2290,7 @@ func TestShortfallAdvisoryNeverTakesTheSelectionLock(t *testing.T) {
 	go func() {
 		defer close(done)
 
-		o.noteShortfall(context.Background(), "probe", "", registry.Pick{
-			Model:         "mid/model",
-			Role:          registry.RoleCoder,
-			RequestedTier: registry.TierComplex,
-			MetTier:       registry.TierModerate,
-			HasPrior:      true,
-			OK:            true,
-		}, registry.SelectionReport{})
+		o.noteShortfall(context.Background(), "probe", "", belowBarPick(), registry.SelectionReport{})
 	}()
 
 	select {
@@ -2253,21 +2301,17 @@ func TestShortfallAdvisoryNeverTakesTheSelectionLock(t *testing.T) {
 }
 
 // TestUnmeasuredPickReportsNoPriorRatherThanZero pins the difference HasPrior
-// exists to carry, at the point where it reaches a human. The capable default
-// is normally absent from the live catalog, so the priors built from that
-// catalog cannot score it - and a card line reading "prior 0.00" tells an
-// operator their own chosen fallback rated worst possible, which is grounds to
-// blacklist a model whose only fault is having no rating.
+// exists to carry, at the point where it reaches a human. A model with no
+// rating that falls short of its bar must not be reported as "prior 0.00",
+// which tells an operator their model rated worst possible.
 func TestUnmeasuredPickReportsNoPriorRatherThanZero(t *testing.T) {
 	ops := &fakeOps{}
-	// The plan registry carries no priors at all, so every rung is dry and the
-	// answer is the operator's capable default: the standard degraded shape.
 	o := newExecRun(execTestDeps(ops, &fakeGit{}, &planLLM{}), nil, 5)
 
-	pick, err := o.resolveCoderModel(context.Background(),
-		subtaskRef{ID: "SUB-1", Title: "First", Sizing: seedSizing("moderate")}, "prompt")
-	require.NoError(t, err)
-	require.Equal(t, "default/model", pick.Model)
+	unmeasured := belowBarPick()
+	unmeasured.MetTier, unmeasured.HasPrior, unmeasured.Prior = "", false, 0
+
+	o.noteShortfall(context.Background(), "coder", "SUB-1", unmeasured, registry.SelectionReport{})
 
 	require.Len(t, ops.logs, 1, "logs=%v", ops.logs)
 	// The advisory is written and never read back, so its own text is the
@@ -2354,6 +2398,7 @@ func TestPreCommitVerifyOnAnExhaustedWindowRaisesBothAxes(t *testing.T) {
 	)}
 	d := execTestDeps(ops, git, client)
 	d.Cfg.MaxTurns = 10
+	d.Registry = coderRowRegistry("coder/a", "coder/b")
 	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("simple")}}, 0)
 
 	seedResolvedVerifyPlan(o)
@@ -2364,9 +2409,10 @@ func TestPreCommitVerifyOnAnExhaustedWindowRaisesBothAxes(t *testing.T) {
 	require.Error(t, runExecute(context.Background(), o),
 		"a subtask whose verify is still red after one fix pass must not commit")
 
-	_, got := readMeta(ops.bodyFor("SUB-1"))
+	kv, got := readMeta(ops.bodyFor("SUB-1"))
 	assert.Equal(t, registry.TierComplex, got.Bar, "a still-red gate is evidence about quality")
 	assert.Equal(t, 1, got.Budget, "a coder that spent its whole window is evidence about volume too")
+	assert.Equal(t, "1", kv[coderPosKey], "and the quality half moves the coder")
 }
 
 // TestPreCommitVerifyFailureThenFixPassCommits proves the fix pass is a real
@@ -3058,4 +3104,351 @@ func TestRunCoderWithRunsInTheSolverWorkspace(t *testing.T) {
 	require.Len(t, rec.runs, 1)
 	assert.Equal(t, "/ws/cand-1", rec.runs[0].Dir)
 	assert.Same(t, sc.tools, rec.runs[0].Registry)
+}
+
+// redVerify fails every verify run, so a subtask's gate stays red through its
+// one fix pass and parks.
+func redVerify(o *run) {
+	seedResolvedVerifyPlan(o)
+	o.runVerify = func(context.Context, string, []string, time.Duration, []string) verifyexec.Outcome {
+		return verifyexec.Outcome{ExitCode: 1, Output: "--- FAIL: TestThing"}
+	}
+}
+
+// TestVerifyParkMovesTheCoderPosition drives the still-red pre-commit gate, a
+// quality failure, end to end. The coder and its verify fix run from the
+// subtask's saved position; the park writes the position one past the entry
+// that ran, in the same single body write that raises the bar, and only when
+// no pin applies and the row has a later entry to move to.
+func TestVerifyParkMovesTheCoderPosition(t *testing.T) {
+	tests := []struct {
+		name    string
+		row     []string
+		marker  metaKV
+		pos     int
+		pin     string
+		wantRan string
+		wantPos string
+	}{
+		{
+			name: "a fresh subtask moves to the second entry", row: []string{"coder/a", "coder/b", "coder/c"},
+			marker: metaKV{"bar": "moderate", "budget": "0"}, wantRan: "coder/a", wantPos: "1",
+		},
+		{
+			name: "a moved subtask moves on", row: []string{"coder/a", "coder/b", "coder/c"},
+			marker: metaKV{"bar": "complex", "budget": "0", "coder": "1"}, pos: 1, wantRan: "coder/b", wantPos: "2",
+		},
+		{
+			name: "a critical bar still moves the position", row: []string{"coder/a", "coder/b"},
+			marker: metaKV{"bar": "critical", "budget": "0"}, wantRan: "coder/a", wantPos: "1",
+		},
+		{
+			name: "a shortened row runs and writes its last entry", row: []string{"coder/a", "coder/b"},
+			marker: metaKV{"bar": "moderate", "budget": "0", "coder": "5"}, pos: 5, wantRan: "coder/b", wantPos: "1",
+		},
+		{
+			name: "a stored position ahead of the entry that ran is never pulled back", row: []string{"coder/a", "coder/b", "coder/c"},
+			marker: metaKV{"bar": "moderate", "budget": "0", "coder": "2"}, wantRan: "coder/a", wantPos: "2",
+		},
+		{
+			name: "a shortened row clamps a stored position past its end", row: []string{"coder/a", "coder/b"},
+			marker: metaKV{"bar": "moderate", "budget": "0", "coder": "5"}, wantRan: "coder/a", wantPos: "1",
+		},
+		{
+			name: "a one-entry row never writes it", row: []string{"coder/a"},
+			marker: metaKV{"bar": "moderate", "budget": "0"}, wantRan: "coder/a",
+		},
+		{
+			name: "a pinned coder never moves it", row: []string{"coder/a", "coder/b"}, pin: "pinned/model",
+			marker: metaKV{"bar": "moderate", "budget": "0"}, wantRan: "pinned/model",
+		},
+		{
+			name: "the channel default never moves it", row: nil,
+			marker: metaKV{"bar": "moderate", "budget": "0"}, wantRan: "default/model",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ops := &fakeOps{taskContexts: map[string]cmclient.TaskContext{
+				"SUB-1": {Description: writeMeta("Do it.", tt.marker)},
+			}}
+			rec := &recordingExec{}
+			d := execTestDeps(ops, &fakeGit{committed: true}, &planLLM{})
+			d.Executor = rec
+			d.Registry = coderRowRegistry(tt.row...)
+			o := newExecRun(d, []subtaskRef{{
+				ID: "SUB-1", Title: "Only", Sizing: seedSizing(tt.marker["bar"]), Coder: tt.pos,
+			}}, 0)
+			o.tc.ModelCoder = tt.pin
+			redVerify(o)
+
+			var vpe *VerifyParkedError
+
+			require.ErrorAs(t, runExecute(context.Background(), o), &vpe)
+
+			require.Len(t, rec.runs, 2, "the coder and its one verify fix")
+			assert.Equal(t, tt.wantRan, rec.runs[0].Config.Model, "the coder")
+			assert.Equal(t, tt.wantRan, rec.runs[1].Config.Model, "the verify fix runs from the subtask's position")
+
+			assert.Equal(t, 1, countCalls(ops.recorded(), "UpdateCardBody:SUB-1"), "one failure, one write")
+
+			kv, _ := readMeta(ops.bodyFor("SUB-1"))
+			assert.Equal(t, tt.wantPos, kv[coderPosKey])
+		})
+	}
+}
+
+// TestAResumedSubtaskRunsItsMovedEntry proves the position moves once per
+// failure: the park writes it, and the next run only reads it - reconcile
+// restores it from the stored body without writing, and the coder runs the
+// entry it names.
+func TestAResumedSubtaskRunsItsMovedEntry(t *testing.T) {
+	row := []string{"coder/a", "coder/b", "coder/c"}
+
+	ops := &fakeOps{taskContexts: map[string]cmclient.TaskContext{
+		"SUB-1": {Description: writeMeta("Do it.", metaKV{"bar": "moderate", "budget": "0", "seed": "moderate"})},
+	}}
+	d := execTestDeps(ops, &fakeGit{committed: true}, &planLLM{})
+	d.Executor = &recordingExec{}
+	d.Registry = coderRowRegistry(row...)
+	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("moderate")}}, 0)
+	redVerify(o)
+
+	require.Error(t, runExecute(context.Background(), o))
+
+	stored := ops.bodyFor("SUB-1")
+	kv, _ := readMeta(stored)
+	require.Equal(t, "1", kv[coderPosKey])
+
+	resumed := &fakeOps{
+		subtaskStates: []cmclient.SubtaskState{{CardID: "SUB-1", Title: "Only", State: "in_progress"}},
+		taskContexts:  map[string]cmclient.TaskContext{"SUB-1": {Description: stored}},
+	}
+	rec := &recordingExec{}
+	d2 := execTestDeps(resumed, &fakeGit{committed: true, remoteTip: "abc123"}, &planLLM{})
+	d2.Executor = rec
+	d2.Registry = coderRowRegistry(row...)
+	o2 := newRun(context.Background(), d2, cmclient.TaskContext{Title: "Parent", Description: "body", Phase: "execute"})
+	isolateVerify(o2)
+
+	require.NoError(t, o2.reconcile(context.Background()))
+	require.Len(t, o2.subtasks, 1)
+	assert.Equal(t, 1, o2.subtasks[0].Coder)
+	assert.Zero(t, countCalls(resumed.recorded(), "UpdateCardBody:SUB-1"), "loading the position writes nothing")
+
+	require.NoError(t, runExecute(context.Background(), o2))
+
+	require.Len(t, rec.runs, 1)
+	assert.Equal(t, "coder/b", rec.runs[0].Config.Model, "the resumed coder runs the moved entry")
+	assert.Zero(t, countCalls(resumed.recorded(), "UpdateCardBody:SUB-1"), "a green rerun moves nothing")
+}
+
+// TestAStoredPositionIsNeverPulledBack proves a position never moves back
+// within its subtask: a run whose reconcile could not fetch the stored
+// position starts at the first entry, and its quality failure keeps the
+// stored position rather than writing one past the entry that ran. The next
+// attempt runs the stored entry.
+func TestAStoredPositionIsNeverPulledBack(t *testing.T) {
+	row := []string{"coder/a", "coder/b", "coder/c"}
+
+	ops := &fakeOps{taskContexts: map[string]cmclient.TaskContext{
+		"SUB-1": {Description: writeMeta("Do it.", metaKV{"bar": "moderate", "budget": "0", "coder": "2"})},
+	}}
+	first := &recordingExec{}
+	d := execTestDeps(ops, &fakeGit{committed: true}, &planLLM{})
+	d.Executor = first
+	d.Registry = coderRowRegistry(row...)
+	// Coder 0: the ref a failed reconcile fetch leaves.
+	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("moderate")}}, 0)
+	redVerify(o)
+
+	require.Error(t, runExecute(context.Background(), o))
+	require.NotEmpty(t, first.runs)
+	require.Equal(t, "coder/a", first.runs[0].Config.Model)
+
+	stored := ops.bodyFor("SUB-1")
+	kv, _ := readMeta(stored)
+	require.Equal(t, "2", kv[coderPosKey], "the stored position stays where it was")
+
+	resumed := &fakeOps{
+		subtaskStates: []cmclient.SubtaskState{{CardID: "SUB-1", Title: "Only", State: "in_progress"}},
+		taskContexts:  map[string]cmclient.TaskContext{"SUB-1": {Description: stored}},
+	}
+	rec := &recordingExec{}
+	d2 := execTestDeps(resumed, &fakeGit{committed: true, remoteTip: "abc123"}, &planLLM{})
+	d2.Executor = rec
+	d2.Registry = coderRowRegistry(row...)
+	o2 := newRun(context.Background(), d2, cmclient.TaskContext{Title: "Parent", Description: "body", Phase: "execute"})
+	isolateVerify(o2)
+
+	require.NoError(t, o2.reconcile(context.Background()))
+	require.NoError(t, runExecute(context.Background(), o2))
+
+	require.Len(t, rec.runs, 1)
+	assert.Equal(t, "coder/c", rec.runs[0].Config.Model, "the next attempt runs the stored entry")
+}
+
+// TestCappedCoderMovesOnlyOnQualityEvidence proves the turn-cap path moves the
+// coder only when the verify after the cap failed on the model's work: a cap
+// with nothing committed is volume evidence alone and leaves the position
+// where it is.
+func TestCappedCoderMovesOnlyOnQualityEvidence(t *testing.T) {
+	tests := []struct {
+		name      string
+		committed bool
+		wantPos   string
+	}{
+		{name: "nothing committed raises only the budget", committed: false},
+		{name: "a failing verify after the cap moves the coder", committed: true, wantPos: "1"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ops := &fakeOps{taskContexts: map[string]cmclient.TaskContext{
+				"SUB-1": {Description: writeMeta("Do it.", metaKV{"bar": "moderate", "budget": "0"})},
+			}}
+			d := execTestDeps(ops, &fakeGit{committed: tt.committed}, &planLLM{responses: burnResps(5)})
+			d.Cfg.MaxTurns = 5
+			d.Registry = coderRowRegistry("coder/a", "coder/b")
+			o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("moderate")}}, 0)
+			redVerify(o)
+
+			require.Error(t, runExecute(context.Background(), o))
+
+			kv, got := readMeta(ops.bodyFor("SUB-1"))
+			assert.Equal(t, 1, got.Budget, "the cap widens the turn budget either way")
+			assert.Equal(t, tt.wantPos, kv[coderPosKey])
+		})
+	}
+}
+
+// TestQualityFailureAfterAnIncapableEntryMovesPastTheEntryThatRan proves an
+// incapable entry is handled by exclusion, not by the position: the coder
+// walks on to the next entry with nothing written, and the quality failure that
+// follows moves the position past the entry that actually ran.
+func TestQualityFailureAfterAnIncapableEntryMovesPastTheEntryThatRan(t *testing.T) {
+	ops := &fakeOps{taskContexts: map[string]cmclient.TaskContext{
+		"SUB-1": {Description: writeMeta("Do it.", metaKV{"bar": "moderate", "budget": "0"})},
+	}}
+	client := &modelAwareLLM{incapable: map[string]bool{"coder/a": true}}
+	d := execTestDeps(ops, &fakeGit{committed: true}, client)
+	d.Registry = coderRowRegistry("coder/a", "coder/b", "coder/c")
+	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("moderate")}}, 0)
+	redVerify(o)
+
+	var vpe *VerifyParkedError
+
+	require.ErrorAs(t, runExecute(context.Background(), o), &vpe)
+	assert.True(t, modelsUsed(client, "coder/b"), "the coder walked on past the incapable entry")
+	assert.False(t, modelsUsed(client, "coder/c"))
+
+	assert.Equal(t, 1, countCalls(ops.recorded(), "UpdateCardBody:SUB-1"), "only the quality failure writes")
+
+	kv, _ := readMeta(ops.bodyFor("SUB-1"))
+	assert.Equal(t, "2", kv[coderPosKey], "one past coder/b, the entry that ran")
+}
+
+// TestCoderSeatsRunAtTheCoderRowsEffort proves every coder-role run on Claude
+// Code - the subtask coder and its verify fix - carries the coder row's effort,
+// whichever model runs: a row entry, the pin or the channel default.
+func TestCoderSeatsRunAtTheCoderRowsEffort(t *testing.T) {
+	tests := []struct {
+		name     string
+		pin      string
+		excluded map[string]bool
+		want     string
+	}{
+		{name: "a row entry", want: "sonnet"},
+		{name: "the pin", pin: "fable", want: "fable"},
+		{name: "the channel default", excluded: map[string]bool{"sonnet": true, "opus": true}, want: "haiku"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg, faults := registry.FromSelection(&protocol.SelectionContext{
+				Rows: &protocol.ModelRows{Coder: protocol.ModelRow{Models: []string{"sonnet", "opus"}, Effort: "max"}},
+			}, "haiku", false, true)
+			require.Empty(t, faults)
+
+			rec := &recordingExec{}
+			d := execTestDeps(&fakeOps{}, &fakeGit{committed: true}, &planLLM{})
+			d.Executor = rec
+			d.Registry = reg
+			d.Cfg.ClaudeCode = true
+			o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("moderate")}}, 0)
+			o.tc.ModelCoder = tt.pin
+			o.excluded = maps.Clone(tt.excluded)
+			redVerify(o)
+
+			require.Error(t, runExecute(context.Background(), o))
+
+			require.Len(t, rec.runs, 2, "the coder and its verify fix")
+
+			for i, r := range rec.runs {
+				assert.Equal(t, tt.want, r.Config.Model, "run %d", i)
+				assert.Equal(t, "max", r.Effort, "run %d", i)
+			}
+		})
+	}
+}
+
+// TestVerifyFixWalksTheCoderRow drives resolveFixModel's subtask branch
+// directly: it walks the coder row from the request's position for the fix
+// prompt's window, and refuses with the no-fix-model review park when neither
+// an entry nor the channel default may run. The catalog scores tier/pick high
+// enough for the tier selector to pick it at any tier, so a round that fell
+// through to the card branch would return it.
+func TestVerifyFixWalksTheCoderRow(t *testing.T) {
+	cat := llm.Catalog{
+		{ID: "small/window", ContextLength: 8000, SupportedParameters: []string{"tools"}},
+		{ID: "big/window", ContextLength: 400000, SupportedParameters: []string{"tools"}},
+		{ID: "tier/pick", ContextLength: 400000, SupportedParameters: []string{"tools"}},
+		{ID: "default/model", ContextLength: 400000, SupportedParameters: []string{"tools"}},
+	}
+	priors := registry.Priors{Models: map[string]registry.PriorEntry{"tier/pick": coderPrior(0.99)}}
+
+	tests := []struct {
+		name      string
+		row       []string
+		pos       int
+		excluded  map[string]bool
+		estTokens int
+		want      string
+		wantPark  bool
+	}{
+		{name: "the entry at the position runs", row: []string{"small/window", "big/window"}, pos: 1, want: "big/window"},
+		{name: "an entry too small for the prompt is skipped", row: []string{"small/window", "big/window"}, estTokens: 100000, want: "big/window"},
+		{name: "nothing usable runs the channel default", row: []string{"small/window"}, estTokens: 100000, want: "default/model"},
+		{
+			name: "nothing usable and the default barred parks", row: []string{"small/window", "big/window"},
+			excluded: map[string]bool{"big/window": true, "default/model": true}, estTokens: 100000, wantPark: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := execTestDeps(&fakeOps{}, &fakeGit{}, &planLLM{})
+			d.Registry = registry.NewRegistryFromParts(cat, priors, nil, nil, "default/model").
+				WithRow(registry.RoleCoder, modelRow(tt.row...))
+			o := newExecRun(d, nil, 0)
+			o.excluded = tt.excluded
+
+			fp, err := o.resolveFixModel(context.Background(),
+				fixRequest{Subtask: "SUB-1", FixTier: "moderate", Position: tt.pos}, tt.estTokens)
+
+			if tt.wantPark {
+				var rpe *ReviewParkedError
+
+				require.ErrorAs(t, err, &rpe)
+				assert.Equal(t, reviewParkedNoFixModel, rpe.Reason)
+				assert.True(t, rpe.NoModel)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, fp.Pick.Model)
+		})
+	}
 }

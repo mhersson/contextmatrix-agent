@@ -400,6 +400,26 @@ func TestMobCheckpointReviseGatePassCommitsAsToday(t *testing.T) {
 	assert.Equal(t, reviseFinishMessage, git.commitMsgs[0])
 }
 
+// TestMobCheckpointReviseRunsTheSubtasksCoderEntry proves the revise pass is
+// the subtask's coder: it walks the coder row from the subtask's position, as
+// the coder that wrote the diff did.
+func TestMobCheckpointReviseRunsTheSubtasksCoderEntry(t *testing.T) {
+	ops := &fakeOps{}
+	git := &fakeGit{committed: true}
+	o := checkpointReviseGateRun(ops, git)
+	o.d.Registry = coderRowRegistry("coder/a", "coder/b", "coder/c")
+	isolateVerify(o)
+
+	o.mobCheckpoint(context.Background(), o.solver,
+		subtaskRef{ID: "SUB-1", Title: "t", Sizing: seedSizing("simple"), Coder: 1}, "abc123")
+
+	client, ok := o.d.Client.(*planLLM)
+	require.True(t, ok)
+
+	require.Len(t, git.commitMsgs, 1, "the revise ran and landed, or this test asserts nothing")
+	assert.Equal(t, []string{"coder/b"}, client.models)
+}
+
 // A greenfield subtask's pre-commit gate can resolve the run's first verify
 // command after the execute phase bound the solver's tools. The revise prompt
 // then names the verify tool, so the reviser must be offered it.

@@ -617,7 +617,8 @@ const e2eCapableDefault = "default/model"
 // e2eSelection is the model-selection context these end-to-end runs are driven
 // with: one coder-only model and three reviewer-only models, each measured
 // clear of the complex bar for its own role and at zero for the other. The
-// orchestrator seats run the orchestrator row, e2e/reviewer-a.
+// orchestrator seats run the orchestrator row, e2e/reviewer-a, and the coder
+// seats the coder row, e2e/coder.
 //
 // A run that codes and reviews needs at least two employable models. The coder
 // slug is excluded from its own review, so a single-model catalog leaves the
@@ -646,7 +647,10 @@ func e2eSelection() *protocol.SelectionContext {
 	)
 
 	return &protocol.SelectionContext{
-		Rows: &protocol.ModelRows{Orchestrator: protocol.ModelRow{Models: []string{"e2e/reviewer-a"}}},
+		Rows: &protocol.ModelRows{
+			Orchestrator: protocol.ModelRow{Models: []string{"e2e/reviewer-a"}},
+			Coder:        protocol.ModelRow{Models: []string{"e2e/coder"}},
+		},
 		Candidates: []protocol.CandidateModel{
 			{Slug: "e2e/coder", ContextWindow: window, PromptPricePerTok: price, CompletionPricePerTok: price, CoderPrior: 0.90},
 			{Slug: "e2e/reviewer-a", ContextWindow: window, PromptPricePerTok: price, CompletionPricePerTok: price, ReviewerPrior: 0.88},

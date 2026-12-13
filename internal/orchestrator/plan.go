@@ -94,7 +94,11 @@ type subtaskRef struct {
 	// StartHead is the HEAD an earlier, unfinished run of this subtask started
 	// from, restored from the marker's write-once start key; "" when no earlier
 	// run left it unfinished.
-	StartHead    string
+	StartHead string
+	// Coder is the subtask's coder-row position, restored from the marker's
+	// coder key: its coder and verify fix walk the row from here. 0 on a fresh
+	// plan.
+	Coder        int
 	State        string
 	DependsOnIDs []string
 }

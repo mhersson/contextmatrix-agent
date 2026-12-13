@@ -654,9 +654,9 @@ func mapFSMResult(ctx context.Context, a fsmArgs, redact func(string) string, er
 		return parkBlocked(ctx, a, err, protocol.StopCauseToolchainMissing)
 
 	case isNoModel(err):
-		// Model-selection park: no catalogued model clears any configured bar
-		// for the role and the operator's capable default is barred too, so
-		// there is nothing to run the work on. Environmental like the
+		// Model-selection park: no usable entry in the role's row from where
+		// the seat walks, and the channel default barred too, so there is
+		// nothing to run the work on. Environmental like the
 		// toolchain arm above, and mapped identically. The orchestrator
 		// already wrote the reason to the card log.
 		return parkBlocked(ctx, a, err, protocol.StopCauseNoModel)

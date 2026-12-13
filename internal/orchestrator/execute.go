@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,8 +30,13 @@ type solverCtx struct {
 	tools     *tools.Registry
 	workspace string
 	// coderModel resolves the model for one coder attempt.
-	coderModel func(ctx context.Context, sub subtaskRef, prompt string) (registry.Pick, error)
-	gate       gateEvidence // what the pre-commit gate learned about this subtask's coder work
+	coderModel func(ctx context.Context, sub subtaskRef, prompt string) (coderPick, error)
+	// coderRan is the coder-row index of the coder that last ran for the
+	// subtask in flight, notARowEntry for a pin or the channel default. The
+	// solver outlives its subtasks, so executeClaimedWith resets it and every
+	// coder attempt overwrites it.
+	coderRan int
+	gate     gateEvidence // what the pre-commit gate learned about this subtask's coder work
 	// toolVerify is the verdict of the coder verify tool's last actual run and
 	// the worktree identity it was measured against, republished by the tool on
 	// every run. Zero until the coder calls the tool. Written by the tool during
@@ -231,7 +237,10 @@ func (o *run) preCommitVerify(ctx context.Context, sc *solverCtx, sub subtaskRef
 	// rides along because this round is sized on ITS bar, so its measurement row
 	// must report its estimate rather than the card's. Its response is dropped:
 	// the verify re-run below judges it, and no review round reads it.
-	req := fixRequest{Round: 0, FixTier: string(sub.Sizing.Bar), Subtask: sub.ID, PlannerBar: sub.PlannerBar}
+	req := fixRequest{
+		Round: 0, FixTier: string(sub.Sizing.Bar), Subtask: sub.ID, PlannerBar: sub.PlannerBar,
+		Position: sub.Coder,
+	}
 	if _, _, ferr := o.runFixModel(ctx, prompt, req); ferr != nil {
 		// A cap is not a verdict on the tree the fix left behind: the re-run
 		// below decides, exactly as runFix does for the review rounds.
@@ -257,7 +266,7 @@ func (o *run) preCommitVerify(ctx context.Context, sc *solverCtx, sub subtaskRef
 		// cause.
 		env := verifyexec.LooksResourceExhausted(vres.Output)
 
-		o.applyPrecommitVerifyEvidence(ctx, sub, env, exhausted)
+		o.applyPrecommitVerifyEvidence(ctx, sub, sc.coderRan, env, exhausted)
 
 		return &VerifyParkedError{
 			Subtask:       sub.ID,
@@ -393,6 +402,7 @@ func (o *run) executeClaimedWith(ctx context.Context, sc *solverCtx, sub subtask
 	// committed, and clearing it here means the gate is never even offered a
 	// verdict from a subtask that is over.
 	sc.toolVerify = verifyToolPass{}
+	sc.coderRan = notARowEntry
 
 	stopHeartbeat := startSubtaskHeartbeat(ctx, d.Ops, sub.ID)
 	defer stopHeartbeat()
@@ -595,12 +605,13 @@ func (o *run) releaseSubtask(ctx context.Context, cardID string) {
 // sc.coderModel (skipping any model already excluded this run), logs the pick,
 // runs the harness on sc.tools, and accounts for spend on sc.ledger for every
 // attempt. If the model proves incapable (*IncapableError) it
-// blacklists/excludes it via recoverIncapable and RE-SELECTS the next-best
-// model for the SAME subtask - the incapable model wrote nothing, so re-running
-// is clean (no git reset). The loop is bounded by recoverIncapable's per-card
-// cap: once exhausted it returns the wrapped park error. Any non-incapable run
-// error (transport, context limit, budget) is returned immediately, unwrapped
-// of the recovery loop. Returns the successful run's result.
+// blacklists/excludes it via recoverIncapable and RE-SELECTS for the SAME
+// subtask, which walks on to the next usable coder-row entry - the incapable
+// model wrote nothing, so re-running is clean (no git reset). The loop is
+// bounded by recoverIncapable's per-card cap: once exhausted it returns the
+// wrapped park error. Any non-incapable run error (transport, context limit,
+// budget) is returned immediately, unwrapped of the recovery loop. Returns the
+// successful run's result.
 //
 // The second return is the turn window the run was configured with. A caller that
 // judges res.Turns against a window - the pre-commit gate does, to tell a coder
@@ -629,10 +640,14 @@ func (o *run) runCoderWith(ctx context.Context, sc *solverCtx, sub subtaskRef, p
 
 		model := pick.Model
 
-		d.logCard(ctx, "coder model %s selected for subtask %q (bar=%s, turns=%s)",
-			model, sub.Title, sub.Sizing.Bar, budgetLabel(sub.Sizing.Budget))
+		// An incapable re-select walks on to a later entry without moving the
+		// saved position, so the entry that ran is what a failure moves past.
+		sc.coderRan = pick.rowIdx
 
-		res, dur, err := o.runModelCoder(ctx, sc.scope(), sc.tools, prompt, model, "", coderWrapUpMessage, sub.Sizing.Budget)
+		d.logCard(ctx, "coder model %s selected for subtask %q (%s, bar=%s, turns=%s)",
+			model, sub.Title, o.coderSourceLabel(pick), sub.Sizing.Bar, budgetLabel(sub.Sizing.Budget))
+
+		res, dur, err := o.runModelCoder(ctx, sc.scope(), sc.tools, prompt, model, o.coderEffort(), coderWrapUpMessage, sub.Sizing.Budget)
 
 		// Record the resolved coder slug so the review panel excludes it: a capable
 		// model must not review its own code. This runs BEFORE the incapable check
@@ -713,53 +728,103 @@ func (o *run) pushBranch(ctx context.Context) error {
 	return nil
 }
 
-// resolveCoderModel picks the coder model for a subtask: the card's coder pin
-// when it applies to the run's channel, else the best-value complexity selection for
-// the subtask's tier and a real window estimate of the coder prompt. Either way
-// the outcome is reported, which is what puts the pick on the run transcript. A
-// selection that could not be served at the subtask's tier is also advised on;
-// a *NoModelError is returned when even the operator's capable default is
-// barred this run, which parks the card - there is no work to do without a
-// coder.
-//
-// It returns the whole Pick, like its fix-round sibling resolveFixModel.
-//
-// The competing-pool report of the selection rides out beside the pick for
-// noteShortfall's pool line; a pin consults no rung and reports no pool.
-func (o *run) resolveCoderModel(ctx context.Context, sub subtaskRef, prompt string) (registry.Pick, error) {
-	tier := sub.Sizing.Bar
+// notARowEntry is the row index of a coder that is no row entry: the card's
+// coder pin or the channel default.
+const notARowEntry = -1
 
-	if resolvePin(o.d.Registry, o.tc.ModelCoder) {
+// coderPick is a resolved coder and its coder-row index, notARowEntry for the
+// pin or the channel default. The index is what a quality failure moves the
+// subtask's position past.
+type coderPick struct {
+	registry.Pick
+
+	rowIdx int
+}
+
+// resolveCoderModel picks the coder model for a subtask, first match wins: the
+// card's coder pin when it applies to the run's channel (it beats the in-run
+// exclusion and the blacklist); the first usable coder-row entry at or after
+// the subtask's saved position, for a real window estimate of the coder
+// prompt; the channel default when it is usable. Either way the outcome is
+// reported, which is what puts the pick on the run transcript. A *NoModelError
+// is returned when none of them may run, which parks the card - there is no
+// work to do without a coder.
+func (o *run) resolveCoderModel(ctx context.Context, sub subtaskRef, prompt string) (coderPick, error) {
+	reg := o.d.Registry
+
+	if resolvePin(reg, o.tc.ModelCoder) {
 		// A pinned model is returned even if it is in o.excluded: we never override
 		// an explicit operator pin with an auto-selected substitute. A pinned model
 		// that is harness-incapable therefore keeps being re-selected, exhausts the
 		// re-selection cap, and parks - the blacklist still records it.
-		p := offLadderPick(o.d.Registry, o.tc.ModelCoder, registry.RoleCoder, tier, registry.SourcePinned)
+		p := offLadderPick(reg, o.tc.ModelCoder, registry.RoleCoder, sub.Sizing.Bar, registry.SourcePinned)
 
 		o.noteShortfall(ctx, "coder", sub.ID, p, registry.SelectionReport{})
 
-		return p, nil
+		return coderPick{Pick: p, rowIdx: notARowEntry}, nil
 	}
 
 	if o.tc.ModelCoder != "" {
 		o.warnUnresolvablePin(ctx, "coder", o.tc.ModelCoder, "")
 	}
 
-	in := registry.SelectInput{
-		Role:      registry.RoleCoder,
-		Tier:      tier,
-		EstTokens: estimateTokens(prompt),
-		Exclude:   o.excluded,
+	skip := o.excludedModels()
+	est := estimateTokens(prompt)
+
+	cp, ok := o.walkCoderRow(sub.Coder, skip, est)
+	if !ok {
+		return coderPick{}, o.noModelError(sub.Coder, skip, est)
 	}
 
-	p, rep := o.d.Registry.SelectByComplexityReport(in)
-	if !p.OK {
-		return registry.Pick{}, o.noModelError(in, p)
+	o.noteShortfall(ctx, "coder", sub.ID, cp.Pick, registry.SelectionReport{})
+
+	return cp, nil
+}
+
+// walkCoderRow is the unpinned coder pick both coder seats share: the first
+// usable coder-row entry at or after pos, else the channel default when it is
+// usable. ok is false when neither may run.
+func (o *run) walkCoderRow(pos int, skip map[string]bool, estTokens int) (coderPick, bool) {
+	reg := o.d.Registry
+
+	pick := func(model string, src registry.PickSource) registry.Pick {
+		return registry.Pick{
+			ModelSpec: registry.ModelSpec{Model: model, ContextWindow: reg.ContextWindow(model)},
+			Role:      registry.RoleCoder,
+			Source:    src,
+			OK:        true,
+		}
 	}
 
-	o.noteShortfall(ctx, "coder", sub.ID, p, rep)
+	if model, idx, ok := reg.Walk(registry.RoleCoder, pos, skip, estTokens); ok {
+		return coderPick{Pick: pick(model, registry.SourceRow), rowIdx: idx}, true
+	}
 
-	return p, nil
+	if def := reg.Default(); def != "" && reg.DefaultUsable(skip) {
+		return coderPick{Pick: pick(def, registry.SourceDefault), rowIdx: notARowEntry}, true
+	}
+
+	return coderPick{}, false
+}
+
+// coderSourceLabel names where a coder came from, for the card log. A row entry
+// is numbered from 1, as the UI numbers it.
+func (o *run) coderSourceLabel(p coderPick) string {
+	switch {
+	case p.Source == registry.SourcePinned:
+		return "pinned"
+	case p.rowIdx == notARowEntry:
+		return "channel default"
+	default:
+		return fmt.Sprintf("coder row entry %d of %d", p.rowIdx+1, len(o.d.Registry.Row(registry.RoleCoder)))
+	}
+}
+
+// coderEffort is the Claude Code effort of a coder-role run (the subtask
+// coder and every fix seat): the coder row's, whichever model runs (an entry,
+// the pin or the channel default); "" for the executor's own.
+func (o *run) coderEffort() string {
+	return o.d.Registry.RowEffort(registry.RoleCoder)
 }
 
 // subtaskBody returns the description text for a subtask: the planner's
@@ -892,7 +957,7 @@ func (o *run) salvageSoloCapped(ctx context.Context, sc *solverCtx, sub subtaskR
 		modelEvidence := vres.Status != verifySkipped && !exhausted
 
 		if modelEvidence {
-			o.raiseSubtaskBoth(ctx, sub, "the turn cap was reached and the verify then failed")
+			o.raiseSubtaskBoth(ctx, sub, sc.coderRan, "the turn cap was reached and the verify then failed")
 		} else {
 			o.logEnvironmentalCapBudget(ctx, sub)
 		}
@@ -941,15 +1006,18 @@ func (o *run) logSoloCapPark(ctx context.Context, subID, reason string) {
 // version, and it exists because a later analysis has to pair a correction with
 // the outcome that caused it and the outcome that followed - both of which live
 // in other runs' rows in the same per-card transcript. The resulting MODEL is
-// deliberately absent: it is not knowable here. The corrected bar is read by the
-// NEXT run, whose model_selected line names the model it bought.
+// deliberately absent: it is not knowable here. The corrected sizing and coder
+// position are read by the NEXT run, whose model_selected line names the model
+// it ran.
 //
 // Like model_selected, no arm claims this kind in the log bridge, so it reaches
 // the durable transcript and never an operator's live card stream.
 const sizingEscalationKind = "sizing_escalation"
 
-// resizeSubtask applies the axis's raise to the subtask's persisted sizing,
-// writes the result back, and says on the card log which axis moved and why.
+// resizeSubtask applies the axis's raise to the subtask's persisted sizing and,
+// for a quality failure, moves its coder-row position past ran, the entry that
+// ran (coderMove); it writes the result back and says on the card log what
+// moved and why.
 //
 // ONE fetch and ONE write, whatever the raise does, so evidence that arrives
 // together lands together: a composed raise that was split into two calls could leave
@@ -958,22 +1026,24 @@ const sizingEscalationKind = "sizing_escalation"
 // It reads the subtask's LIVE card body rather than the possibly-empty
 // in-memory ref (a resume-loaded ref legitimately has no body), mirroring
 // recordCheckpointOnSubtask, and it mutates the parsed key map rather than
-// rebuilding it, so keys this package does not understand round-trip.
+// rebuilding it, so keys this package does not understand round-trip. The new
+// position comes from ran and never falls behind the live key, which is
+// rewritten clamped when it is past the row's end.
 //
 // Best-effort throughout: the run is ending either way, and a stale marker only
 // means the next attempt repeats this one. But a resize that could not move -
-// an axis already at its ceiling - is LOGGED rather than skipped silently.
-// There is no in-run retry on this path, so that line is the whole signal an
-// operator gets that automatic correction is exhausted, and silence there reads
-// exactly like a write that failed.
+// every axis already at its ceiling and the next attempt on the entry that ran
+// - is LOGGED rather than skipped silently. There is no in-run retry on this path, so that line is
+// the whole signal an operator gets that automatic correction is exhausted, and
+// silence there reads exactly like a write that failed.
 //
-// Does not mutate sub.Sizing: this run is ending, and the marker is read back
-// only on the NEXT run.
+// Does not mutate sub: this run is ending, and the marker is read back only on
+// the NEXT run.
 //
 // The axis carries both the transform and the words for it, chosen together in
 // one literal per trigger, so a mismatch between them is one visible edit rather
 // than two files apart.
-func (o *run) resizeSubtask(ctx context.Context, sub subtaskRef, why string, axis resizeAxis) {
+func (o *run) resizeSubtask(ctx context.Context, sub subtaskRef, ran int, why string, axis resizeAxis) {
 	tc, err := o.d.Ops.GetTaskContext(ctx, sub.ID, false)
 	if err != nil {
 		slog.Warn("resize subtask: body fetch failed; skipping the correction",
@@ -983,81 +1053,170 @@ func (o *run) resizeSubtask(ctx context.Context, sub subtaskRef, why string, axi
 	}
 
 	kv, from := readMeta(tc.Description)
-
 	to := axis.raise(from)
-	if to == from {
-		o.d.logCard(ctx, "subtask %s: %s - the %s cannot be raised any further; re-triggering will repeat this attempt. %s",
-			sub.ID, why, axis.name, axis.advice)
+
+	toPos, positioned := 0, false
+	if axis.movesModel {
+		toPos, positioned = o.coderMove(ran, readPos(kv, coderPosKey))
+	}
+
+	// Two separate questions: whether the next attempt runs another entry than
+	// the one that ran (what the card log and the transcript report), and
+	// whether the marker needs a write (a stale or past-the-end key is
+	// rewritten as the computed position even when nothing moves).
+	coderMoves := positioned && toPos != ran
+	keyStale := positioned && kv[coderPosKey] != strconv.Itoa(toPos)
+
+	setSizing(kv, to)
+
+	if positioned {
+		kv[coderPosKey] = strconv.Itoa(toPos)
+	}
+
+	if to == from && !coderMoves {
+		if keyStale {
+			o.writeResize(ctx, sub, writeMeta(tc.Description, kv))
+		}
+
+		o.d.logCard(ctx, "subtask %s: %s - the %s cannot be raised any further%s; re-triggering will repeat this attempt. %s",
+			sub.ID, why, axis.name, o.coderStuckClause(axis, ran), o.resizeAdvice(axis))
 
 		return
 	}
 
-	if uerr := o.d.Ops.UpdateCardBody(ctx, sub.ID, writeMeta(tc.Description, setSizing(kv, to))); uerr != nil {
-		slog.Warn("resize subtask: body update failed",
-			"card_id", o.d.Cfg.CardID, "subtask_id", sub.ID, "error", uerr)
-
+	if (to != from || keyStale) && !o.writeResize(ctx, sub, writeMeta(tc.Description, kv)) {
 		return
 	}
 
-	// Only a pin that applies to the run's channel is named here: one that does
-	// not is warned about and falls through to the laddered selection, which
-	// DOES honour the raised bar. Naming it would contradict both the raise and
-	// the pin advisory on the same card log.
-	pin := ""
-	if resolvePin(o.d.Registry, o.tc.ModelCoder) {
-		pin = o.tc.ModelCoder
+	pos := coderPosMove{}
+	if coderMoves {
+		pos = coderPosMove{from: ran, to: toPos, moved: true}
 	}
 
-	o.emitSizingEscalation(sub, from, to, why)
+	o.emitSizingEscalation(sub, from, to, pos, why)
 	o.d.logCard(ctx, "subtask %s: %s - %s for the next attempt%s",
-		sub.ID, why, resizeSummary(from, to), pinClause(pin, from, to))
+		sub.ID, why, resizeSummary(from, to, pos), o.pinClause(axis))
+}
+
+// writeResize writes a resized subtask body, best-effort; false when the write
+// failed.
+func (o *run) writeResize(ctx context.Context, sub subtaskRef, body string) bool {
+	if err := o.d.Ops.UpdateCardBody(ctx, sub.ID, body); err != nil {
+		slog.Warn("resize subtask: body update failed",
+			"card_id", o.d.Cfg.CardID, "subtask_id", sub.ID, "error", err)
+
+		return false
+	}
+
+	return true
 }
 
 // resizeAxis pairs the transform one trigger applies with the words the card
 // log uses for it: the noun phrase that names the axis, and what a human can
-// still do about THAT axis once it is exhausted. Nothing here type-checks the
-// pairing - what the struct buys is co-location: all three are chosen together
-// in one literal per trigger, so a line naming the axis its trigger did not
-// move is one visible edit rather than two functions apart. Each trigger's
-// pairing is pinned by its own test case, and a fourth trigger needs one too.
+// still do about THAT axis once it is exhausted. movesModel marks a quality
+// trigger, which also moves the coder-row position; advice then holds one %s
+// for the coder lever (resizeAdvice). Nothing here type-checks the pairing -
+// what the struct buys is co-location: all of it is chosen together in one
+// literal per trigger, so a line naming the axis its trigger did not move is
+// one visible edit rather than two functions apart.
 type resizeAxis struct {
-	name   string
-	advice string
-	raise  func(sizing) sizing
+	name       string
+	advice     string
+	raise      func(sizing) sizing
+	movesModel bool
 }
 
-// resizeSummary names exactly the axes that moved, in the words the card log
-// uses for them.
-func resizeSummary(from, to sizing) string {
+// coderMove is the coder-row position a quality failure leaves a subtask at:
+// one past ran, the entry that ran, never behind saved, the stored position (a
+// position never moves back within its subtask), clamped into the row. ok is
+// false when the position is not the coder's to keep: a coder pin applies, the
+// row has fewer than two entries, or the coder that ran was no row entry.
+func (o *run) coderMove(ran, saved int) (int, bool) {
+	n := len(o.d.Registry.Row(registry.RoleCoder))
+	if ran == notARowEntry || n < 2 || resolvePin(o.d.Registry, o.tc.ModelCoder) {
+		return 0, false
+	}
+
+	return registry.ClampPos(max(ran+1, saved), n), true
+}
+
+// coderPosMove is a landed coder-row move, from the entry that ran to the
+// position the next attempt walks from; the zero value is no move.
+type coderPosMove struct {
+	from, to int
+	moved    bool
+}
+
+// coderStuckClause says, on the ceiling line of a quality trigger, why the coder
+// cannot move either; empty for a volume trigger, which never moves it.
+func (o *run) coderStuckClause(axis resizeAxis, ran int) string {
 	switch {
-	case from.Bar != to.Bar && from.Budget != to.Budget:
-		return fmt.Sprintf("model bar %s -> %s and turn budget %s -> %s",
-			from.Bar, to.Bar, budgetLabel(from.Budget), budgetLabel(to.Budget))
-	case from.Bar != to.Bar:
-		return fmt.Sprintf("model bar %s -> %s", from.Bar, to.Bar)
+	case !axis.movesModel:
+		return ""
+	case resolvePin(o.d.Registry, o.tc.ModelCoder):
+		return fmt.Sprintf(" and the coder is pinned to %s", o.tc.ModelCoder)
+	case ran == notARowEntry:
+		return " and the coder that ran is the channel default, not a coder row entry"
 	default:
-		return fmt.Sprintf("turn budget %s -> %s", budgetLabel(from.Budget), budgetLabel(to.Budget))
+		return " and the coder row has no entry after the one that ran"
 	}
 }
 
-// pinClause warns that a bar raise under a coder pin cannot change the pick:
-// the selector returns an operator pin whatever bar it is asked for, so the
-// correction is recorded but inert until the pin is lifted. Empty when no bar
-// moved, or when there is no pin the selector would actually honour - the
-// caller resolves that before calling, because a pin that does not apply falls
-// through to the laddered selection, which the raise does reach.
-func pinClause(pin string, from, to sizing) string {
-	if pin == "" || from.Bar == to.Bar {
+// resizeAdvice is the axis's advice with the coder lever filled in for a
+// quality trigger: the pin when one applies, else the coder row.
+func (o *run) resizeAdvice(axis resizeAxis) string {
+	if !axis.movesModel {
+		return axis.advice
+	}
+
+	lever := "add a stronger model to the coder row"
+	if resolvePin(o.d.Registry, o.tc.ModelCoder) {
+		lever = "change the coder pin"
+	}
+
+	return fmt.Sprintf(axis.advice, lever)
+}
+
+// resizeSummary names exactly what moved, in the words the card log uses for
+// it. A coder-row entry is numbered from 1, as the UI numbers it.
+func resizeSummary(from, to sizing, pos coderPosMove) string {
+	var parts []string
+
+	if pos.moved {
+		parts = append(parts, fmt.Sprintf("coder row entry %d -> %d", pos.from+1, pos.to+1))
+	}
+
+	if from.Bar != to.Bar {
+		parts = append(parts, fmt.Sprintf("bar %s -> %s", from.Bar, to.Bar))
+	}
+
+	if from.Budget != to.Budget {
+		parts = append(parts, fmt.Sprintf("turn budget %s -> %s", budgetLabel(from.Budget), budgetLabel(to.Budget)))
+	}
+
+	if len(parts) <= 2 {
+		return strings.Join(parts, " and ")
+	}
+
+	return strings.Join(parts[:len(parts)-1], ", ") + " and " + parts[len(parts)-1]
+}
+
+// pinClause says, on a landed quality correction, that a coder pin keeps the
+// coder: a pin that applies beats the row, so the position does not move until
+// the pin is lifted. Only a pin that applies to the run's channel is named: one
+// that does not falls through to the row, which the move does reach.
+func (o *run) pinClause(axis resizeAxis) string {
+	if !axis.movesModel || !resolvePin(o.d.Registry, o.tc.ModelCoder) {
 		return ""
 	}
 
-	return fmt.Sprintf(" (the coder model is pinned to %s, so the bar raise will not change the pick)", pin)
+	return fmt.Sprintf(" (the coder is pinned to %s, so the coder row position does not move)", o.tc.ModelCoder)
 }
 
 // emitSizingEscalation records one landed correction on the run transcript. A
 // nil emitter is a no-op, which is how the orchestrator is wired in tests that
 // do not read the transcript.
-func (o *run) emitSizingEscalation(sub subtaskRef, from, to sizing, why string) {
+func (o *run) emitSizingEscalation(sub subtaskRef, from, to sizing, pos coderPosMove, why string) {
 	if o.d.Emit == nil {
 		return
 	}
@@ -1065,13 +1224,15 @@ func (o *run) emitSizingEscalation(sub subtaskRef, from, to sizing, why string) 
 	axis := "both"
 
 	switch {
+	case from == to:
+		axis = "coder"
 	case from.Bar == to.Bar:
 		axis = "budget"
 	case from.Budget == to.Budget:
 		axis = "bar"
 	}
 
-	o.d.Emit.Emit(events.Kind(sizingEscalationKind), map[string]any{
+	data := map[string]any{
 		"subtask":     sub.ID,
 		"axis":        axis,
 		"from_bar":    string(from.Bar),
@@ -1079,14 +1240,21 @@ func (o *run) emitSizingEscalation(sub subtaskRef, from, to sizing, why string) 
 		"from_budget": from.Budget,
 		"to_budget":   to.Budget,
 		"why":         why,
-	})
+	}
+
+	if pos.moved {
+		data["from_coder"] = pos.from
+		data["to_coder"] = pos.to
+	}
+
+	o.d.Emit.Emit(events.Kind(sizingEscalationKind), data)
 }
 
 // raiseSubtaskBudget records volume evidence: the work did not fit in the turns
 // it had. It says nothing about whether the model was capable of doing it, so
-// the bar is untouched.
+// neither the bar nor the coder moves.
 func (o *run) raiseSubtaskBudget(ctx context.Context, sub subtaskRef, why string) {
-	o.resizeSubtask(ctx, sub, why, resizeAxis{
+	o.resizeSubtask(ctx, sub, notARowEntry, why, resizeAxis{
 		name: "turn budget",
 		// The ladder scales the operator's configured base, so lifting the base
 		// lifts every rung - the ceiling included.
@@ -1128,15 +1296,15 @@ func (o *run) logEnvironmentalCapBudget(ctx context.Context, sub subtaskRef) {
 }
 
 // raiseSubtaskBar records quality evidence: what the model produced was wrong.
-// The turn budget is untouched - a model that finished and was wrong did not
-// run out of room.
-func (o *run) raiseSubtaskBar(ctx context.Context, sub subtaskRef, why string) {
-	o.resizeSubtask(ctx, sub, why, resizeAxis{
-		name: "model bar",
-		// The top rung has no stronger tier above it, so the remaining lever is an
-		// explicit coder pin - the one selection path that ignores the ladder.
-		advice: "Split the subtask or pin a coder model for it.",
-		raise:  sizing.raiseBar,
+// The coder moves one entry down the coder row from ran, and the bar rises
+// (it sizes the verify fix and gates mob checkpoints). The turn budget is
+// untouched - a model that finished and was wrong did not run out of room.
+func (o *run) raiseSubtaskBar(ctx context.Context, sub subtaskRef, ran int, why string) {
+	o.resizeSubtask(ctx, sub, ran, why, resizeAxis{
+		name:       "bar",
+		advice:     "Split the subtask or %s.",
+		raise:      sizing.raiseBar,
+		movesModel: true,
 	})
 }
 
@@ -1145,32 +1313,34 @@ func (o *run) raiseSubtaskBar(ctx context.Context, sub subtaskRef, why string) {
 // project's own verify. Both triggers for it are that shape - a cap that parked
 // the run and a window spent by a coder that still reached its terminal call -
 // because the grace turn makes the second arrive with no error at all.
-func (o *run) raiseSubtaskBoth(ctx context.Context, sub subtaskRef, why string) {
-	o.resizeSubtask(ctx, sub, why, resizeAxis{
-		name:   "turn budget and model bar",
-		advice: "Split the subtask, raise the configured turn cap, or pin a coder model for it.",
-		raise:  func(s sizing) sizing { return s.raiseBudget().raiseBar() },
+func (o *run) raiseSubtaskBoth(ctx context.Context, sub subtaskRef, ran int, why string) {
+	o.resizeSubtask(ctx, sub, ran, why, resizeAxis{
+		name:       "turn budget and bar",
+		advice:     "Split the subtask, raise the configured turn cap, or %s.",
+		raise:      func(s sizing) sizing { return s.raiseBudget().raiseBar() },
+		movesModel: true,
 	})
 }
 
 // applyPrecommitVerifyEvidence raises the subtask's sizing after a still-red
-// gate: a genuine failure is quality evidence (bar); a failure by a coder that
-// also spent its whole window is volume evidence too (bar and budget). An
+// gate: a genuine failure is quality evidence (bar and coder); a failure by a
+// coder that also spent its whole window is volume evidence too (budget). An
 // environmental failure raises nothing; executeClaimedWith logs it as
-// environmental instead. The raised marker is read by the next run.
-func (o *run) applyPrecommitVerifyEvidence(ctx context.Context, sub subtaskRef, environmental, exhausted bool) {
+// environmental instead. ran is the coder-row entry that ran. The raised marker
+// is read by the next run.
+func (o *run) applyPrecommitVerifyEvidence(ctx context.Context, sub subtaskRef, ran int, environmental, exhausted bool) {
 	if environmental {
 		return
 	}
 
 	if exhausted {
-		o.raiseSubtaskBoth(ctx, sub,
+		o.raiseSubtaskBoth(ctx, sub, ran,
 			"the coder spent its whole turn budget and the pre-commit verify still failed after a fix pass")
 
 		return
 	}
 
-	o.raiseSubtaskBar(ctx, sub, "the pre-commit verify still failed after a fix pass")
+	o.raiseSubtaskBar(ctx, sub, ran, "the pre-commit verify still failed after a fix pass")
 }
 
 // sanitizeTitle builds the fallback commit message from a subtask title when the

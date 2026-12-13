@@ -12,11 +12,13 @@ import (
 	"github.com/mhersson/contextmatrix-agent/internal/registry"
 )
 
-// sizing is a subtask's two independent axes. Bar is how capable the model must
-// be (registry.Tier, a cross-repo wire word), corrected one rung at a time and
-// only on quality evidence. Budget is a step index into turnBudgetLadder - a
-// factor of the operator's base cap, so a persisted step survives a base change
-// - corrected only on turn-cap evidence. Volume never buys a stronger model.
+// sizing is a subtask's two independent axes. Bar is how hard the work is
+// (registry.Tier, a cross-repo wire word): it seeds turn budgets, gates mob
+// checkpoints and picks the tier seats' model; the subtask coder walks the
+// coder row instead. It is corrected one rung at a time and only on quality
+// evidence. Budget is a step index into turnBudgetLadder - a factor
+// of the operator's base cap, so a persisted step survives a base change -
+// corrected only on turn-cap evidence. Volume never buys a stronger model.
 type sizing struct {
 	Bar    registry.Tier
 	Budget int
@@ -208,6 +210,22 @@ func setSizing(kv metaKV, s sizing) metaKV {
 	kv["budget"] = strconv.Itoa(s.Budget)
 
 	return kv
+}
+
+// coderPosKey is the subtask marker key holding the subtask's coder-row
+// position. Only a non-negative integer is ever written: CM's body renderer
+// hides a marker only while every value matches [a-z0-9_]+.
+const coderPosKey = "coder"
+
+// readPos reads a row position off a marker. Total: a missing key, garbage or a
+// negative value reads as 0, the row's first entry.
+func readPos(kv metaKV, key string) int {
+	n, err := strconv.Atoi(kv[key])
+	if err != nil || n < 0 {
+		return 0
+	}
+
+	return n
 }
 
 // metaRe matches the marker line. The value class is deliberately permissive so

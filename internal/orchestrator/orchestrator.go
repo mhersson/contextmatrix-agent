@@ -639,6 +639,7 @@ func newRun(ctx context.Context, d Deps, tc cmclient.TaskContext) *run {
 		tools:      d.WriteTools,
 		workspace:  d.Cfg.Workspace,
 		coderModel: o.resolveCoderModel,
+		coderRan:   notARowEntry,
 	}
 
 	grounding := Grounding(ctx, d.Cfg.Workspace)

@@ -541,7 +541,7 @@ func TestResolveFixModelRequestsTheRightTier(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			o := fixTierRun(t)
 
-			got, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: tt.fixTier, Authoritative: tt.authoritative})
+			got, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: tt.fixTier, Authoritative: tt.authoritative}, 0)
 			require.NoError(t, err)
 
 			assert.Equal(t, fixTierCoder, got.Pick.Model,
@@ -554,7 +554,7 @@ func TestResolveFixModelRequestsTheRightTier(t *testing.T) {
 				"the met tier is measured from the prior, never copied from the request")
 			assert.Equal(t, tt.wantAtBar, got.Pick.AtBar())
 
-			again, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: tt.fixTier, Authoritative: tt.authoritative})
+			again, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: tt.fixTier, Authoritative: tt.authoritative}, 0)
 			require.NoError(t, err)
 			assert.Equal(t, got, again, "resolving the same round twice is stable")
 		})
@@ -571,10 +571,10 @@ func TestResolveFixModelRequestsTheRightTier(t *testing.T) {
 func TestAuthoritativeFixGateLivesInAtBarNotInTheModel(t *testing.T) {
 	o := fixTierRun(t)
 
-	nonAuth, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"})
+	nonAuth, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"}, 0)
 	require.NoError(t, err)
 
-	auth, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple", Authoritative: true})
+	auth, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple", Authoritative: true}, 0)
 	require.NoError(t, err)
 
 	assert.Equal(t, nonAuth.Pick.Model, auth.Pick.Model, "the catalog offers the authoritative pass nothing stronger")
@@ -2442,7 +2442,7 @@ func TestResolveFixModelUnresolvablePinEmitsAdvisory(t *testing.T) {
 	}
 	o := newReviewRun(d, tc, 0)
 
-	_, _ = o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"})
+	_, _ = o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"}, 0)
 
 	require.Len(t, ops.logs, 1, "unresolvable coder pin must produce exactly one advisory")
 	assert.Contains(t, ops.logs[0], "pinned/missing")
@@ -2459,7 +2459,7 @@ func TestResolveFixModelResolvablePinNoAdvisory(t *testing.T) {
 	}
 	o := newReviewRun(d, tc, 0)
 
-	_, _ = o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"})
+	_, _ = o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"}, 0)
 
 	assert.Empty(t, ops.logs, "resolvable coder pin must produce no advisory")
 }
@@ -2476,12 +2476,12 @@ func TestResolveFixModelUnresolvablePinDeduplicates(t *testing.T) {
 	o := newReviewRun(d, tc, 0)
 
 	// First call warns.
-	_, _ = o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"})
+	_, _ = o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"}, 0)
 
 	require.Len(t, ops.logs, 1)
 
 	// Second call with the same pin must NOT produce another entry (once-per-run).
-	_, _ = o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"})
+	_, _ = o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"}, 0)
 
 	require.Len(t, ops.logs, 1, "resolvedFixModel must deduplicate with the coderPinWarned guard")
 }
@@ -4796,7 +4796,7 @@ func TestRefusalSentinelsDifferByPhase(t *testing.T) {
 		d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reg)
 		o := newReviewRun(d, cmclient.TaskContext{}, 0)
 
-		_, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: "moderate"})
+		_, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: "moderate"}, 0)
 
 		var rp *ReviewParkedError
 
@@ -4824,14 +4824,14 @@ func TestFixEscalationThatBuysNothingIsRecorded(t *testing.T) {
 	d := reviewTestDeps(t, ops, &fakeGit{}, client, reg)
 	o := newReviewRun(d, cmclient.TaskContext{}, 0)
 
-	plain, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: "moderate"})
+	plain, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: "moderate"}, 0)
 	require.NoError(t, err)
 	require.True(t, plain.Pick.AtBar())
 
 	o.fixBarSteps = 1
 	o.fixFailReason = "landed no commit"
 
-	climbed, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: "moderate"})
+	climbed, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: "moderate"}, 0)
 	require.NoError(t, err)
 
 	assert.Equal(t, plain.Pick.Model, climbed.Pick.Model, "the climb reached the same model")
@@ -5396,12 +5396,12 @@ func TestCleanupPassTakesThePlainPick(t *testing.T) {
 	o.lastFixModel = "acme/failed"
 	o.markFixFailed("produced no change")
 
-	ordinary, err := o.resolveFixModel(context.Background(), fixRequest{Round: 2})
+	ordinary, err := o.resolveFixModel(context.Background(), fixRequest{Round: 2}, 0)
 	require.NoError(t, err)
 	assert.Equal(t, "bravo/dear", ordinary.Pick.Model,
 		"an escalating round prefers a vendor that has not failed this card")
 
-	cleanup, err := o.resolveFixModel(context.Background(), fixRequest{Round: 3, NoEscalate: true})
+	cleanup, err := o.resolveFixModel(context.Background(), fixRequest{Round: 3, NoEscalate: true}, 0)
 	require.NoError(t, err)
 	assert.Equal(t, "acme/cheap", cleanup.Pick.Model,
 		"the cleanup pass declined the escalation, so it declines its vendor preference too")
