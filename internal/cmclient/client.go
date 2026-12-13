@@ -482,7 +482,7 @@ const CostBasisSubscription = protocol.CostBasisSubscription
 // the card's updated server-priced cumulative cost (token_usage
 // .estimated_cost_usd from the response card), 0 when the response carries
 // none. The budget ledger syncs on this total so the per-card ceiling enforces
-// even when the gateway reports no per-call cost.
+// on CM's price when the gateway reports no per-call cost.
 func (c *Client) ReportUsage(ctx context.Context, cardID string, u UsageReport) (float64, error) {
 	args := map[string]any{
 		"card_id":           cardID,
