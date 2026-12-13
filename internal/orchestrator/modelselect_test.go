@@ -28,12 +28,10 @@ import (
 // the wire contract a transcript consumer parses, so the tags are the thing
 // under test, not incidental.
 type modelSelection struct {
-	Phase         string `json:"phase"`
-	Subtask       string `json:"subtask"`
-	Model         string `json:"model"`
-	Source        string `json:"source"`
-	TierRequested string `json:"tier_requested"`
-	MetTier       string `json:"met_tier"`
+	Phase   string `json:"phase"`
+	Subtask string `json:"subtask"`
+	Model   string `json:"model"`
+	Source  string `json:"source"`
 }
 
 // modelSelections decodes every model_selected event from a JSON-lines
@@ -180,8 +178,6 @@ func TestPinnedCoderReportsPinSource(t *testing.T) {
 	require.Len(t, sels, 1)
 	assert.Equal(t, "pinned/model", sels[0].Model)
 	assert.Equal(t, "pinned", sels[0].Source)
-	assert.Equal(t, "simple", sels[0].TierRequested)
-	assert.Empty(t, sels[0].MetTier, "a synthesized pin carries no measured prior, so it clears no bar")
 }
 
 // TestFallbackEqualToThePinIsNotReportedAsAPin is the guard against deriving

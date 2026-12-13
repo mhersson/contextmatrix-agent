@@ -73,39 +73,24 @@ func TestPickSourceString(t *testing.T) {
 		src  PickSource
 		want string
 	}{
-		{SourceAuto, "auto"},
-		{SourceFavorite, "favorite"},
 		{SourcePinned, "pinned"},
 		{SourceDefault, "capable-default"},
 		{SourceRow, "row"},
 	}
 
+	sources := make([]string, 0, len(tests))
+
 	for _, tt := range tests {
 		t.Run(tt.want, func(t *testing.T) {
 			assert.Equal(t, tt.want, tt.src.String())
 		})
-	}
-}
 
-func TestPickAtBarAndBelowBar(t *testing.T) {
-	tests := []struct {
-		name     string
-		pick     Pick
-		atBar    bool
-		belowBar bool
-	}{
-		{"met the requested tier", Pick{RequestedTier: TierComplex, MetTier: TierComplex, OK: true}, true, false},
-		{"met a lower tier", Pick{RequestedTier: TierComplex, MetTier: TierModerate, OK: true}, false, true},
-		{"no prior", Pick{RequestedTier: TierComplex, OK: true}, false, true},
-		{"no selection", Pick{RequestedTier: TierComplex, MetTier: TierComplex}, false, false},
+		sources = append(sources, tt.want)
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.atBar, tt.pick.AtBar())
-			assert.Equal(t, tt.belowBar, tt.pick.BelowBar())
-		})
-	}
+	var zero PickSource
+
+	assert.NotContains(t, sources, zero.String(), "a Pick that never set Source must not read as a real source")
 }
 
 func TestDistinctModels(t *testing.T) {

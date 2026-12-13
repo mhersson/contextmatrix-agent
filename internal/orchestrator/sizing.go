@@ -18,15 +18,14 @@ import (
 // corrected one rung at a time and only on quality
 // evidence. Budget is a step index into turnBudgetLadder - a factor
 // of the operator's base cap, so a persisted step survives a base change -
-// corrected only on turn-cap evidence. Volume never buys a stronger model.
+// corrected only on turn-cap evidence.
 type sizing struct {
 	Bar    registry.Tier
 	Budget int
 }
 
-// defaultBar is the conservative fallback for an absent or unrecognised bar:
-// under-selecting a model for real work costs more than slightly over-paying.
-// It is what tierFromString returns for anything it does not recognise.
+// defaultBar is the fallback for an absent or unrecognised bar, and what
+// tierFromString returns for anything it does not recognise.
 const defaultBar = registry.TierModerate
 
 // turnBudgetLadder scales a coder run's turn budget above the configured base.
@@ -56,8 +55,7 @@ const wideSubtaskFiles = 7
 
 // seedSubtaskSizing sizes a fresh subtask from the planner's tier word plus
 // the volume the subtask itself declares in its Files: list. The tier word
-// only ever answers risk; breadth arrives on the budget axis alone, so a wide
-// subtask can never buy a more expensive model.
+// only ever answers risk; breadth arrives on the budget axis alone.
 func seedSubtaskSizing(plannerTier, description string) sizing {
 	s := seedSizing(plannerTier)
 

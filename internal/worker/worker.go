@@ -154,8 +154,6 @@ type RunSpec struct {
 	// gates_copilot_thread_replies; on unless set to exactly "false".
 	GatesCopilotThreadReplies bool
 
-	MaxCapability bool // CM_MAX_CAPABILITY; no pick reads it
-
 	POC bool // CM_POC ("true"); the card's project is a proof of concept
 
 	// ReviewAttemptsCap is the number of review rounds before the card parks in

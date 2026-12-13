@@ -143,10 +143,8 @@ func (r *Registry) Seats(role Role, n int, avoid, skip map[string]bool, estToken
 
 		seats = append(seats, Pick{
 			ModelSpec: ModelSpec{Model: m, ContextWindow: r.ContextWindow(m)},
-			Role:      role,
 			Source:    SourceRow,
 			Duplicate: seated[m],
-			OK:        true,
 		})
 
 		seated[m] = true

@@ -31,24 +31,21 @@ const (
 	TierCritical = selection.TierCritical
 )
 
-// PickSource says how a pick was reached. It is orthogonal to AtBar, which
-// says what the pick is worth: a SourceDefault pick may clear the requested
-// bar and a SourceAuto pick may not.
+// PickSource says where a pick's model came from. The zero value is no source:
+// every construction sets one, and a Pick that does not reads as "unknown" on
+// the transcript, never as a real source.
 type PickSource uint8
 
 const (
-	SourceAuto     PickSource = iota // best-value pick from a rung's pool
-	SourceFavorite                   // an eligible operator favorite at the rung
-	SourcePinned                     // an operator pin
-	SourceDefault                    // the channel default
-	SourceRow                        // an entry of the role's model row
+	_             PickSource = iota
+	SourcePinned             // an operator pin
+	SourceDefault            // the channel default
+	SourceRow                // an entry of the role's model row
 )
 
 // String is the transcript's source value, which transcript consumers parse.
 func (s PickSource) String() string {
 	switch s {
-	case SourceFavorite:
-		return "favorite"
 	case SourcePinned:
 		return "pinned"
 	case SourceDefault:
@@ -56,7 +53,7 @@ func (s PickSource) String() string {
 	case SourceRow:
 		return "row"
 	default:
-		return "auto"
+		return "unknown"
 	}
 }
 
@@ -66,33 +63,15 @@ type ModelSpec struct {
 	ContextWindow int // 0 if unknown
 }
 
-// Pick is one selection outcome. The chosen model alone cannot tell an at-bar
-// pick from a degraded fallback, so Pick carries that provenance explicitly.
+// Pick is one seat's model and where it came from. The model name alone cannot
+// tell a pin from a row entry or the channel default when they share a slug,
+// so Pick carries its source.
 type Pick struct {
 	ModelSpec
 
-	Role          Role
-	RequestedTier Tier
-	// MetTier is the strictest configured tier at or below RequestedTier
-	// whose bar this model's prior clears; "" when it has no prior or clears
-	// no configured bar.
-	MetTier      Tier
-	RequestedBar float64
-	Prior        float64
-	HasPrior     bool // separates "prior is 0" from "no prior"
-	Source       PickSource
-	Duplicate    bool    // panel seat repeating an earlier seat's model
-	OK           bool    // false only when even the capable default is barred
-	LowestBar    float64 // the bottom of the configured ladder that was walked
+	Source    PickSource
+	Duplicate bool // panel seat repeating an earlier seat's model
 }
-
-// AtBar reports that the pick clears the bar that was asked for; callers
-// using a tier as a gate rather than a preference branch on it.
-func (p Pick) AtBar() bool { return p.OK && p.MetTier == p.RequestedTier }
-
-// BelowBar is the reportable shortfall: a real selection that did not meet
-// the requested bar.
-func (p Pick) BelowBar() bool { return p.OK && p.MetTier != p.RequestedTier }
 
 // DistinctModels counts the distinct models across picks; a panel whose
 // seats collapse onto one model is not a panel.

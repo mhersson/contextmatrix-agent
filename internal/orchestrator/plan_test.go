@@ -1119,8 +1119,6 @@ func TestResolveOrchestratorModel(t *testing.T) {
 
 			assert.Equal(t, tt.wantModel, got.Model)
 			assert.Equal(t, tt.wantSource, got.Source)
-			assert.Equal(t, registry.RoleOrchestrator, got.Role)
-			assert.True(t, got.OK)
 			assert.Equal(t, tt.reg.ContextWindow(tt.wantModel), got.ContextWindow, "the window comes from the model list")
 			assert.Equal(t, tt.wantReports, reports)
 		})

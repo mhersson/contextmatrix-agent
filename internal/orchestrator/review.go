@@ -1549,7 +1549,7 @@ func (o *run) reviewPanel(ctx context.Context, estTokens int) []registry.Pick {
 	size := len(o.panelLenses())
 
 	if resolvePin(o.d.Registry, o.tc.ModelReviewer) {
-		seat := offLadderPick(o.d.Registry, o.tc.ModelReviewer, registry.RoleReviewer, "", registry.SourcePinned)
+		seat := pinnedPick(o.d.Registry, o.tc.ModelReviewer)
 
 		panel := make([]registry.Pick, size)
 		for i := range panel {
@@ -1560,7 +1560,7 @@ func (o *run) reviewPanel(ctx context.Context, estTokens int) []registry.Pick {
 
 			// A pinned panel is still a per-seat selection, so the transcript
 			// carries a line per seat exactly as the selected panel does.
-			o.noteShortfall(ctx, "review panel", "", panel[i])
+			o.notePick("review panel", "", panel[i])
 		}
 
 		return panel
@@ -1576,7 +1576,7 @@ func (o *run) reviewPanel(ctx context.Context, estTokens int) []registry.Pick {
 	}
 
 	for _, seat := range panel {
-		o.noteShortfall(ctx, "review panel", "", seat)
+		o.notePick("review panel", "", seat)
 	}
 
 	return panel
@@ -1884,7 +1884,7 @@ func (o *run) runFixModel(ctx context.Context, prompt string, req fixRequest) (j
 			o.lastFixIdx = pick.rowIdx
 		}
 
-		o.noteShortfall(ctx, "fix coder", "", pick.Pick)
+		o.notePick("fix coder", "", pick.Pick)
 
 		switch {
 		case o.fixBarSteps > 0:
@@ -2121,11 +2121,11 @@ func (o *run) saveFixPos(ctx context.Context) {
 // past it, and on the last entry it runs again.
 func (o *run) resolveFixModel(ctx context.Context, req fixRequest, estTokens int) (coderPick, error) {
 	if resolvePin(o.d.Registry, o.tc.ModelCoder) {
-		// A pinned model is returned even if it is in o.excluded: we never override
-		// an explicit operator pin with an auto-selected substitute. A pinned model
-		// that is harness-incapable therefore keeps being re-selected, exhausts the
-		// re-selection cap, and parks - the blacklist still records it.
-		p := offLadderPick(o.d.Registry, o.tc.ModelCoder, registry.RoleCoder, o.fixSizing(req).Bar, registry.SourcePinned)
+		// A pinned model is returned even if it is in o.excluded: an explicit
+		// operator pin is never swapped for a row entry or the channel default. A
+		// pinned model that is harness-incapable therefore keeps being re-selected,
+		// exhausts the re-selection cap, and parks - the blacklist still records it.
+		p := pinnedPick(o.d.Registry, o.tc.ModelCoder)
 
 		return coderPick{Pick: p, rowIdx: notARowEntry}, nil
 	}
@@ -2662,8 +2662,7 @@ func fixFiles(findings string) []string {
 }
 
 // tierFromString maps a planner card-tier string to a registry.Tier. An empty
-// or unrecognised value defaults to moderate (conservative: under-selecting a
-// reviewer is worse than slightly over-paying).
+// or unrecognised value defaults to moderate.
 func tierFromString(tier string) registry.Tier {
 	switch tier {
 	case "simple":

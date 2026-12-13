@@ -12,9 +12,9 @@ claiming the card, working the code in a target repository, and reporting
 progress back to the board over MCP.
 
 It is for operators who run [ContextMatrix](https://github.com/mhersson/contextmatrix)
-and want model-flexible, cost-optimized autonomous execution: any
-OpenAI-compatible model per role - operator-ordered model rows for the
-orchestrator, coder and reviewer roles - rather than a hard-coded vendor.
+and want model-flexible autonomous execution: operator-ordered model rows for
+the orchestrator, coder and reviewer roles, run on any OpenAI-compatible
+endpoint or on Claude Code, rather than a hard-coded vendor.
 
 ## How it fits ContextMatrix
 

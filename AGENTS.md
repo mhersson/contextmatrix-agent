@@ -343,5 +343,5 @@ concise description. For example:
 ```
 feat(orchestrator): persist phase to card for crash-resume
 fix(executor): kill idle containers on the watchdog interval
-feat(registry): select cost-optimal model by complexity tier
+feat(registry): skip blacklisted entries in the row walk
 ```

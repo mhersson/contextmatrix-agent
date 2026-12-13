@@ -2216,8 +2216,6 @@ func TestBuildLaunchSpec_ReplayReasoningEnv(t *testing.T) {
 	}
 }
 
-// ---- MaxCapability env threading -------------------------------------------
-
 func TestBuildLaunchSpec_ReviewAttemptsCapEnv(t *testing.T) {
 	// The configured cap must reach the container as CMX_REVIEW_ATTEMPTS_CAP -
 	// this forwarding hop is the only path from serve.yaml to the review loop.
@@ -2249,46 +2247,6 @@ func TestBuildLaunchSpec_ReviewAttemptsCapEnv(t *testing.T) {
 			assert.NotContains(t, e, "CMX_REVIEW_ATTEMPTS_CAP")
 		}
 	})
-}
-
-func TestBuildLaunchSpec_MaxCapabilityEnvEmitted(t *testing.T) {
-	// A TriggerPayload with MaxCapability=true must produce CM_MAX_CAPABILITY=true
-	// in the container env.
-	s := NewServer(Config{
-		APIKey:    "k",
-		Executor:  &fakeExecutor{},
-		Tracker:   executor.NewTracker(1),
-		LaunchEnv: LaunchEnv{BaseImage: "img", MCPURL: "http://mcp"},
-	})
-
-	spec := s.buildLaunchSpec(protocol.TriggerPayload{
-		CardID:        "C1",
-		Project:       "p",
-		MaxCapability: true,
-	}, "corr", "")
-
-	assert.Contains(t, spec.Env, "CM_MAX_CAPABILITY=true")
-}
-
-func TestBuildLaunchSpec_MaxCapabilityEnvAbsentWhenFalse(t *testing.T) {
-	// When MaxCapability is false (default), no CM_MAX_CAPABILITY= env var
-	// should appear - the worker defaults to false.
-	s := NewServer(Config{
-		APIKey:    "k",
-		Executor:  &fakeExecutor{},
-		Tracker:   executor.NewTracker(1),
-		LaunchEnv: LaunchEnv{BaseImage: "img", MCPURL: "http://mcp"},
-	})
-
-	spec := s.buildLaunchSpec(protocol.TriggerPayload{
-		CardID:  "C1",
-		Project: "p",
-		// MaxCapability defaults to false
-	}, "corr", "")
-
-	for _, e := range spec.Env {
-		assert.NotContains(t, e, "CM_MAX_CAPABILITY=")
-	}
 }
 
 // TestBuildLaunchSpec_POCEnv pins the POC relay: the payload flag becomes

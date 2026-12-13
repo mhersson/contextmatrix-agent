@@ -2789,7 +2789,7 @@ func TestPOCReviewRoundRunsOneReviewer(t *testing.T) {
 	require.NoError(t, runReview(context.Background(), o))
 	assert.Equal(t, 2, modelCallCount(client), "one generic reviewer and one synthesis; tasks=%v", client.tasks)
 
-	for key := range o.shortfallWarned {
+	for key := range o.noted {
 		assert.False(t, strings.HasPrefix(key, "panel-collapsed/"), "a one-seat panel is not a collapsed panel: %s", key)
 	}
 }
@@ -5038,36 +5038,14 @@ func TestReviewPinnedPanelRendersRepeatedSeats(t *testing.T) {
 	require.Len(t, panel, reviewPanelSize)
 	assert.Equal(t, 1, registry.DistinctModels(panel), "a pin fills every seat with the one model")
 
+	for i, seat := range panel {
+		assert.Equal(t, 131072, seat.ContextWindow, "seat %d carries the pinned model's window from the model list", i)
+	}
+
 	summary := panelSummary(panel)
 	assert.Equal(t, reviewPanelSize-1, strings.Count(summary, "repeat"),
 		"every seat after the first repeats the pin; summary=%s", summary)
 	assert.Contains(t, summary, "pinned", "and the summary says the panel came from an operator pin")
-}
-
-// TestPinnedFixModelReportsNoFabricatedShortfall pins that a selection the
-// operator made by hand never produces an advisory about a bar it was never
-// measured against. The pins this package synthesizes carry no prior, so a
-// shortfall line for one would state a number nothing measured.
-func TestPinnedFixModelReportsNoFabricatedShortfall(t *testing.T) {
-	ops := &fakeOps{}
-	client := &planLLM{responses: []llm.Response{stopResp("Applied the fix.", 0.01)}}
-	d := reviewTestDeps(t, ops, &fakeGit{}, client, reviewerRegistry())
-	o := newReviewRun(d, cmclient.TaskContext{ModelCoder: "pinned/model"}, 0)
-	o.fixBarSteps = 1
-	o.fixFailReason = "landed no commit"
-
-	_, err := o.runFixModel(context.Background(), "fix it", fixRequest{Round: 2, FixTier: "moderate"})
-	require.NoError(t, err)
-	assert.Equal(t, []string{"pinned/model"}, client.models)
-
-	for _, l := range ops.logs {
-		assert.NotContains(t, l, "prior 0.00",
-			"a pin this package synthesizes carries no measured prior, so no line may state one; logs=%v", ops.logs)
-		assert.NotContains(t, l, "does not clear",
-			"nothing measured this model against a bar, so no line may say it missed one; logs=%v", ops.logs)
-		assert.NotContains(t, l, "no model clears",
-			"a pinned model was chosen by hand, so no bar was searched; logs=%v", ops.logs)
-	}
 }
 
 // TestReviewParkedErrorNamesItsCause pins that the sentinel reports the reason

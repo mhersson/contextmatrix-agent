@@ -229,7 +229,7 @@ func buildEngineConfig(ctx context.Context, o *run, t mob.Topic, bearer string) 
 	}
 
 	for _, seat := range panel {
-		o.noteShortfall(ctx, "mob "+t.Kind, "", seat)
+		o.notePick("mob "+t.Kind, "", seat)
 	}
 
 	// The panel is always one seat per lens, so a discussion whose seats share

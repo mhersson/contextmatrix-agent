@@ -245,9 +245,7 @@ func TestSeatsCarryTheRowPick(t *testing.T) {
 	require.Len(t, seats, 1)
 	assert.Equal(t, Pick{
 		ModelSpec: ModelSpec{Model: "a/one", ContextWindow: 131072},
-		Role:      RoleReviewer,
 		Source:    SourceRow,
-		OK:        true,
 	}, seats[0])
 }
 

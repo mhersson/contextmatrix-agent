@@ -441,12 +441,9 @@ func (c *Client) Heartbeat(ctx context.Context, cardID string) error {
 // from the wire when unset. Without a cost, CM prices a metered report at a
 // known price when it has one and never prices a subscription report.
 //
-// Phase, Step, and DurationMS are observability-only telemetry and require a CM
-// deployment that accepts them: the go-sdk MCP tool schemas are
-// additionalProperties:false, so an older CM rejects any call carrying unknown
-// fields. CM therefore deploys before the agent; the failure mode is a warn in
-// the caller (spendAndReport), never fatal. Phase and Step are omitted when
-// empty; DurationMS is omitted when non-positive.
+// Phase, Step, and DurationMS are observability-only telemetry: Phase and Step
+// are omitted when empty, DurationMS when non-positive. A rejected report is a
+// warning in the caller (spendAndReport), never fatal.
 type UsageReport struct {
 	// CostBasis is "subscription" on a subscription run, whose ActualCostUSD is
 	// Claude Code's API-equivalent figure; "" means metered.
@@ -463,12 +460,10 @@ type UsageReport struct {
 	Phase               string // current FSM phase (plan, execute, review, ...)
 	Step                string // bounded call kind (main, gate, checkpoint, ...)
 	DurationMS          int64  // wall time of the harness step in milliseconds
-	// Source marks who produced the token counts. The orchestrator always
-	// sends "collector": counts come from gateway usage frames in endpoint
-	// mode and from the claude result in claude_code mode, never estimation.
-	// Requires a CM deployment whose report_usage schema has the
-	// source field (additionalProperties:false rejects it otherwise) - CM
-	// deploys first, same contract as Phase/Step/DurationMS.
+	// Source marks who produced the token counts, omitted when empty. The
+	// orchestrator always sends "collector": counts come from gateway usage
+	// frames in endpoint mode and from the claude result in claude_code mode,
+	// never estimation.
 	Source string
 }
 
@@ -862,7 +857,8 @@ func (c *Client) SubtaskStates(ctx context.Context, project, parentID string) ([
 	return states, nil
 }
 
-// BlacklistModel reports a harness-incapable model so CM never auto-selects it.
+// BlacklistModel adds a harness-incapable model to CM's blacklist, which later
+// endpoint runs skip in their row walks, seat fills and channel default.
 func (c *Client) BlacklistModel(ctx context.Context, cardID, model, reason string) error {
 	_, err := c.call(ctx, "report_incapable_model", map[string]any{
 		"model_slug":     model,

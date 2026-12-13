@@ -247,14 +247,10 @@ verify proposer pick writes one `slog` INFO line, `selector: pick`, with
 `card_id`, `phase`, `model` and `source` (as on the transcript, below):
 
 ```text
-selector: pick card_id=... phase="mob review" model=rev/beta \
-  requested_tier="" met_tier="" bar=0 prior=0 has_prior=false source=row
+selector: pick card_id=... phase="mob review" model=rev/beta source=row
 ```
 
-No seat is scored against a bar, so `met_tier`, `bar`, `prior` and `has_prior`
-are empty or zero, and `requested_tier` is set only on a coder pin, which
-carries the bar the seat is sized at. The orchestrator seats write no pick
-line.
+The orchestrator seats write no pick line.
 
 ## Picks on the transcript
 
@@ -266,21 +262,18 @@ pick under the phases `plan decision`, `review gate`,
 `pr_gates` (Copilot triage):
 
 ```json
-{"seq":48,"kind":"model_selected","time":"2026-02-14T10:00:00Z","data":{"phase":"integrate","subtask":"","model":"anthropic/claude-sonnet","source":"row","tier_requested":"","met_tier":""}}
+{"seq":48,"kind":"model_selected","time":"2026-02-14T10:00:00Z","data":{"phase":"integrate","subtask":"","model":"anthropic/claude-sonnet","source":"row"}}
 ```
 
 `source` is `row` when an orchestrator-row entry ran, `pinned` when a card pin
 that applies chose the model, and `capable-default` for the channel default
 (payload default or serve-config fallback - `PickSource` does not separate the
-two). `subtask` is empty for these card-level phases, and `tier_requested` and
-`met_tier` are empty because nothing scored the model against a bar. Emitting
-the event does not change which model is chosen or whether the pin note fires.
+two). `subtask` is empty for these card-level phases. Emitting the event does
+not change which model is chosen or whether the pin note fires.
 
 The subtask coder (phase `coder`, with its subtask), every fix coder (phase
 `fix coder`: the pre-commit verify fix and the card's fix rounds), every review
 panel seat (phase `review panel`), every mob discussion seat (phase
 `mob plan`, `mob review` or `mob checkpoint`), one event per seat, and the
 verify proposer (phase `verify propose`) record the same event. Their events
-carry `source` `row`, `pinned` or `capable-default` and an empty `met_tier`;
-`tier_requested` is empty except on a coder pin, which carries the bar the seat
-ran at.
+carry `source` `row`, `pinned` or `capable-default`.
