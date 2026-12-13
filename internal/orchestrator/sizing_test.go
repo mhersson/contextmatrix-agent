@@ -354,7 +354,7 @@ func TestFixSizingFloorRisesOnlyWhenTheRoundFailed(t *testing.T) {
 		o := &run{cardSizing: sizing{Bar: registry.TierModerate}}
 		o.pendingFixBar = registry.TierComplex
 
-		o.markFixFailed("left the verify red")
+		o.markFixFailed(t.Context(), "left the verify red")
 
 		assert.Equal(t, registry.TierComplex, o.lastFixBar)
 		assert.Equal(t, registry.TierCritical, o.fixSizing(fixRequest{Round: 2, FixTier: "simple"}).Bar)

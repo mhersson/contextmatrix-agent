@@ -401,10 +401,11 @@ type run struct {
 	fixCapReason   string
 	lastFixModel   string
 
-	// fixPos is the coder-row position every card-scoped fix seat walks from;
-	// a failed fix round moves it (markFixFailed). lastFixIdx is the coder-row
-	// entry the last card-scoped fix round ran, notARowEntry when that was the
-	// pin or the channel default.
+	// fixPos is the coder-row position every card-scoped fix seat walks from,
+	// the parent marker's fix key: newRun loads it, a failed fix round moves
+	// and saves it (markFixFailed), a re-plan resets it. lastFixIdx is the
+	// coder-row entry the last card-scoped fix round ran, notARowEntry when that
+	// was the pin or the channel default.
 	fixPos     int
 	lastFixIdx int
 
@@ -627,6 +628,7 @@ func newRun(ctx context.Context, d Deps, tc cmclient.TaskContext) *run {
 	kv, s := readMeta(tc.Description)
 	o.cardSizing = s
 	o.cardPlannerBar = kv["seed"]
+	o.fixPos = readPos(kv, fixPosKey)
 	// o.body keeps the marker: it is the persisted body, and dropping it here
 	// would delete the marker on the next recordSection push.
 	o.body = tc.Description

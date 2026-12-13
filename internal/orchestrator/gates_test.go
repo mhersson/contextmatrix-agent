@@ -3949,6 +3949,7 @@ func TestCopilotGate_NoChangeRaisesTheBarBeforeParking(t *testing.T) {
 
 	assert.Equal(t, 1, o.fixBarSteps, "the no-change round was charged once")
 	assert.Equal(t, 1, o.fixPos, "the charge moved the fix position")
+	assert.Equal(t, []string{"1"}, savedFixMoves("body", ops.bodiesFor("CARD-1")), "the move is saved on the parent")
 	assert.Zero(t, o.fixBudgetSteps, "a no-op round is not volume evidence")
 	require.Equal(t, 3, modelCallCount(client),
 		"one triage call plus exactly one extra fix round was bought, not a spin")
@@ -4225,6 +4226,7 @@ func TestCIGate_NoChangeRaisesTheBarBeforeParking(t *testing.T) {
 
 	assert.Equal(t, 1, o.fixBarSteps, "the no-change round was charged once")
 	assert.Equal(t, 1, o.fixPos, "the charge moved the fix position")
+	assert.Equal(t, []string{"1"}, savedFixMoves("body", ops.bodiesFor("CARD-1")), "the move is saved on the parent")
 	assert.Zero(t, o.fixBudgetSteps, "a no-op round is not volume evidence")
 	require.Equal(t, 2, modelCallCount(client), "exactly one extra round was bought, not a spin")
 	assert.Equal(t, []string{"fix/alpha", "fix/beta"}, client.models, "the retry runs the next coder-row entry")

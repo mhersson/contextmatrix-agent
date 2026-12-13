@@ -190,7 +190,8 @@ func windowExhausted(turns, maxTurns int) bool {
 // metaKV is one marker's raw key/value pairs, including keys this package does
 // not understand. Every writer must fetch, parse, mutate keys and re-serialise
 // the WHOLE map - never rebuild from a subset - so a later stage can add keys
-// without touching this code, and a turn cap cannot delete them.
+// without touching this code, and a turn cap cannot delete them. The one
+// exception is a fresh plan's marker (markerFor), which starts the card over.
 type metaKV map[string]string
 
 // markerFor is the marker a freshly sized card or subtask is created with: both
@@ -213,9 +214,13 @@ func setSizing(kv metaKV, s sizing) metaKV {
 }
 
 // coderPosKey is the subtask marker key holding the subtask's coder-row
-// position. Only a non-negative integer is ever written: CM's body renderer
-// hides a marker only while every value matches [a-z0-9_]+.
-const coderPosKey = "coder"
+// position, and fixPosKey the parent marker key holding the card's fix
+// position. Only a non-negative integer is ever written to either: CM's body
+// renderer hides a marker only while every value matches [a-z0-9_]+.
+const (
+	coderPosKey = "coder"
+	fixPosKey   = "fix"
+)
 
 // readPos reads a row position off a marker. Total: a missing key, garbage or a
 // negative value reads as 0, the row's first entry.

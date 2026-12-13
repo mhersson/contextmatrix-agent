@@ -2068,7 +2068,7 @@ func (o *run) gateNoChangeRetry(ctx context.Context, gate, label string, rounds 
 		return false
 	}
 
-	o.markFixFailed("produced no change")
+	o.markFixFailed(ctx, "produced no change")
 	o.gateNote(ctx, gate, fmt.Sprintf("pr_gates: %s fix round %d produced no change - retrying once",
 		label, rounds), map[string]any{"round": rounds})
 

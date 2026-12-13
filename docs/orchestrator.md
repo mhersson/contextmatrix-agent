@@ -34,7 +34,8 @@ that ends unfinished therefore records, once, the HEAD its run started from
 (a `start` key in its card's sizing marker); a resumed run completes it
 instead of parking when HEAD has moved past that start and the pre-commit
 verify passes. The same marker holds the subtask's coder-row position (a
-`coder` key, see [Coder row position](#coder-row-position)).
+`coder` key), and the parent card's marker holds the card's fix position (a
+`fix` key); see [Coder row position](#coder-row-position).
 
 The planner is told that every subtask commits only once the pre-commit verify
 passes, so it cuts subtasks that each leave the verify command green. In an
@@ -64,7 +65,7 @@ Each subtask's coder walks the coder row (see
 `coder` key in its sizing marker, the 0-based index of the entry to start from.
 A missing key, garbage or a negative value reads as the first entry, and a
 position past the end of a shortened row runs the row's last entry. A fresh
-plan, and so a re-plan, starts every subtask at the first entry. A resumed run
+plan, and so a re-plan, starts every subtask it creates at the first entry. A resumed run
 reads the key and writes nothing on load. The pre-commit verify fix and the mob
 checkpoint's revise pass walk from the same position. The card log names the
 entry that ran, numbered from 1 as ContextMatrix shows the row.
@@ -75,7 +76,8 @@ the model's work. The new position is one past the entry that ran, never
 behind the saved position (a position never moves back within its subtask),
 clamped to the row's last entry; it lands in the same body write that raises
 the subtask's `bar`, which still sizes the verify fix's turns and gates mob
-checkpoints. A saved position past the end of the row is rewritten clamped.
+checkpoints. A quality failure that may move the position also rewrites a
+saved value past the end of the row, clamped.
 Nothing else moves it: a turn cap with nothing committed or no
 verify to confirm the work, an environmental verify failure, an empty subtask,
 a HITL round, an incapable model (the walk skips it for the rest of the run
@@ -88,16 +90,22 @@ says so.
 
 The card's fix seats - the review fix (autonomous and HITL rounds), the
 authoritative pass's fix, the CI and Copilot gate fixes and the post-approval
-cleanup pass - share a second position, the card's fix position. It starts at
-the first entry and is held in memory for the run. Each card fix round walks
-the coder row from it, and the card log names the entry that ran. A failed fix
-round moves it once, when the failure is recorded, one past the entry that ran
-(after any incapable re-selection), never behind the current position, clamped
-to the row's last entry. A failed round is a committed fix whose next verify is
-red (it left the verify red, or regressed it and was discarded), a capped fix
-whose next verify is red, a review fix round that finished without landing a
-commit, and a gate fix round that produced no change and earns the gate's one
-retry, which then runs the next entry. The authoritative pass's gate judges the
+cleanup pass - share a second position, the card's fix position: the `fix`
+key in the parent card's sizing marker, read at the start of every run. A
+missing key, garbage or a negative value reads as the first entry, a position
+past the end of a shortened row runs the row's last entry, and loading it
+writes nothing. A re-plan starts it again at the first entry and writes the
+parent's marker without it. Each card fix round walks the coder row from it,
+and the card log names the entry that ran. A failed fix round moves it once,
+when the failure is recorded, one past the entry that ran (after any incapable
+re-selection), never behind the current position, clamped to the row's last
+entry, and saves it on the parent's marker; such a round also rewrites a
+saved value past the end of the row, clamped. A rerun reads it and does not move it again. A
+failed round is a committed fix whose next verify is red (it left the verify
+red, or regressed it and was discarded), a capped fix whose next verify is red,
+a review fix round that finished without landing a commit, and a gate fix round
+that produced no change and earns the gate's one retry, which then runs the
+next entry. The authoritative pass's gate judges the
 fix of the round before the cliff as the loop's gate would, and charges a red
 verify before its own fix is selected (it discards nothing there, and charges
 nothing when a coder pin applies). Nothing else moves it: a turn cap with a green or skipped verify behind it, a gate fix that

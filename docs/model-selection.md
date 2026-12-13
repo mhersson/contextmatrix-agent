@@ -137,8 +137,9 @@ one-entry row, a pin or the channel default), the run parks instead (the
 exhausted-fixers review park, also `no_model`); the cleanup pass is exempt and
 runs anyway.
 
-Every card fix seat shares the one fix position. A failed fix round moves it
-one past the entry that ran; a pin, a row of fewer than two entries, the
+Every card fix seat shares the one fix position, the parent card's `fix`
+marker key, which a re-plan resets. A failed fix round moves it one past the
+entry that ran; a pin, a row of fewer than two entries, the
 channel default, a turn cap with a green or skipped verify behind it, a gate
 fix that pushed while CI stayed red, a HITL round and an incapable model move
 nothing. The authoritative pass's fix runs the current position (a red verify

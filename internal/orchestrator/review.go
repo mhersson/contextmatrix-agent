@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -483,7 +484,7 @@ func (o *run) reviewLoop(ctx context.Context, plan verifyPlan, consumed int) err
 				findings = o.lastPanelFindings
 			}
 
-			o.markFixFailed(reason)
+			o.markFixFailed(ctx, reason)
 		} else if cappedPending && vres.Status == verifyFailed {
 			// The round behind was truncated at its turn cap and still
 			// committed a red tree: a full budget spent and nothing to show
@@ -491,7 +492,7 @@ func (o *run) reviewLoop(ctx context.Context, plan verifyPlan, consumed int) err
 			// cap already charged, so the bar rises too. No regression
 			// discard on this path - the capped round's partial work stays,
 			// whatever the gate says about it.
-			o.markFixFailed("hit its turn cap with a failing verify")
+			o.markFixFailed(ctx, "hit its turn cap with a failing verify")
 		}
 
 		// Recorded before the fix below runs, so every exit from this iteration -
@@ -584,7 +585,7 @@ func (o *run) reviewLoop(ctx context.Context, plan verifyPlan, consumed int) err
 		fixRan = committed
 
 		if !committed {
-			o.markFixFailed("produced no change")
+			o.markFixFailed(ctx, "produced no change")
 		}
 	}
 
@@ -1043,13 +1044,13 @@ func (o *run) authoritativeReview(ctx context.Context, plan verifyPlan, round in
 		// fix round, charged before the fix below is selected so it runs the
 		// position past that fixer. Unlike the loop's gate, nothing is
 		// discarded here.
-		o.markFixFailed("left the verify red")
+		o.markFixFailed(ctx, "left the verify red")
 	case cappedPending && vres.Status == verifyFailed:
 		// The round behind was truncated at its turn cap and still committed a
 		// red tree: a full budget spent and nothing to show for it is quality
 		// evidence on top of the volume evidence the cap already charged, so
 		// it is charged as a failed round before the fix below is selected.
-		o.markFixFailed("hit its turn cap with a failing verify")
+		o.markFixFailed(ctx, "hit its turn cap with a failing verify")
 	}
 
 	if _, err := o.incrementReviewAttempt(ctx, findings); err != nil {
@@ -1127,7 +1128,7 @@ func (o *run) authoritativeReview(ctx context.Context, plan verifyPlan, round in
 
 		// Recorded exactly as the loop records it, so the run's account of which
 		// fixers failed does not depend on which gate caught them.
-		o.markFixFailed("regressed the verify")
+		o.markFixFailed(ctx, "regressed the verify")
 	}
 
 	o.lastFindings = parkFindings
@@ -2135,8 +2136,9 @@ func (o *run) commitFix(ctx context.Context, req fixRequest, args json.RawMessag
 // reason: runFix parks rather than run its model again, the next round's
 // budget is sized one bar rung up, and the card's fix position moves one past
 // the coder-row entry that ran when coderMove allows it (not for a pin, the
-// channel default, a row of fewer than two entries or the last entry).
-func (o *run) markFixFailed(reason string) {
+// channel default, a row of fewer than two entries or the last entry), and is
+// saved on the parent's marker.
+func (o *run) markFixFailed(ctx context.Context, reason string) {
 	if o.fixFailed == nil {
 		o.fixFailed = map[string]bool{}
 	}
@@ -2154,10 +2156,33 @@ func (o *run) markFixFailed(reason string) {
 
 	if pos, ok := o.coderMove(o.lastFixIdx, o.fixPos); ok {
 		o.fixPos = pos
+		o.saveFixPos(ctx)
 	}
 
 	o.fixBarSteps++
 	o.fixFailReason = reason
+}
+
+// saveFixPos writes the card's fix position onto the parent's marker when the
+// stored value differs. It goes through o.body, the run's only copy of the
+// parent body: a write built from a fresh fetch would be overwritten by the
+// next recordSection push, and would drop any section whose own push failed.
+// Best-effort, like recordSection.
+func (o *run) saveFixPos(ctx context.Context) {
+	kv, _ := readMeta(o.body)
+
+	v := strconv.Itoa(o.fixPos)
+	if kv[fixPosKey] == v {
+		return
+	}
+
+	kv[fixPosKey] = v
+	o.body = writeMeta(o.body, kv)
+
+	if err := o.d.Ops.UpdateCardBody(ctx, o.d.Cfg.CardID, o.body); err != nil {
+		slog.Warn("save card fix position failed",
+			"card_id", o.d.Cfg.CardID, "fix_position", o.fixPos, "error", err)
+	}
 }
 
 // sortedKeys lists a set's members in a stable order for log lines.

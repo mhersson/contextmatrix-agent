@@ -483,6 +483,25 @@ func fixRowRegistry(row ...string) *registry.Registry {
 		WithRow(registry.RoleCoder, modelRow(row...))
 }
 
+// savedFixMoves lists the parent marker's fix value after every body write
+// that changed it, starting from the body the run was built from.
+func savedFixMoves(initial string, bodies []string) []string {
+	kv, _ := readMeta(initial)
+	prev := kv[fixPosKey]
+
+	var out []string
+
+	for _, b := range bodies {
+		kv, _ := readMeta(b)
+		if kv[fixPosKey] != prev {
+			prev = kv[fixPosKey]
+			out = append(out, prev)
+		}
+	}
+
+	return out
+}
+
 // TestCardFixWalksTheCoderRowFromTheFixPosition drives resolveFixModel's card
 // branch: every card fix seat walks the coder row from the card's fix
 // position, skipping only hard exclusions, and the subtask scope keeps its own
@@ -5139,7 +5158,7 @@ func TestFixEscalationSurvivesApproval(t *testing.T) {
 	for _, reason := range []string{"produced no change", "left the verify red"} {
 		_, _, err := o.runFix(context.Background(), fixRequest{Findings: "- a.go: something", Round: 1})
 		require.NoError(t, err)
-		o.markFixFailed(reason)
+		o.markFixFailed(context.Background(), reason)
 	}
 
 	o.markFixCapped()
@@ -5181,7 +5200,7 @@ func TestEscalatedFixRoundKeepsThePreSplitTurnBudget(t *testing.T) {
 				cmclient.TaskContext{Title: "Card"}, 0)
 			o.cardSizing = sizing{Bar: tt.cardBar, Budget: seedBudgetStep(tt.cardBar)}
 			o.lastFixModel = "vendor/weak"
-			o.markFixFailed("produced no change")
+			o.markFixFailed(context.Background(), "produced no change")
 
 			got := o.fixSizing(fixRequest{Round: 2})
 			assert.Equal(t, tt.wantBar, got.Bar)
@@ -5218,7 +5237,7 @@ func TestCleanupPassNeitherEscalatesNorLowers(t *testing.T) {
 		cmclient.TaskContext{Title: "Card"}, 0)
 	o.cardSizing = sizing{Bar: registry.TierModerate, Budget: 1}
 	o.lastFixModel = "vendor/weak"
-	o.markFixFailed("produced no change")
+	o.markFixFailed(context.Background(), "produced no change")
 
 	cleanup := o.fixSizing(fixRequest{Round: 3, NoEscalate: true})
 	assert.Equal(t, registry.TierModerate, cleanup.Bar, "the cleanup pass runs at the un-escalated bar")
@@ -5240,7 +5259,7 @@ func TestCleanupPassRunsDespiteExhaustedFixers(t *testing.T) {
 		d := reviewTestDeps(t, ops, git, client, reviewerRegistry())
 		o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", ModelCoder: "pinned/model"}, 0)
 		o.lastFixModel = "pinned/model"
-		o.markFixFailed("produced no change")
+		o.markFixFailed(context.Background(), "produced no change")
 
 		return o
 	}
@@ -5300,8 +5319,11 @@ func TestCleanupPassRunsTheCurrentFixPosition(t *testing.T) {
 	// A failed round on coder/a moved the position to entry 1.
 	o.lastFixModel = "coder/a"
 	o.lastFixIdx = 0
-	o.markFixFailed("produced no change")
+	o.markFixFailed(context.Background(), "produced no change")
 	require.Equal(t, 1, o.fixPos)
+
+	saved := ops.bodyFor("CARD-1")
+	before := len(ops.bodiesFor("CARD-1"))
 
 	fixes := []fix{{File: "a.go", Issue: "bug", Suggestion: "patch", Severity: "minor"}}
 	require.NoError(t, o.cleanupPass(context.Background(), verifyPlan{},
@@ -5310,27 +5332,34 @@ func TestCleanupPassRunsTheCurrentFixPosition(t *testing.T) {
 	require.Len(t, client.models, 1, "the cleanup pass ran once; models=%v", client.models)
 	assert.Equal(t, "coder/b", client.models[0], "the cleanup pass runs the current fix position")
 	assert.Equal(t, 1, o.fixPos, "the cleanup pass never moves the position")
+	assert.Empty(t, savedFixMoves(saved, ops.bodiesFor("CARD-1")[before:]), "nor saves one")
 	assert.Equal(t, 1, o.fixBarSteps, "nor charges a failed round")
 }
 
 // TestFixPositionMovesOnlyOnAFailedRound drives one card fix round and its
-// charge: a failed round moves the fix position one past the coder-row entry
-// that ran, clamped to the last entry; a pin, the channel default, a one-entry
-// row and a budget-only cap move nothing.
+// charge on a run built from a parent body that may carry a saved position: a
+// failed round moves the fix position one past the coder-row entry that ran,
+// clamped to the last entry, and saves it on the parent's marker in one write
+// that keeps the other keys; a pin, the channel default, a one-entry row, the
+// last entry already and a budget-only cap move and write nothing.
 func TestFixPositionMovesOnlyOnAFailedRound(t *testing.T) {
 	tests := []struct {
-		name     string
-		row      []string
-		fixPos   int
-		pin      string
-		excluded map[string]bool
-		capped   bool
-		wantRan  string
-		wantPos  int
-		wantNext string
+		name      string
+		row       []string
+		stored    string // the parent marker's fix value; "" for none
+		pin       string
+		excluded  map[string]bool
+		capped    bool
+		wantRan   string
+		wantPos   int
+		wantNext  string
+		wantSaved string // the fix value the charge writes; "" for no write
 	}{
-		{name: "a failed round moves one past the entry that ran", row: []string{"coder/a", "coder/b", "coder/c"}, wantRan: "coder/a", wantPos: 1, wantNext: "coder/b"},
-		{name: "a failed round on the last entry stays there", row: []string{"coder/a", "coder/b"}, fixPos: 1, wantRan: "coder/b", wantPos: 1, wantNext: "coder/b"},
+		{name: "a failed round moves one past the entry that ran", row: []string{"coder/a", "coder/b", "coder/c"}, wantRan: "coder/a", wantPos: 1, wantNext: "coder/b", wantSaved: "1"},
+		{name: "a saved position runs its entry and moves on", row: []string{"coder/a", "coder/b", "coder/c"}, stored: "1", wantRan: "coder/b", wantPos: 2, wantNext: "coder/c", wantSaved: "2"},
+		{name: "a failed round on the last entry stays there", row: []string{"coder/a", "coder/b"}, stored: "1", wantRan: "coder/b", wantPos: 1, wantNext: "coder/b"},
+		{name: "a position past a shortened row runs the last entry and is saved clamped", row: []string{"coder/a", "coder/b"}, stored: "5", wantRan: "coder/b", wantPos: 1, wantNext: "coder/b", wantSaved: "1"},
+		{name: "a garbage position reads as the first entry", row: []string{"coder/a", "coder/b", "coder/c"}, stored: "x", wantRan: "coder/a", wantPos: 1, wantNext: "coder/b", wantSaved: "1"},
 		{name: "a one-entry row never moves", row: []string{"coder/a"}, wantRan: "coder/a", wantNext: "coder/a"},
 		{name: "a pinned coder never moves", row: []string{"coder/a", "coder/b"}, pin: "pinned/model", wantRan: "pinned/model", wantNext: "pinned/model"},
 		{
@@ -5342,10 +5371,15 @@ func TestFixPositionMovesOnlyOnAFailedRound(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			kv := metaKV{"bar": "complex", "budget": "1", "seed": "complex"}
+			if tt.stored != "" {
+				kv[fixPosKey] = tt.stored
+			}
+
+			ops := &fakeOps{}
 			client := &planLLM{responses: []llm.Response{stopResp("coder: fixed", 0.01)}}
-			d := reviewTestDeps(t, &fakeOps{}, &fakeGit{committed: true}, client, fixRowRegistry(tt.row...))
-			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", ModelCoder: tt.pin}, 0)
-			o.fixPos = tt.fixPos
+			d := reviewTestDeps(t, ops, &fakeGit{committed: true}, client, fixRowRegistry(tt.row...))
+			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", Description: writeMeta("body", kv), ModelCoder: tt.pin}, 0)
 
 			if tt.excluded != nil {
 				o.excluded = tt.excluded
@@ -5355,19 +5389,146 @@ func TestFixPositionMovesOnlyOnAFailedRound(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []string{tt.wantRan}, client.models)
 
+			before := countCalls(ops.recorded(), "UpdateCardBody:CARD-1")
+
 			if tt.capped {
 				o.markFixCapped()
 			} else {
-				o.markFixFailed("left the verify red")
+				o.markFixFailed(context.Background(), "left the verify red")
 			}
 
 			assert.Equal(t, tt.wantPos, o.fixPos)
+
+			writes := countCalls(ops.recorded(), "UpdateCardBody:CARD-1") - before
+			if tt.wantSaved == "" {
+				assert.Zero(t, writes, "nothing is saved")
+			} else {
+				require.Equal(t, 1, writes, "the move is saved in one write")
+
+				got, _ := readMeta(ops.bodyFor("CARD-1"))
+				kv[fixPosKey] = tt.wantSaved
+				assert.Equal(t, kv, got, "the write sets fix and keeps every other key")
+				assert.Equal(t, "body", stripMeta(ops.bodyFor("CARD-1")))
+			}
 
 			next, err := o.resolveFixModel(context.Background(), fixRequest{Round: 2}, 0)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantNext, next.Model)
 		})
 	}
+}
+
+// TestAFailedFixRoundSavesTheFixPositionOnTheParent: a review fix round that
+// lands nothing moves the card's fix position, and the move is saved on the
+// parent's marker in a write that changes nothing else. Every section the run
+// records after it keeps the saved position.
+func TestAFailedFixRoundSavesTheFixPositionOnTheParent(t *testing.T) {
+	ops := &fakeOps{}
+	client := &planLLM{responses: slices.Concat(panelRejects("bug"),
+		[]llm.Response{stopResp("coder: tried", 0.05)}, panelApproves())}
+	d := reviewTestDeps(t, ops, &fakeGit{committed: false}, client, fixRowRegistry("coder/a", "coder/b", "coder/c"))
+	initial := writeMeta("body\n\n## Plan\n\nthe plan", metaKV{"bar": "complex", "budget": "1", "seed": "complex"})
+	o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", Description: initial, State: "in_progress"}, 0)
+
+	require.NoError(t, runReview(context.Background(), o))
+	require.GreaterOrEqual(t, len(client.models), 5, "models=%v", client.models)
+	require.Equal(t, "coder/a", client.models[4])
+
+	bodies := ops.bodiesFor("CARD-1")
+	assert.Equal(t, []string{"1"}, savedFixMoves(initial, bodies), "one failed round saves one move")
+
+	at := slices.IndexFunc(bodies, func(b string) bool {
+		kv, _ := readMeta(b)
+
+		return kv[fixPosKey] != ""
+	})
+	require.GreaterOrEqual(t, at, 0)
+
+	prev := initial
+	if at > 0 {
+		prev = bodies[at-1]
+	}
+
+	assert.Equal(t, stripMeta(prev), stripMeta(bodies[at]), "the save changes only the marker")
+
+	require.Greater(t, len(bodies), at+1, "the run records a section after the save")
+
+	final := bodies[len(bodies)-1]
+	assert.NotEqual(t, stripMeta(bodies[at]), stripMeta(final))
+
+	kv, _ := readMeta(final)
+	assert.Equal(t, metaKV{"bar": "complex", "budget": "1", "seed": "complex", fixPosKey: "1"}, kv)
+	assert.Equal(t, extractSection(initial, "Plan"), extractSection(final, "Plan"), "the other sections are kept")
+}
+
+// TestAResumedReviewRunsTheSavedFixPosition: a run resumed at review from the
+// parent body a failed fix round saved starts at that position - its first fix
+// round runs entry 1 - and loading it writes nothing. A rerun reads the
+// position and does not move it again.
+func TestAResumedReviewRunsTheSavedFixPosition(t *testing.T) {
+	row := []string{"coder/a", "coder/b", "coder/c"}
+
+	// The first run's fix lands nothing; its next round parks on CM's
+	// review_attempts ceiling.
+	capped := fmt.Errorf("increment review attempts: %w", cmclient.ErrReviewAttemptsCapped)
+	ops := &fakeOps{incrementErr: capped, incrementErrAfter: 1}
+	client := &planLLM{responses: slices.Concat(panelRejects("bug"),
+		[]llm.Response{stopResp("coder: tried", 0.05)}, panelRejects("still bug"))}
+	d := reviewTestDeps(t, ops, &fakeGit{committed: false}, client, fixRowRegistry(row...))
+	initial := writeMeta("body", metaKV{"bar": "moderate", "budget": "0", "seed": "moderate"})
+	o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", Description: initial, State: "in_progress"}, 0)
+
+	var parked *ReviewParkedError
+
+	require.ErrorAs(t, runReview(context.Background(), o), &parked)
+	require.Equal(t, "coder/a", client.models[4])
+
+	stored := ops.bodyFor("CARD-1")
+	require.Equal(t, []string{"1"}, savedFixMoves(initial, ops.bodiesFor("CARD-1")))
+
+	ops2 := &fakeOps{}
+	client2 := &planLLM{responses: slices.Concat(panelRejects("bug"),
+		[]llm.Response{stopResp("coder: fixed", 0.05)}, panelApproves())}
+	d2 := reviewTestDeps(t, ops2, &fakeGit{committed: true}, client2, fixRowRegistry(row...))
+	o2 := newReviewRun(d2, cmclient.TaskContext{Title: "Parent", Description: stored, State: "in_progress", Phase: "review"}, 0)
+
+	assert.Equal(t, 1, o2.fixPos, "the run loads the saved position")
+	assert.Zero(t, countCalls(ops2.recorded(), "UpdateCardBody:CARD-1"), "loading the position writes nothing")
+
+	require.NoError(t, runReview(context.Background(), o2))
+	require.GreaterOrEqual(t, len(client2.models), 5, "models=%v", client2.models)
+	assert.Equal(t, "coder/b", client2.models[4], "the first fix round runs the saved entry")
+	assert.Empty(t, savedFixMoves(stored, ops2.bodiesFor("CARD-1")), "a fix that landed moves nothing")
+
+	kv, _ := readMeta(ops2.bodyFor("CARD-1"))
+	assert.Equal(t, "1", kv[fixPosKey], "every write of the rerun keeps the saved position")
+}
+
+// TestAReplanClearsTheFixPosition: a re-plan starts the card's fix rounds at
+// the first coder-row entry again, in the run and on the parent's marker.
+func TestAReplanClearsTheFixPosition(t *testing.T) {
+	ops := &fakeOps{}
+	d := reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, fixRowRegistry("coder/a", "coder/b", "coder/c"))
+	stored := writeMeta("parent body", metaKV{"bar": "complex", "budget": "1", "seed": "complex", fixPosKey: "2"})
+	o := newRun(t.Context(), d, cmclient.TaskContext{Title: "Parent", Description: stored, Phase: "plan"})
+	require.Equal(t, 2, o.fixPos, "the run loads the saved position")
+
+	require.NoError(t, o.createSubtasks(context.Background(), plan{
+		CardTier: "moderate",
+		Subtasks: []planSubtask{{Title: "A", Description: "do a", Tier: "moderate"}},
+	}))
+
+	assert.Zero(t, o.fixPos)
+
+	kv, _ := readMeta(ops.bodyFor("CARD-1"))
+	assert.NotContains(t, kv, fixPosKey, "the re-planned parent marker carries no fix position")
+
+	pick, err := o.resolveFixModel(context.Background(), fixRequest{Round: 1}, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "coder/a", pick.Model, "the next fix round runs the first entry")
+
+	resumed := newRun(t.Context(), d, cmclient.TaskContext{Title: "Parent", Description: ops.bodyFor("CARD-1"), Phase: "review"})
+	assert.Zero(t, resumed.fixPos, "a later run reads the cleared position")
 }
 
 // TestHITLFixRoundsNeverMoveTheFixPosition: in HITL mode the human decides, so
@@ -5425,6 +5586,7 @@ func TestHITLFixRoundsNeverMoveTheFixPosition(t *testing.T) {
 
 	assert.Equal(t, []string{"coder/alpha", "coder/alpha"}, fixers, "both HITL fix rounds run the first entry")
 	assert.Zero(t, o.fixPos)
+	assert.Empty(t, savedFixMoves("body", ops.bodiesFor("CARD-1")), "nothing is saved on the parent")
 	assert.Zero(t, o.fixBarSteps, "no HITL round is charged as a failed fix")
 }
 
@@ -6151,7 +6313,7 @@ func TestFixRoundReportsTheCorrectionItActuallyMade(t *testing.T) {
 		{
 			name: "escalated then capped",
 			mark: func(o *run) {
-				o.markFixFailed("produced no change")
+				o.markFixFailed(context.Background(), "produced no change")
 				o.markFixCapped()
 			},
 			wantCapReason:  "hit its turn cap",
