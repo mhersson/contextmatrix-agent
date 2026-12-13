@@ -233,10 +233,10 @@ func TestExecutePinnedIncapableModelExhaustsTheCap(t *testing.T) {
 }
 
 // reviewFixRegistry builds a registry whose reviewer pool (rev/judge) drives the
-// specialists and synthesis, and whose coder pool has two candidates (fix/alpha
-// best-value, fix/beta the fallback) so the FIX coder can re-select after one is
-// excluded. rev/judge has no coder prior, so it is never picked as a fix model;
-// the fix candidates have no reviewer prior, so they never join the panel.
+// specialists, and whose coder row is [fix/alpha, fix/beta], so a fix round
+// re-selected after fix/alpha is excluded, or run after a failed round, runs
+// fix/beta. The fix entries have no reviewer prior, so they never join the
+// panel.
 func reviewFixRegistry() *registry.Registry {
 	catalog := llm.Catalog{
 		{ID: "rev/judge", ContextLength: 200000, SupportedParameters: []string{"tools"}},
@@ -245,28 +245,28 @@ func reviewFixRegistry() *registry.Registry {
 		{ID: "capable/default", ContextLength: 200000, SupportedParameters: []string{"tools"}},
 	}
 
-	judge, alpha, beta := 0.92, 0.90, 0.80
+	judge := 0.92
 	priors := registry.Priors{
 		Models: map[string]registry.PriorEntry{
 			"rev/judge": {Reviewer: &judge},
-			"fix/alpha": {Coder: &alpha},
-			"fix/beta":  {Coder: &beta},
 		},
 	}
 
-	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "capable/default")
+	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "capable/default").
+		WithRow(registry.RoleCoder, modelRow("fix/alpha", "fix/beta"))
 }
 
 // TestReviewRecoversFromIncapableFixCoder pins that the review fix run shares the
-// same in-run recovery: round 1's verdict requests a fix, the first-selected fix
-// coder is harness-incapable, so the orchestrator blacklists it, re-selects a
-// different fix coder, re-runs the fix, and round 2 approves.
+// same in-run recovery: round 1's verdict requests a fix, the coder-row entry at
+// the fix position is harness-incapable, so the orchestrator blacklists it,
+// walks on to the next entry, re-runs the fix, and round 2 approves. The
+// incapable model moves no position.
 func TestReviewRecoversFromIncapableFixCoder(t *testing.T) {
 	ops := &fakeOps{}
 	git := &fakeGit{committed: true, lastCommitTarget: "abc123"}
 
-	// rev/judge (specialists + synthesis) and fix/beta (the recovered fix coder)
-	// are capable; fix/alpha (the first fix pick) is incapable. The capable-call
+	// rev/judge (specialists) and fix/beta (the recovered fix coder) are
+	// capable; fix/alpha (the first coder-row entry) is incapable. The capable-call
 	// script (incapable attempts don't consume it): round 1's three specialists +
 	// a not-approved verdict, the recovered fix coder's turn, then round 2's three
 	// specialists + an approved verdict.
@@ -308,6 +308,55 @@ func TestReviewRecoversFromIncapableFixCoder(t *testing.T) {
 	// re-ran it on a different model.
 	assert.True(t, modelsUsed(client, "fix/alpha"), "the incapable fix coder must be attempted first")
 	assert.True(t, modelsUsed(client, "fix/beta"), "the recovered fix coder fix/beta must run")
+	assert.Zero(t, o.fixPos, "an incapable model is excluded, never a reason to move the position")
+}
+
+// TestFailedFixAfterAnIncapableEntryMovesPastTheEntryThatRan: the first entry
+// is incapable, so round 1's fix runs the second; that round lands nothing, so
+// the position moves one past the entry that ran, and round 2's fix runs the
+// third entry rather than retrying the second.
+func TestFailedFixAfterAnIncapableEntryMovesPastTheEntryThatRan(t *testing.T) {
+	ops := &fakeOps{}
+	git := &fakeGit{committed: false}
+
+	reject := func(issue string) []llm.Response {
+		return []llm.Response{
+			stopResp("Correctness: "+issue, 0.01),
+			stopResp("Design: ok", 0.01),
+			stopResp("Security: ok", 0.01),
+			stopResp(`{"approved":false,"summary":"fix it","fixes":[{"file":"a.go","issue":"`+issue+`","suggestion":"patch"}]}`, 0.02),
+		}
+	}
+
+	client := &modelAwareLLM{
+		incapable: map[string]bool{"coder/a": true},
+		responses: slices.Concat(
+			reject("bug"), []llm.Response{stopResp("coder: tried", 0.05)},
+			reject("still bug"), []llm.Response{stopResp("coder: tried again", 0.05)},
+			[]llm.Response{
+				stopResp("Correctness: ok", 0.01),
+				stopResp("Design: ok", 0.01),
+				stopResp("Security: ok", 0.01),
+				stopResp(`{"approved":true,"summary":"clean","fixes":[]}`, 0.02),
+			}),
+	}
+
+	d := reviewTestDeps(t, ops, git, client, fixRowRegistry("coder/a", "coder/b", "coder/c"))
+	o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", Description: "body", State: "in_progress"}, 0)
+
+	require.NoError(t, runReview(context.Background(), o))
+
+	var fixers []string
+
+	for _, m := range client.recordedModels() {
+		if strings.HasPrefix(m, "coder/") && (len(fixers) == 0 || fixers[len(fixers)-1] != m) {
+			fixers = append(fixers, m)
+		}
+	}
+
+	assert.Equal(t, []string{"coder/a", "coder/b", "coder/c"}, fixers,
+		"the incapable entry is walked past, and the failed round moves one past the entry that ran")
+	assert.Equal(t, 2, o.fixPos)
 }
 
 // TestReviewRecoversFromIncapableReviewModels pins the review's in-run recovery

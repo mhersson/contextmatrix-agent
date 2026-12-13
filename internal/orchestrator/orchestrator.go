@@ -388,17 +388,25 @@ type run struct {
 	// forever.
 	reselects int
 
-	// fixFailed is the set of fix models whose round failed this run; later picks
-	// exclude them. fixBarSteps (quality) and fixBudgetSteps (volume) are monotone
-	// for the whole run because runFix is shared with pr_gates; a call site opts
-	// out per call via fixRequest.NoEscalate. fixFailReason and fixCapReason are
-	// the card-log wording for the last failure of each kind; lastFixModel ran last.
+	// fixFailed is the set of fix models whose round failed this run; runFix
+	// parks rather than run one of them again. fixBarSteps (quality) and
+	// fixBudgetSteps (volume) are monotone for the whole run because runFix is
+	// shared with pr_gates; a call site opts out per call via
+	// fixRequest.NoEscalate. fixFailReason and fixCapReason are the card-log
+	// wording for the last failure of each kind; lastFixModel ran last.
 	fixFailed      map[string]bool
 	fixBarSteps    int
 	fixBudgetSteps int
 	fixFailReason  string
 	fixCapReason   string
 	lastFixModel   string
+
+	// fixPos is the coder-row position every card-scoped fix seat walks from;
+	// a failed fix round moves it (markFixFailed). lastFixIdx is the coder-row
+	// entry the last card-scoped fix round ran, notARowEntry when that was the
+	// pin or the channel default.
+	fixPos     int
+	lastFixIdx int
 
 	// lastFixBar is the highest bar a fix round that then failed its gate ran
 	// at; fixSizing never sizes an escalating round below it.
@@ -615,6 +623,7 @@ func newRun(ctx context.Context, d Deps, tc cmclient.TaskContext) *run {
 
 	o.coderModels = map[string]bool{}
 	o.excluded = map[string]bool{}
+	o.lastFixIdx = notARowEntry
 	kv, s := readMeta(tc.Description)
 	o.cardSizing = s
 	o.cardPlannerBar = kv["seed"]

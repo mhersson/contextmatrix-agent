@@ -3393,20 +3393,59 @@ func TestCoderSeatsRunAtTheCoderRowsEffort(t *testing.T) {
 	}
 }
 
+// TestCardFixRoundsRunAtTheCoderRowsEffort: a card fix round on Claude Code
+// carries the coder row's effort whichever model it runs: the entry at the fix
+// position, the pin or the channel default.
+func TestCardFixRoundsRunAtTheCoderRowsEffort(t *testing.T) {
+	tests := []struct {
+		name     string
+		pin      string
+		excluded map[string]bool
+		want     string
+	}{
+		{name: "the entry at the fix position", want: "opus"},
+		{name: "the pin", pin: "fable", want: "fable"},
+		{name: "the channel default", excluded: map[string]bool{"sonnet": true, "opus": true}, want: "haiku"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg, faults := registry.FromSelection(&protocol.SelectionContext{
+				Rows: &protocol.ModelRows{Coder: protocol.ModelRow{Models: []string{"sonnet", "opus"}, Effort: "max"}},
+			}, "haiku", false, true)
+			require.Empty(t, faults)
+
+			rec := &recordingExec{}
+			d := reviewTestDeps(t, &fakeOps{}, &fakeGit{committed: true}, &planLLM{}, reg)
+			d.Executor = rec
+			d.Cfg.ClaudeCode = true
+			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", ModelCoder: tt.pin}, 0)
+			o.fixPos = 1
+
+			if tt.excluded != nil {
+				o.excluded = tt.excluded
+			}
+
+			_, _, err := o.runFix(context.Background(), fixRequest{Findings: "- a.go: something", Round: 1})
+			require.NoError(t, err)
+
+			require.Len(t, rec.runs, 1)
+			assert.Equal(t, tt.want, rec.runs[0].Config.Model)
+			assert.Equal(t, "max", rec.runs[0].Effort)
+		})
+	}
+}
+
 // TestVerifyFixWalksTheCoderRow drives resolveFixModel's subtask branch
 // directly: it walks the coder row from the request's position for the fix
 // prompt's window, and refuses with the no-fix-model review park when neither
-// an entry nor the channel default may run. The catalog scores tier/pick high
-// enough for the tier selector to pick it at any tier, so a round that fell
-// through to the card branch would return it.
+// an entry nor the channel default may run.
 func TestVerifyFixWalksTheCoderRow(t *testing.T) {
 	cat := llm.Catalog{
 		{ID: "small/window", ContextLength: 8000, SupportedParameters: []string{"tools"}},
 		{ID: "big/window", ContextLength: 400000, SupportedParameters: []string{"tools"}},
-		{ID: "tier/pick", ContextLength: 400000, SupportedParameters: []string{"tools"}},
 		{ID: "default/model", ContextLength: 400000, SupportedParameters: []string{"tools"}},
 	}
-	priors := registry.Priors{Models: map[string]registry.PriorEntry{"tier/pick": coderPrior(0.99)}}
 
 	tests := []struct {
 		name      string
@@ -3429,10 +3468,13 @@ func TestVerifyFixWalksTheCoderRow(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			d := execTestDeps(&fakeOps{}, &fakeGit{}, &planLLM{})
-			d.Registry = registry.NewRegistryFromParts(cat, priors, nil, nil, "default/model").
+			d.Registry = registry.NewRegistryFromParts(cat, registry.Priors{}, nil, nil, "default/model").
 				WithRow(registry.RoleCoder, modelRow(tt.row...))
 			o := newExecRun(d, nil, 0)
 			o.excluded = tt.excluded
+			// The card's fix position differs from the request's, so a subtask
+			// round that read it would run another entry.
+			o.fixPos = 1 - tt.pos
 
 			fp, err := o.resolveFixModel(context.Background(),
 				fixRequest{Subtask: "SUB-1", FixTier: "moderate", Position: tt.pos}, tt.estTokens)
@@ -3448,7 +3490,7 @@ func TestVerifyFixWalksTheCoderRow(t *testing.T) {
 			}
 
 			require.NoError(t, err)
-			assert.Equal(t, tt.want, fp.Pick.Model)
+			assert.Equal(t, tt.want, fp.Model)
 		})
 	}
 }

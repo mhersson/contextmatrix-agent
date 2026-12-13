@@ -307,22 +307,23 @@ func TestPinnedReviewPanelReachesTheTranscript(t *testing.T) {
 	}
 }
 
-// TestFixCoderSelectionReachesTheTranscript covers the fix round, whose tier is
-// the synthesizer's rather than the card's.
+// TestFixCoderSelectionReachesTheTranscript covers a card fix round: the
+// transcript names the coder-row entry at the card's fix position, with source
+// row, and asks for no tier.
 func TestFixCoderSelectionReachesTheTranscript(t *testing.T) {
 	var transcript bytes.Buffer
 
-	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{committed: true}, &planLLM{}, reviewerRegistry())
+	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{committed: true}, &planLLM{}, coderRowRegistry("coder/a", "coder/b"))
 	d.Emit = events.NewEmitter(nil, &transcript)
 	o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "review"}, 0)
+	o.fixPos = 1
 
 	_, _, err := o.runFixModel(context.Background(), "fix prompt", fixRequest{Round: 1, FixTier: "complex"})
 	require.NoError(t, err)
 
 	sels := selectionsForPhase(modelSelections(t, &transcript), "fix coder")
 	require.Len(t, sels, 1)
-	assert.Equal(t, "complex", sels[0].TierRequested)
-	assert.NotEmpty(t, sels[0].Model)
+	assert.Equal(t, modelSelection{Phase: "fix coder", Model: "coder/b", Source: "row"}, sels[0])
 }
 
 // TestSynthesisRowSelectionReachesTheTranscript covers an orchestrator seat's

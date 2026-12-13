@@ -86,6 +86,30 @@ the coder spent its turn window. When a failure moves nothing - every axis it
 raises at its ceiling and the next attempt on the entry that ran - the card log
 says so.
 
+The card's fix seats - the review fix (autonomous and HITL rounds), the
+authoritative pass's fix, the CI and Copilot gate fixes and the post-approval
+cleanup pass - share a second position, the card's fix position. It starts at
+the first entry and is held in memory for the run. Each card fix round walks
+the coder row from it, and the card log names the entry that ran. A failed fix
+round moves it once, when the failure is recorded, one past the entry that ran
+(after any incapable re-selection), never behind the current position, clamped
+to the row's last entry. A failed round is a committed fix whose next verify is
+red (it left the verify red, or regressed it and was discarded), a capped fix
+whose next verify is red, a review fix round that finished without landing a
+commit, and a gate fix round that produced no change and earns the gate's one
+retry, which then runs the next entry. The authoritative pass's gate judges the
+fix of the round before the cliff as the loop's gate would, and charges a red
+verify before its own fix is selected (it discards nothing there, and charges
+nothing when a coder pin applies). Nothing else moves it: a turn cap with a green or skipped verify behind it, a gate fix that
+pushed while CI stayed red, a HITL round, an incapable model, a row of fewer
+than two entries, a channel default that ran, or a `model_coder` pin that
+applies. The authoritative pass's fix runs the current position, and only its
+turn budget is sized one tier above the card's (at least complex); the cleanup
+pass reads the position and never moves it. When the round after a failed one
+would run a fixer that already failed in this run - the last entry, a one-entry
+row, a pin or the channel default - the review or gate parks instead; the
+cleanup pass is exempt and runs anyway.
+
 ## Git workflow
 
 The worker commits incrementally (one commit per subtask) and pushes after
@@ -333,9 +357,10 @@ adopts the approval only when the current branch HEAD equals the recorded SHA
 and the resolved verify gate still passes - a red or erroring verify refuses
 adoption, so an approval never bypasses a red gate. Adoption skips the
 specialist panel and synthesis, runs the recorded surviving fixes as the usual
-non-escalating cleanup pass (skipped when the list is empty or nit-only, or on
-a POC review, and gated by the same verify-or-discard of the fixup as a live
-approval), logs `adopted recorded approval` on the card, then clears the record
+non-escalating cleanup pass, which runs the card's fix position and never moves
+it (skipped when the list is empty or nit-only, or on a POC review, and gated
+by the same verify-or-discard of the fixup as a live approval), logs
+`adopted recorded approval` on the card, then clears the record
 before the FSM proceeds to the next phase. Any mismatch - no record, a different
 HEAD, a red verify, a POC review's approval on a run that reviews at the full
 bar - falls through to the normal review loop unchanged, and only approvals are

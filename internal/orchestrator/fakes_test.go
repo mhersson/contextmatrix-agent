@@ -1025,11 +1025,6 @@ func modelRow(models ...string) protocol.ModelRow {
 	return protocol.ModelRow{Models: models}
 }
 
-// coderPrior builds a PriorEntry with only the coder role scored.
-func coderPrior(v float64) registry.PriorEntry {
-	return registry.PriorEntry{Coder: &v}
-}
-
 // isolateVerify pins a run's verify plan to a resolved skip and marks the
 // model-proposal tier spent, so ensureVerify is a cheap no-op in tests that do
 // not exercise the gate: a re-resolve finds nothing and never fires a proposal

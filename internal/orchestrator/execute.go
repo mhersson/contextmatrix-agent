@@ -1126,9 +1126,10 @@ type resizeAxis struct {
 	movesModel bool
 }
 
-// coderMove is the coder-row position a quality failure leaves a subtask at:
-// one past ran, the entry that ran, never behind saved, the stored position (a
-// position never moves back within its subtask), clamped into the row. ok is
+// coderMove is the coder-row position a failure leaves a position at (a
+// subtask's after a quality failure, the card's fix position after a failed
+// fix round): one past ran, the entry that ran, never behind saved, the
+// current position (a position never moves back), clamped into the row. ok is
 // false when the position is not the coder's to keep: a coder pin applies, the
 // row has fewer than two entries, or the coder that ran was no row entry.
 func (o *run) coderMove(ran, saved int) (int, bool) {

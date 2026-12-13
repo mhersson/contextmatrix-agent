@@ -269,12 +269,13 @@ func TestSeedSubtaskSizing(t *testing.T) {
 	}
 }
 
-// An escalated fix round exists to reach a STRONGER model than the round that
-// failed. The synthesizer names a fix_tier per round, so a later verdict can
-// name a weaker one than the failed round actually ran at; without a floor the
-// escalation then climbs from that weaker base and hands the harder problem a
-// weaker fixer. The floor applies only where the correction does: the base
-// round and the no-escalate cleanup pass keep the per-round tier as-is.
+// A round after a failed fix round is sized at least one bar rung above the
+// bar the failed round ran at. The synthesizer names a fix_tier per round, so a
+// later verdict can name a weaker one than the failed round actually ran at;
+// without a floor the climb then starts from that weaker base and hands the
+// harder problem a narrower turn budget. The floor applies only where the
+// correction does: the base round and the no-escalate cleanup pass keep the
+// per-round tier as-is.
 func TestFixSizingNeverEscalatesBelowTheBarThatFailed(t *testing.T) {
 	o := &run{cardSizing: sizing{Bar: registry.TierModerate}}
 	o.fixBarSteps = 1
