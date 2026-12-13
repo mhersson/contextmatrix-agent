@@ -318,7 +318,7 @@ func TestFixCoderSelectionReachesTheTranscript(t *testing.T) {
 	o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "review"}, 0)
 	o.fixPos = 1
 
-	_, _, err := o.runFixModel(context.Background(), "fix prompt", fixRequest{Round: 1, FixTier: "complex"})
+	_, err := o.runFixModel(context.Background(), "fix prompt", fixRequest{Round: 1, FixTier: "complex"})
 	require.NoError(t, err)
 
 	sels := selectionsForPhase(modelSelections(t, &transcript), "fix coder")

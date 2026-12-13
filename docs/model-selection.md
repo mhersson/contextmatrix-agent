@@ -131,9 +131,11 @@ in `internal/orchestrator/review.go`):
 
 Nothing usable parks the run in review with the stop cause `no_model` (the
 no-fix-model review park). The walk skips no fixer for having failed: a failed
-round has already moved the position past it. When the round after a failed
-one would run a fixer that already failed in this run (the last entry, a
-one-entry row, a pin or the channel default), the run parks instead (the
+round has already moved the position past it, and on the last entry, a
+one-entry row or the channel default the next round runs the same model again,
+bounded by the review loop's attempts cap, the board's `review_attempts`
+ceiling and each gate's round cap. A pin that applies is the exception: after
+one failed fix round in the run, the next round parks instead (the
 exhausted-fixers review park, also `no_model`); the cleanup pass is exempt and
 runs anyway.
 

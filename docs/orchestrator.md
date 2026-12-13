@@ -65,10 +65,10 @@ Each subtask's coder walks the coder row (see
 `coder` key in its sizing marker, the 0-based index of the entry to start from.
 A missing key, garbage or a negative value reads as the first entry, and a
 position past the end of a shortened row runs the row's last entry. A fresh
-plan, and so a re-plan, starts every subtask it creates at the first entry. A resumed run
-reads the key and writes nothing on load. The pre-commit verify fix and the mob
-checkpoint's revise pass walk from the same position. The card log names the
-entry that ran, numbered from 1 as ContextMatrix shows the row.
+plan, and so a re-plan, starts every subtask it creates at the first entry. A
+resumed run reads the key and writes nothing on load. The pre-commit verify fix
+and the mob checkpoint's revise pass walk from the same position. The card log
+names the entry that ran, numbered from 1 as ContextMatrix shows the row.
 
 A quality failure moves the position once, when it is recorded: a pre-commit
 verify still red after its fix pass, or a turn cap whose verify then failed on
@@ -90,33 +90,38 @@ says so.
 
 The card's fix seats - the review fix (autonomous and HITL rounds), the
 authoritative pass's fix, the CI and Copilot gate fixes and the post-approval
-cleanup pass - share a second position, the card's fix position: the `fix`
-key in the parent card's sizing marker, read at the start of every run. A
-missing key, garbage or a negative value reads as the first entry, a position
-past the end of a shortened row runs the row's last entry, and loading it
-writes nothing. A re-plan starts it again at the first entry and writes the
-parent's marker without it. Each card fix round walks the coder row from it,
-and the card log names the entry that ran. A failed fix round moves it once,
-when the failure is recorded, one past the entry that ran (after any incapable
+cleanup pass - share a second position, the card's fix position: the `fix` key
+in the parent card's sizing marker, read at the start of every run. A missing
+key, garbage or a negative value reads as the first entry, a position past the
+end of a shortened row runs the row's last entry, and loading it writes
+nothing. A re-plan starts it again at the first entry and writes the parent's
+marker without it. Each card fix round walks the coder row from it, and the
+card log names the entry that ran. A failed fix round moves it once, when the
+failure is recorded, one past the entry that ran (after any incapable
 re-selection), never behind the current position, clamped to the row's last
-entry, and saves it on the parent's marker; such a round also rewrites a
-saved value past the end of the row, clamped. A rerun reads it and does not move it again. A
-failed round is a committed fix whose next verify is red (it left the verify
-red, or regressed it and was discarded), a capped fix whose next verify is red,
-a review fix round that finished without landing a commit, and a gate fix round
-that produced no change and earns the gate's one retry, which then runs the
-next entry. The authoritative pass's gate judges the
-fix of the round before the cliff as the loop's gate would, and charges a red
-verify before its own fix is selected (it discards nothing there, and charges
-nothing when a coder pin applies). Nothing else moves it: a turn cap with a green or skipped verify behind it, a gate fix that
+entry, and saves it on the parent's marker; such a round also rewrites a saved
+value past the end of the row, clamped. A rerun reads it and does not move it
+again. A failed round is a committed fix whose next verify is red (it left the
+verify red, or regressed it and was discarded), a capped fix whose next verify
+is red, a review fix round that finished without landing a commit, and a gate
+fix round that produced no change and earns the gate's one retry, which then
+runs the next entry, or the same model on the last entry. The authoritative
+pass's gate judges the fix of the round before the cliff as the loop's gate
+would, and charges a red verify before its own fix is selected (it discards
+nothing there, and charges nothing when a coder pin applies). Nothing else
+moves it: a turn cap with a green or skipped verify behind it, a gate fix that
 pushed while CI stayed red, a HITL round, an incapable model, a row of fewer
 than two entries, a channel default that ran, or a `model_coder` pin that
 applies. The authoritative pass's fix runs the current position, and only its
 turn budget is sized one tier above the card's (at least complex); the cleanup
-pass reads the position and never moves it. When the round after a failed one
-would run a fixer that already failed in this run - the last entry, a one-entry
-row, a pin or the channel default - the review or gate parks instead; the
-cleanup pass is exempt and runs anyway.
+pass reads the position and never moves it. On the last entry, a one-entry row
+or the channel default, a failed fix round is retried on the same model. The
+review loop bounds those retries with its attempts cap, after which the
+authoritative pass runs at most one more fix before it approves or parks, and
+with the board's `review_attempts` ceiling; each `pr_gates` gate bounds them
+with its round cap, and a second no-change round parks the gate. A
+`model_coder` pin that applies parks the review or gate after one failed fix
+round in the run instead; the cleanup pass is exempt and runs anyway.
 
 ## Git workflow
 

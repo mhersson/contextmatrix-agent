@@ -4234,30 +4234,57 @@ func TestCIGate_NoChangeRaisesTheBarBeforeParking(t *testing.T) {
 }
 
 // A gate fix round can exhaust its fix models through the SHARED runFix: the
-// no-change retry charges a failed round, and with no coder row the retry
-// resolves the channel default that just failed. That park must reach the card
-// as a park. A hard error here would end a run whose work is already pushed,
-// instead of leaving the PR standing for a human.
+// no-change retry charges a failed round, and a pinned coder that failed parks
+// rather than run again. That park must reach the card as a park. A hard error
+// here would end a run whose work is already pushed, instead of leaving the PR
+// standing for a human.
 func TestCIGate_ExhaustedFixModelsParksInsteadOfFailing(t *testing.T) {
 	ops := &fakeOps{}
 	gates := &fakeGates{checks: [][]CheckResult{
 		{failingCheck()}, {failingCheck()}, {failingCheck()},
 	}}
-	// One coder model in the pool, and one scripted round: the second round never
-	// reaches a model call.
+	// One scripted round: the retry never reaches a model call.
 	client := &planLLM{responses: []llm.Response{stopResp("coder: nothing to change", 0.01)}}
 
-	o := prGateRun(ops, gates, &fakeGit{}, client, ciGateContext("Exhausted", "body"), 0)
+	tc := ciGateContext("Exhausted", "body")
+	tc.ModelCoder = "pinned/model"
+	o := prGateRun(ops, gates, &fakeGit{}, client, tc, 0)
 
 	var parked *GatesParkedError
 	require.ErrorAs(t, runPRGates(context.Background(), o), &parked,
 		"an exhausted fix pool parks the gate; a hard error would end the run and abandon the PR")
 
 	assert.Equal(t, reviewParkedFixExhausted, parked.Reason,
-		"the card names what actually happened: the only fixer already failed")
-	assert.Equal(t, 1, modelCallCount(client), "the retry is refused before it spends a call")
+		"the card names what actually happened: the pinned fixer already failed")
+	assert.Equal(t, []string{"pinned/model"}, client.models, "the retry is refused before it spends a call")
 	assert.Equal(t, -1, indexOfCall(ops.recorded(), "TransitionCard:done"),
 		"a parked card must NOT reach done")
+}
+
+// TestCIGate_NoChangeRetryRunsTheSameModelOnTheLastEntry: on a one-entry coder
+// row the gate's one no-change retry runs that entry again rather than
+// parking; the second no-change round finds the retry spent and parks with the
+// no-change reason, so the gate never spins.
+func TestCIGate_NoChangeRetryRunsTheSameModelOnTheLastEntry(t *testing.T) {
+	ops := &fakeOps{}
+	gates := &fakeGates{checks: [][]CheckResult{
+		{failingCheck()}, {failingCheck()}, {failingCheck()}, {failingCheck()},
+	}}
+	client := &planLLM{responses: []llm.Response{
+		stopResp("coder: nothing to change", 0.01),
+		stopResp("coder: still nothing", 0.01),
+	}}
+
+	o := prGateRun(ops, gates, &fakeGit{}, client, ciGateContext("No change, one entry", "body"), 0)
+	o.d.Registry = fixRowRegistry("coder/a")
+
+	var parked *GatesParkedError
+	require.ErrorAs(t, runPRGates(context.Background(), o), &parked)
+
+	assert.Equal(t, gatesCIFixNoChangeParkReason, parked.Reason)
+	assert.Equal(t, []string{"coder/a", "coder/a"}, client.models, "the retry runs the one entry again")
+	assert.Equal(t, 1, o.fixBarSteps, "the round that bought the retry was charged once")
+	assert.Zero(t, o.fixPos, "a one-entry row never moves the position")
 }
 
 func TestCopilotGate_EmptyTriageStreakReadsAsUnreadableVerdict(t *testing.T) {

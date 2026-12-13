@@ -388,18 +388,15 @@ type run struct {
 	// forever.
 	reselects int
 
-	// fixFailed is the set of fix models whose round failed this run; runFix
-	// parks rather than run one of them again. fixBarSteps (quality) and
-	// fixBudgetSteps (volume) are monotone for the whole run because runFix is
-	// shared with pr_gates; a call site opts out per call via
-	// fixRequest.NoEscalate. fixFailReason and fixCapReason are the card-log
-	// wording for the last failure of each kind; lastFixModel ran last.
-	fixFailed      map[string]bool
+	// fixBarSteps counts this run's failed fix rounds (quality); a pinned coder
+	// parks once it is non-zero. fixBarSteps and fixBudgetSteps (volume) are
+	// monotone for the whole run because runFix is shared with pr_gates; a call
+	// site opts out per call via fixRequest.NoEscalate. fixFailReason and
+	// fixCapReason are the card-log wording for the last failure of each kind.
 	fixBarSteps    int
 	fixBudgetSteps int
 	fixFailReason  string
 	fixCapReason   string
-	lastFixModel   string
 
 	// fixPos is the coder-row position every card-scoped fix seat walks from,
 	// the parent marker's fix key: newRun loads it, a failed fix round moves

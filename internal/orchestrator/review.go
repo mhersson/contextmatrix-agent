@@ -1126,8 +1126,8 @@ func (o *run) authoritativeReview(ctx context.Context, plan verifyPlan, round in
 		// still outstanding is the mandate the discarded fix was sent to address.
 		parkFindings = findings
 
-		// Recorded exactly as the loop records it, so the run's account of which
-		// fixers failed does not depend on which gate caught them.
+		// Recorded exactly as the loop records it, so the fix position and the
+		// bar step do not depend on which gate caught the failure.
 		o.markFixFailed(ctx, "regressed the verify")
 	}
 
@@ -1904,10 +1904,10 @@ func (o *run) fixResponseText(args json.RawMessage) string {
 // model is blacklisted/excluded via recoverIncapable and the walk re-resolved
 // for the SAME round, which reaches the next usable coder-row entry; the cap
 // (shared with the coder path via o.reselects) parks the run when exhausted. A
-// non-incapable run error returns immediately. It returns the model that ran
-// and, from a run that finished, its finish call's arguments; the fixup
-// targets files parsed from the findings, not the model output.
-func (o *run) runFixModel(ctx context.Context, prompt string, req fixRequest) (string, json.RawMessage, error) {
+// non-incapable run error returns immediately. It returns, from a run that
+// finished, its finish call's arguments; the fixup targets files parsed from
+// the findings, not the model output.
+func (o *run) runFixModel(ctx context.Context, prompt string, req fixRequest) (json.RawMessage, error) {
 	d := o.d
 	cfg := d.Cfg
 	fs := o.fixSizing(req)
@@ -1925,7 +1925,7 @@ func (o *run) runFixModel(ctx context.Context, prompt string, req fixRequest) (s
 	for attempt := 0; attempt <= reselectCap; attempt++ {
 		pick, rerr := o.resolveFixModel(ctx, req, est)
 		if rerr != nil {
-			return "", nil, rerr
+			return nil, rerr
 		}
 
 		model := pick.Model
@@ -1980,24 +1980,21 @@ func (o *run) runFixModel(ctx context.Context, prompt string, req fixRequest) (s
 
 		if ie, ok := errors.AsType[*IncapableError](err); ok {
 			if rerr := o.recoverIncapable(ctx, ie); rerr != nil {
-				return "", nil, rerr
+				return nil, rerr
 			}
 
 			continue
 		}
 
 		if err != nil {
-			// The slug rides out with the error: the caller attributes the round
-			// to the model that ran it, and a failed round that reported no model
-			// leaves the exclusion set empty forever.
-			return model, nil, fmt.Errorf("fix run: %w", err)
+			return nil, fmt.Errorf("fix run: %w", err)
 		}
 
-		return model, res.CompletionArgs, nil
+		return res.CompletionArgs, nil
 	}
 
 	// Unreachable: recoverIncapable errors at the cap before the loop exhausts.
-	return "", nil, fmt.Errorf("review fix (card=%s): re-selection loop exhausted", o.d.Cfg.CardID)
+	return nil, fmt.Errorf("review fix (card=%s): re-selection loop exhausted", o.d.Cfg.CardID)
 }
 
 // runFix runs one coder fix pass against the outstanding findings, lands the
@@ -2007,30 +2004,25 @@ func (o *run) runFixModel(ctx context.Context, prompt string, req fixRequest) (s
 // ALONGSIDE that verdict, so the caller learns the round was truncated without
 // the round's edits being thrown away. It also returns the fixer's finish
 // message as fixResponseText renders it, from a round that got as far as its
-// commit, whether or not anything landed. After a failed round it parks
-// instead of running when the round would run a fixer that already failed in
-// this run (the last coder-row entry, a one-entry row, the pin or the channel
-// default); a request that says NoEscalate is exempt from that park.
+// commit, whether or not anything landed. After a failed round a card whose
+// coder is pinned parks instead of running the pin again; every other card
+// runs what its fix position resolves, which on the last entry, a one-entry
+// row or the channel default is the same model again. A request that says
+// NoEscalate is exempt from that park.
 func (o *run) runFix(ctx context.Context, req fixRequest) (bool, string, error) {
 	d := o.d
 	cfg := d.Cfg
 	findings := req.Findings
 
-	// Keyed on the BAR counter alone: a widened budget is not a reason to refuse
-	// to re-run the same model - running it wider is precisely the correction.
-	if !req.NoEscalate && o.fixBarSteps > 0 {
-		fp, rerr := o.resolveFixModel(ctx, req, 0)
-		if rerr != nil || o.fixFailed[fp.Model] {
-			d.logCard(ctx, "%s", reviewParkNote(
-				fmt.Sprintf("review parked: the previous fix round %s and no other fix model is available (tried: %s) - outstanding findings:\n",
-					o.fixFailReason, strings.Join(sortedKeys(o.fixFailed), ", ")), findings))
+	// An applying pin runs every card fix round, so any failed round is the
+	// pin's. Keyed on the BAR counter alone: a widened budget is a reason to
+	// rerun the same model, not to refuse it.
+	if !req.NoEscalate && o.fixBarSteps > 0 && resolvePin(d.Registry, o.tc.ModelCoder) {
+		d.logCard(ctx, "%s", reviewParkNote(
+			fmt.Sprintf("review parked: the previous fix round on the pinned coder %s %s - outstanding findings:\n",
+				o.tc.ModelCoder, o.fixFailReason), findings))
 
-			if rerr != nil {
-				return false, "", fmt.Errorf("resolve fix model: %w", rerr)
-			}
-
-			return false, "", &ReviewParkedError{Reason: reviewParkedFixExhausted, NoModel: true}
-		}
+		return false, "", &ReviewParkedError{Reason: reviewParkedFixExhausted, NoModel: true}
 	}
 
 	if err := o.ledger.Check(); err != nil {
@@ -2049,7 +2041,7 @@ func (o *run) runFix(ctx context.Context, req fixRequest) (bool, string, error) 
 			fixVerifyLine(o.resolvedVerifyPlan()), o.tc.Title, o.taskDescription, findings)
 	}
 
-	model, args, ferr := o.runFixModel(ctx, prompt, req)
+	args, ferr := o.runFixModel(ctx, prompt, req)
 	response := o.fixResponseText(args)
 
 	// A cap is not a reason to throw the round's edits away. The model ran out of
@@ -2062,15 +2054,6 @@ func (o *run) runFix(ctx context.Context, req fixRequest) (bool, string, error) 
 
 	if ferr != nil && !errors.As(ferr, &mte) {
 		return false, "", ferr
-	}
-
-	// The slug is only ever recorded, never cleared: the next markFixFailed keys
-	// the exclusion set off it, and a value wiped to empty means the failed model
-	// is never excluded and the exhausted-fixers park can never trip. Guarded
-	// here rather than trusting every runFixModel return path, because that
-	// coupling is what produced the defect.
-	if model != "" {
-		o.lastFixModel = model
 	}
 
 	committed, err := o.commitFix(ctx, req, args)
@@ -2133,20 +2116,12 @@ func (o *run) commitFix(ctx context.Context, req fixRequest, args json.RawMessag
 }
 
 // markFixFailed records that the most recent fix round failed for the given
-// reason: runFix parks rather than run its model again, the next round's
-// budget is sized one bar rung up, and the card's fix position moves one past
+// reason: the next round's budget is sized one bar rung up, a pinned coder
+// parks on the next round (runFix), and the card's fix position moves one past
 // the coder-row entry that ran when coderMove allows it (not for a pin, the
 // channel default, a row of fewer than two entries or the last entry), and is
 // saved on the parent's marker.
 func (o *run) markFixFailed(ctx context.Context, reason string) {
-	if o.fixFailed == nil {
-		o.fixFailed = map[string]bool{}
-	}
-
-	if o.lastFixModel != "" {
-		o.fixFailed[o.lastFixModel] = true
-	}
-
 	// The floor and the bar step share one trigger, so the round that failed is
 	// the round the next one is sized against. Highest wins: a later failure at
 	// a weaker bar never lowers what an earlier one earned.
@@ -2185,14 +2160,6 @@ func (o *run) saveFixPos(ctx context.Context) {
 	}
 }
 
-// sortedKeys lists a set's members in a stable order for log lines.
-func sortedKeys(set map[string]bool) []string {
-	keys := slices.Collect(maps.Keys(set))
-	slices.Sort(keys)
-
-	return keys
-}
-
 // resolveFixModel picks the coder model for the fix run: the card's coder pin
 // when it applies to the run's channel. Otherwise it walks the coder row with
 // only the in-run exclusion and the blacklist skipped and a window estimate of
@@ -2201,7 +2168,7 @@ func sortedKeys(set map[string]bool) []string {
 // position; a card-scoped round from the card's fix position, which every
 // card fix seat shares, the cleanup pass and the authoritative fix included.
 // A fixer that failed this run is not skipped: the position has already moved
-// past it, and runFix decides whether running it again is allowed.
+// past it, and on the last entry it runs again.
 func (o *run) resolveFixModel(ctx context.Context, req fixRequest, estTokens int) (coderPick, error) {
 	if resolvePin(o.d.Registry, o.tc.ModelCoder) {
 		// A pinned model is returned even if it is in o.excluded: we never override
@@ -2346,10 +2313,10 @@ func (o *run) fixSizing(req fixRequest) sizing {
 }
 
 // markFixCapped records that the most recent fix round ran out of turns,
-// without adding the model to fixFailed - it ran out of room, not shown to be
-// too weak, so the fix position does not move. fixCapReason (kept separate
-// from fixFailReason) keeps the card log from reporting a cap as a failed
-// round or an exhausted fix pool. The quality verdict is deferred, not waived:
+// without charging a failed round - it ran out of room, not shown to be too
+// weak, so the fix position does not move and a pin does not park.
+// fixCapReason (kept separate from fixFailReason) keeps the card log from
+// reporting a cap as a failed round. The quality verdict is deferred, not waived:
 // the review loop's fixCappedPending flag charges a failed round
 // (markFixFailed) when the capped round still leaves the verify red, because a
 // full budget spent and a broken tree left behind is quality evidence on top

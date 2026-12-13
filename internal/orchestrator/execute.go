@@ -241,7 +241,7 @@ func (o *run) preCommitVerify(ctx context.Context, sc *solverCtx, sub subtaskRef
 		Round: 0, FixTier: string(sub.Sizing.Bar), Subtask: sub.ID, PlannerBar: sub.PlannerBar,
 		Position: sub.Coder,
 	}
-	if _, _, ferr := o.runFixModel(ctx, prompt, req); ferr != nil {
+	if _, ferr := o.runFixModel(ctx, prompt, req); ferr != nil {
 		// A cap is not a verdict on the tree the fix left behind: the re-run
 		// below decides, exactly as runFix does for the review rounds.
 		if _, ok := errors.AsType[*MaxTurnsError](ferr); !ok {
