@@ -377,8 +377,8 @@ type run struct {
 
 	// coderModels records every distinct model that wrote code in this run:
 	// each subtask coder and each fix coder (recordCoder). A model should not
-	// review its own code: the review panel prefers other models, and the mob's
-	// review and checkpoint seats exclude these.
+	// review its own code: the review panel and the mob's review and checkpoint
+	// seats prefer other models.
 	coderModels map[string]bool
 
 	// reselects counts in-run model re-selections triggered by a harness-incapable
@@ -453,9 +453,8 @@ type run struct {
 	lastFixBase string
 
 	// excluded is the per-card set of models proven harness-incapable on this run.
-	// The card's row walks and seat fills skip it, and the mob seats pass it as
-	// SelectInput.Exclude, so a model that could not drive the tool loop is
-	// never re-picked. Initialized in newRun.
+	// The card's row walks and seat fills skip it, so a model that could not
+	// drive the tool loop is never re-picked. Initialized in newRun.
 	excluded map[string]bool
 
 	// orchestratorPinWarned, coderPinWarned and reviewerPinWarned guard the

@@ -3757,11 +3757,11 @@ func TestReviewMobFallsBackToSpecialists(t *testing.T) {
 	assert.Len(t, llmFake.tasks, 4, "the specialist pass ran after the discussion degraded")
 }
 
-// TestReviewMobPassesExclusionsAndPriorFindings keeps the two properties the
-// old delta-scope test really covered. Its snapshot assertion went with the
+// TestReviewMobAvoidsCodersAndPassesPriorFindings keeps the two properties
+// the old delta-scope test really covered. Its snapshot assertion went with the
 // scoping: it set lastReviewBase by hand, a state round 1 cannot reach, and
 // mobReviewBriefing no longer reads the field at all.
-func TestReviewMobPassesExclusionsAndPriorFindings(t *testing.T) {
+func TestReviewMobAvoidsCodersAndPassesPriorFindings(t *testing.T) {
 	ops := &fakeOps{}
 	git := &fakeGit{}
 	llmFake := &planLLM{}
@@ -3773,12 +3773,9 @@ func TestReviewMobPassesExclusionsAndPriorFindings(t *testing.T) {
 
 	require.NoError(t, runReview(context.Background(), o))
 
-	// The coder's model never takes a seat.
+	// The coder's model takes no seat while the reviewer row has others.
 	require.Len(t, eng.cfgs, 1)
-
-	for _, s := range eng.cfgs[0].Seats {
-		assert.NotEqual(t, "rev/alpha", s.Model, "review seats must exclude the coder's model")
-	}
+	assert.Equal(t, []string{"rev/beta", "rev/gamma", "rev/delta"}, seatModels(eng.cfgs[0]))
 
 	assert.Equal(t, []string{"main"}, git.diffBases, "the briefing diffs the base branch")
 	assert.Contains(t, eng.topics[0].Briefing, "prior finding about a.go")

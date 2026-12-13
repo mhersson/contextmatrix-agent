@@ -2251,7 +2251,7 @@ func TestShortfallAdvisoryIsOncePerPhaseRoleAndTier(t *testing.T) {
 		ctx := context.Background()
 
 		for _, id := range []string{"SUB-1", "SUB-2", "SUB-3"} {
-			o.noteShortfall(ctx, "coder", id, belowBarPick(), registry.SelectionReport{})
+			o.noteShortfall(ctx, "coder", id, belowBarPick())
 		}
 
 		require.Len(t, ops.logs, 1,
@@ -2267,8 +2267,8 @@ func TestShortfallAdvisoryIsOncePerPhaseRoleAndTier(t *testing.T) {
 		critical := belowBarPick()
 		critical.RequestedTier = registry.TierCritical
 
-		o.noteShortfall(ctx, "coder", "SUB-1", belowBarPick(), registry.SelectionReport{})
-		o.noteShortfall(ctx, "coder", "SUB-2", critical, registry.SelectionReport{})
+		o.noteShortfall(ctx, "coder", "SUB-1", belowBarPick())
+		o.noteShortfall(ctx, "coder", "SUB-2", critical)
 
 		require.Len(t, ops.logs, 2,
 			"a different requested bar is a different fact and earns its own line; logs=%v", ops.logs)
@@ -2290,7 +2290,7 @@ func TestShortfallAdvisoryNeverTakesTheSelectionLock(t *testing.T) {
 	go func() {
 		defer close(done)
 
-		o.noteShortfall(context.Background(), "probe", "", belowBarPick(), registry.SelectionReport{})
+		o.noteShortfall(context.Background(), "probe", "", belowBarPick())
 	}()
 
 	select {
@@ -2311,7 +2311,7 @@ func TestUnmeasuredPickReportsNoPriorRatherThanZero(t *testing.T) {
 	unmeasured := belowBarPick()
 	unmeasured.MetTier, unmeasured.HasPrior, unmeasured.Prior = "", false, 0
 
-	o.noteShortfall(context.Background(), "coder", "SUB-1", unmeasured, registry.SelectionReport{})
+	o.noteShortfall(context.Background(), "coder", "SUB-1", unmeasured)
 
 	require.Len(t, ops.logs, 1, "logs=%v", ops.logs)
 	// The advisory is written and never read back, so its own text is the

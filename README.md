@@ -13,9 +13,8 @@ progress back to the board over MCP.
 
 It is for operators who run [ContextMatrix](https://github.com/mhersson/contextmatrix)
 and want model-flexible, cost-optimized autonomous execution: any
-OpenAI-compatible model per role - operator-ordered rows for the orchestrator,
-coder and fix seats and the review panels, external quality priors for the mob
-seats and the verify proposer - rather than a hard-coded vendor.
+OpenAI-compatible model per role - operator-ordered model rows for the
+orchestrator, coder and reviewer roles - rather than a hard-coded vendor.
 
 ## How it fits ContextMatrix
 
@@ -301,47 +300,32 @@ and its pre-commit verify fix run the coder row from the subtask's saved
 position, which moves past the entry that ran after a quality failure; the
 card's fix rounds run it from the card's fix position, which moves past the
 entry that ran after a failed fix round. The review panels - every round's and
-the authoritative pass's alike - fill their seats from the reviewer row in
-order, repeating it when it is short and preferring models that did not write
-the run's code. The mob discussion seats and the verify proposer still map a
-fixed **complexity tier** (simple / moderate / complex / critical) to the
-cost-optimal reviewer model. A
-candidate must be tool-capable, not blacklisted, fit the work's context window,
-and carry an external quality **prior** for the role that clears the tier's bar
-(the built-in bars rise with the tier, from 0.50 for simple up to 0.90 for critical).
-Among those, an eligible operator favorite wins outright; otherwise the selector
-picks the most capable candidate whose blended price is within a headroom band of
-the cheapest (the band width is set on the ContextMatrix Model selection admin
-page and arrives with each run; built-in 1.5x). Tier selection is **priors-only -
-there is no measured-capability gate.** An explicit model pin on the card always
-overrides.
+the authoritative pass's alike - and the mob discussion seats fill their seats
+from the reviewer row in order, repeating it when it is short and, where they
+judge the run's code, preferring models that did not write it; the verify
+proposer runs the reviewer row's first usable entry. A row entry is skipped
+when it proved incapable in the run, is blacklisted, is not served or cannot
+fit the work's context window. There is no measured-capability gate. A card's
+model pin overrides its role's row for the seats that read it; the mob
+discussion seats and the verify proposer read none.
 
-When no candidate survives - nothing clears the tier bar, the candidate pool is
-empty, or no `SelectionContext` catalog arrives - the selector returns the
-**capable default**. That default resolves with precedence: the trigger's
-`default_model` first, then the service's `default_model`
-(`CMX_DEFAULT_MODEL`), then the compiled-in `deepseek/deepseek-v4-flash`.
+When a role's row gives nothing usable, the **channel default** runs. It
+resolves with precedence: the trigger payload's `model` first, then the
+service's `default_model` (`CMX_DEFAULT_MODEL`), then the compiled-in
+`deepseek/deepseek-v4-flash`.
 
-The card's `max_capability` flag flips the selector to choose the most capable
-candidate in the tier regardless of price: it ignores the headroom band, bypasses
-operator favorites, and keeps the tier bar, blacklist, in-run exclusion, vendor
-diversity, and window fit intact. Equal quality still tie-breaks to the cheaper
-model. Use it for cards where the outcome matters more than cost.
-
-The selector's inputs are supplied by ContextMatrix, not embedded in the binary.
-Each trigger payload carries a `SelectionContext` with the candidate set, their
-per-role priors, the operator favorites, a self-learning blacklist, the per-role
-tier ladders and the price headroom; `registry.FromSelection` consumes it at run
-start. The Artificial-Analysis sourcing, normalization, the ladders and the
-headroom (edited on CM's admin page, Model selection) all live on the
-ContextMatrix side.
+Each trigger payload's `SelectionContext` also carries the shared tier
+selector's inputs (candidates with per-role quality priors, operator
+favorites, per-role tier ladders and the price headroom), and the card may set
+`max_capability`; `registry.FromSelection` builds the selector from them, but
+no seat picks from it.
 
 The blacklist is self-learning: when a model proves harness-incapable mid-run
 (for example, it cannot reliably call tools), the agent reports it back so it is
 excluded and a replacement is re-selected.
 
-Full policy detail - tier bars, vendor diversity, fallback precedence - lives
-in [`docs/model-selection.md`](docs/model-selection.md).
+Full policy detail - rows, seat fills, the channel default, pins and effort -
+lives in [`docs/model-selection.md`](docs/model-selection.md).
 
 ## Development
 

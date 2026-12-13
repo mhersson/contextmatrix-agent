@@ -1560,7 +1560,7 @@ func (o *run) reviewPanel(ctx context.Context, estTokens int) []registry.Pick {
 
 			// A pinned panel is still a per-seat selection, so the transcript
 			// carries a line per seat exactly as the selected panel does.
-			o.noteShortfall(ctx, "review panel", "", panel[i], registry.SelectionReport{})
+			o.noteShortfall(ctx, "review panel", "", panel[i])
 		}
 
 		return panel
@@ -1576,7 +1576,7 @@ func (o *run) reviewPanel(ctx context.Context, estTokens int) []registry.Pick {
 	}
 
 	for _, seat := range panel {
-		o.noteShortfall(ctx, "review panel", "", seat, registry.SelectionReport{})
+		o.noteShortfall(ctx, "review panel", "", seat)
 	}
 
 	return panel
@@ -1884,7 +1884,7 @@ func (o *run) runFixModel(ctx context.Context, prompt string, req fixRequest) (j
 			o.lastFixIdx = pick.rowIdx
 		}
 
-		o.noteShortfall(ctx, "fix coder", "", pick.Pick, registry.SelectionReport{})
+		o.noteShortfall(ctx, "fix coder", "", pick.Pick)
 
 		switch {
 		case o.fixBarSteps > 0:

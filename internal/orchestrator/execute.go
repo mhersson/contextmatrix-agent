@@ -752,7 +752,7 @@ func (o *run) resolveCoderModel(ctx context.Context, sub subtaskRef, prompt stri
 		// re-selection cap, and parks - the blacklist still records it.
 		p := offLadderPick(reg, o.tc.ModelCoder, registry.RoleCoder, sub.Sizing.Bar, registry.SourcePinned)
 
-		o.noteShortfall(ctx, "coder", sub.ID, p, registry.SelectionReport{})
+		o.noteShortfall(ctx, "coder", sub.ID, p)
 
 		return coderPick{Pick: p, rowIdx: notARowEntry}, nil
 	}
@@ -769,7 +769,7 @@ func (o *run) resolveCoderModel(ctx context.Context, sub subtaskRef, prompt stri
 		return coderPick{}, o.noModelError(sub.Coder, skip, est)
 	}
 
-	o.noteShortfall(ctx, "coder", sub.ID, cp.Pick, registry.SelectionReport{})
+	o.noteShortfall(ctx, "coder", sub.ID, cp.Pick)
 
 	return cp, nil
 }

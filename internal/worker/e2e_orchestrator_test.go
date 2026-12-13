@@ -622,7 +622,8 @@ const e2eCapableDefault = "default/model"
 // every seat run a distinct model: the panel prefers models that did not write
 // the code, and seats a writer only when the row offers nothing else.
 //
-// The candidates and their priors serve the seats that still pick by tier.
+// No seat picks from the candidates or their priors; the worker reads them only
+// for its ladder and reachability checks.
 //
 // The SSE stub matches on prompt content, never on the model, so which slug
 // reaches it changes nothing about the scripted replies.

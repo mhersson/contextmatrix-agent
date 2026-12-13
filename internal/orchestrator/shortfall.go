@@ -4,19 +4,16 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"strconv"
-	"strings"
 
 	"github.com/mhersson/contextmatrix-agent/internal/registry"
 	"github.com/mhersson/contextmatrix-harness/events"
 )
 
 // noteShortfall records one selection: the model_selected event and the
-// `selector: pick` line unconditionally, a `selector: pool` line when the pick
-// consulted a rung, then - below the bar it asked for - a warning, a state
-// change and one card line, deduped per (phase, role, requested -> met). Takes
-// shortfallMu, never selMu.
-func (o *run) noteShortfall(ctx context.Context, phase, subtaskID string, p registry.Pick, rep registry.SelectionReport) {
+// `selector: pick` line unconditionally, then - below the bar it asked for - a
+// warning, a state change and one card line, deduped per (phase, role,
+// requested -> met). Takes shortfallMu, never selMu.
+func (o *run) noteShortfall(ctx context.Context, phase, subtaskID string, p registry.Pick) {
 	// Unconditional, and above every gate below: the transcript records what
 	// ran, not only what fell short, and the shortfall dedupe must never
 	// swallow a selection.
@@ -27,8 +24,6 @@ func (o *run) noteShortfall(ctx context.Context, phase, subtaskID string, p regi
 		"requested_tier", string(p.RequestedTier), "met_tier", string(p.MetTier),
 		"bar", p.RequestedBar, "prior", p.Prior, "has_prior", p.HasPrior,
 		"source", p.Source.String())
-
-	o.logSelectionPool(phase, subtaskID, p, rep)
 
 	if p.AtBar() {
 		return
@@ -69,40 +64,6 @@ func (o *run) noteShortfall(ctx context.Context, phase, subtaskID string, p regi
 	}
 
 	o.d.logCard(ctx, "%s", line)
-}
-
-// logSelectionPool emits the competing-pool line beside the pick line: every
-// candidate that reached the rung the pick was made on, with its prior, price
-// and outcome, plus a compact reason-aggregated summary of the catalog models
-// that never got there. Exactly one line per pick, and only when the pick
-// came off a rung - a pin, an off-ladder capable default, or a discarded
-// proposal never consulted a pool and reports none.
-func (o *run) logSelectionPool(phase, subtaskID string, p registry.Pick, rep registry.SelectionReport) {
-	if rep.Rung == "" && len(rep.Pool) == 0 && len(rep.FilteredOut) == 0 {
-		return
-	}
-
-	attrs := []any{
-		"card_id", o.d.Cfg.CardID, "phase", phase, "subtask_id", subtaskID,
-		"model", p.Model, "requested_tier", string(p.RequestedTier),
-		"rung", string(rep.Rung), "rung_bar", rep.Bar, "role", string(p.Role),
-	}
-
-	for _, e := range rep.Pool {
-		attrs = append(attrs,
-			"pool_"+e.Model,
-			strings.Join([]string{
-				"prior=" + strconv.FormatFloat(e.Prior, 'f', -1, 64),
-				"price=" + strconv.FormatFloat(e.Price, 'g', -1, 64),
-				"outcome=" + string(e.Outcome),
-			}, " "))
-	}
-
-	for _, f := range rep.FilteredOut {
-		attrs = append(attrs, "filtered_"+string(f.Reason), strings.Join(f.Models, ","))
-	}
-
-	slog.Info("selector: pool", attrs...)
 }
 
 // priorClause renders a pick's prior, or says there is none. HasPrior exists

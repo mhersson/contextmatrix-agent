@@ -542,8 +542,8 @@ read its row, whichever model runs there (a row entry, the role's pin or the
 channel default): the orchestrator seats and the run kinds (see
 [run-kinds.md](run-kinds.md)) take the orchestrator row's, every coder-role
 run (the subtask coder, the pre-commit verify fix and the card's fix rounds)
-the coder row's, and every review panel seat the reviewer row's. The mob seats
-and the verify proposer set none yet, so their runs take the endpoint's.
+the coder row's, and every review panel seat, mob discussion seat (its
+backstop call too) and verify proposal the reviewer row's.
 `CMX_REASONING_EFFORT` does not apply, and no effort leaves Claude Code at its
 default.
 The phase registry splits into Claude Code built-ins (Read, Write, Edit, Bash)
@@ -565,7 +565,6 @@ Lost in this mode:
   transcripts are still redacted; bridged Go tools are redacted as on the
   harness)
 - keeping the credential out of the worker (see [secrets](secrets.md))
-- vendor diversity on mob discussion seats: every model is a Claude model
 - the tool-output byte cap for the built-ins (Claude Code's own limits apply;
   bridged Go tools are capped as on the harness: `tool_output_max_bytes`, 16 KiB
   for mob seats)

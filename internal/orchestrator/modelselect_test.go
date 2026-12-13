@@ -297,7 +297,9 @@ func TestSynthesisRowSelectionReachesTheTranscript(t *testing.T) {
 	assert.Equal(t, "row", sels[0].Source)
 }
 
-// TestDiscussionPanelSelectionsReachTheTranscript covers the mob session seats.
+// TestDiscussionPanelSelectionsReachTheTranscript covers the mob session seats:
+// one event per seat, each naming the reviewer-row entry it ran, with source
+// row.
 func TestDiscussionPanelSelectionsReachTheTranscript(t *testing.T) {
 	var transcript bytes.Buffer
 
@@ -311,8 +313,8 @@ func TestDiscussionPanelSelectionsReachTheTranscript(t *testing.T) {
 	sels := selectionsForPhase(modelSelections(t, &transcript), "mob plan")
 	require.Len(t, sels, 3, "every discussion seat records its own selection")
 
-	for _, s := range sels {
-		assert.Equal(t, "complex", s.TierRequested)
+	for i, want := range []string{"rev/alpha", "rev/beta", "rev/gamma"} {
+		assert.Equal(t, modelSelection{Phase: "mob plan", Model: want, Source: "row"}, sels[i])
 	}
 }
 
@@ -374,13 +376,14 @@ func TestPromotedReviewGateRecordsNoSelection(t *testing.T) {
 		"no gate classification ran, so no gate model was selected")
 }
 
-// TestVerifyProposeSelectionReachesTheTranscript covers one of the three
-// selecting sites the brief did not name.
+// TestVerifyProposeSelectionReachesTheTranscript covers the verify proposer:
+// one card-level event naming the reviewer-row entry that ran, with source row.
 func TestVerifyProposeSelectionReachesTheTranscript(t *testing.T) {
 	var transcript bytes.Buffer
 
 	client := &planLLM{responses: []llm.Response{stopResp(`{"command":"cargo test"}`, 0.01)}}
 	o := newProposeRun(t, &fakeOps{}, client, t.TempDir())
+	o.d.Registry = reviewerRegistry()
 	o.d.Emit = events.NewEmitter(nil, &transcript)
 
 	_, err := o.proposeVerify(context.Background())
@@ -388,9 +391,7 @@ func TestVerifyProposeSelectionReachesTheTranscript(t *testing.T) {
 
 	sels := selectionsForPhase(modelSelections(t, &transcript), "verify propose")
 	require.Len(t, sels, 1)
-	assert.Equal(t, "simple", sels[0].TierRequested, "the proposal is a cheap read-only step")
-	assert.NotEmpty(t, sels[0].Model)
-	assert.Empty(t, sels[0].Subtask)
+	assert.Equal(t, modelSelection{Phase: "verify propose", Model: "rev/alpha", Source: "row"}, sels[0])
 }
 
 // TestEmitOrchestratorModelSelectionProvenance covers the provenance matrix of

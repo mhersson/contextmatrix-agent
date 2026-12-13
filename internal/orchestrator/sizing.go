@@ -13,9 +13,9 @@ import (
 )
 
 // sizing is a subtask's two independent axes. Bar is how hard the work is
-// (registry.Tier, a cross-repo wire word): it seeds turn budgets, gates mob
-// checkpoints and picks the tier seats' model; the subtask coder walks the
-// coder row instead. It is corrected one rung at a time and only on quality
+// (registry.Tier, a cross-repo wire word): it seeds turn budgets and gates mob
+// checkpoints; it picks no model, because every seat walks a model row. It is
+// corrected one rung at a time and only on quality
 // evidence. Budget is a step index into turnBudgetLadder - a factor
 // of the operator's base cap, so a persisted step survives a base change -
 // corrected only on turn-cap evidence. Volume never buys a stronger model.
