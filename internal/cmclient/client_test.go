@@ -1213,7 +1213,8 @@ func TestReportUsage_SubscriptionRun(t *testing.T) {
 	args, ok := rec.get("report_usage")
 	require.True(t, ok)
 	assert.Equal(t, "subscription", args["cost_basis"])
-	assert.NotContains(t, args, "actual_cost_usd", "CM rejects a cost alongside the subscription basis")
+	require.Contains(t, args, "actual_cost_usd", "Claude Code's figure rides with the subscription basis")
+	assert.InDelta(t, 0.5, args["actual_cost_usd"], 1e-9)
 
 	su, ok := args["subscription_usage"].([]any)
 	require.True(t, ok)
@@ -1224,6 +1225,22 @@ func TestReportUsage_SubscriptionRun(t *testing.T) {
 	assert.Equal(t, "seven_day", w["window"])
 	assert.InDelta(t, 0.13, w["utilization"], 1e-9)
 	assert.Equal(t, "2026-11-18T07:00:00Z", w["resets_at"])
+}
+
+func TestReportUsage_SubscriptionRunZeroCostOmitsCost(t *testing.T) {
+	rec := newRecorder()
+	c := newTestClient(t, rec, "")
+
+	_, err := c.ReportUsage(context.Background(), "CMX-001", UsageReport{
+		Model: "claude-sonnet-5-5", PromptTokens: 4, CompletionTokens: 125,
+		CostBasis: CostBasisSubscription,
+	})
+	require.NoError(t, err)
+
+	args, ok := rec.get("report_usage")
+	require.True(t, ok)
+	assert.Equal(t, "subscription", args["cost_basis"])
+	assert.NotContains(t, args, "actual_cost_usd", "an interrupted process reports no figure")
 }
 
 func TestReportUsage_MeteredSendsNoSubscriptionArgs(t *testing.T) {

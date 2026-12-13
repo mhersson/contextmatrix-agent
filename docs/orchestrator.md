@@ -598,9 +598,11 @@ seat falls back as it does without a pin.
 
 ### Usage reports
 
-Usage is reported with `cost_basis: subscription` and the last-seen limit
-windows (`subscription_usage`), never a billed cost. The card total CM returns
-is notional (list-price) cost, and no ceiling applies to it.
+Usage is reported with `cost_basis: subscription`, the last-seen limit windows
+(`subscription_usage`) and, as `actual_cost_usd`, Claude Code's own
+API-equivalent figure for each `claude` process (omitted when it is 0). The
+figure is not billed money. CM's card total includes it, and no card ceiling
+applies to it (see [Budget](#budget)).
 
 ### Usage limit
 

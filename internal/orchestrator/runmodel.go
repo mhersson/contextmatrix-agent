@@ -273,8 +273,7 @@ func (o *run) spendAndReport(ctx context.Context, ledger *Ledger, targetCardID, 
 		Source:              "collector",
 	}
 	if o.d.Cfg.ClaudeCode {
-		// A subscription is never billed per token: the cost stays notional.
-		report.ActualCostUSD = 0
+		// ActualCostUSD is Claude Code's API-equivalent figure, not billed money.
 		report.CostBasis = cmclient.CostBasisSubscription
 		report.SubscriptionUsage = o.d.Executor.SubscriptionUsage()
 	}

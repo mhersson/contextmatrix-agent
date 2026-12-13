@@ -437,8 +437,9 @@ func (c *Client) Heartbeat(ctx context.Context, cardID string) error {
 }
 
 // UsageReport is one report_usage delta for a card. Model may be empty (the
-// server applies its default) and ActualCostUSD may be zero (the server uses
-// its rate table); both are omitted from the wire when unset.
+// server applies its default) and ActualCostUSD may be zero; both are omitted
+// from the wire when unset. Without a cost, CM prices a metered report at a
+// known price when it has one and never prices a subscription report.
 //
 // Phase, Step, and DurationMS are observability-only telemetry and require a CM
 // deployment that accepts them: the go-sdk MCP tool schemas are
@@ -447,10 +448,8 @@ func (c *Client) Heartbeat(ctx context.Context, cardID string) error {
 // the caller (spendAndReport), never fatal. Phase and Step are omitted when
 // empty; DurationMS is omitted when non-positive.
 type UsageReport struct {
-	// CostBasis is "subscription" on a subscription run, "" when metered. With
-	// it set ActualCostUSD is never sent: CM rejects the combination. It and
-	// SubscriptionUsage need a CM whose report_usage schema has them, so they
-	// ride only subscription runs.
+	// CostBasis is "subscription" on a subscription run, whose ActualCostUSD is
+	// Claude Code's API-equivalent figure; "" means metered.
 	CostBasis string
 	// SubscriptionUsage holds the last-seen limit windows; sent only with CostBasis.
 	SubscriptionUsage []SubscriptionUsage
@@ -502,7 +501,7 @@ func (c *Client) ReportUsage(ctx context.Context, cardID string, u UsageReport) 
 		args["cache_creation_tokens"] = u.CacheCreationTokens
 	}
 
-	if u.ActualCostUSD != 0 && u.CostBasis == "" {
+	if u.ActualCostUSD != 0 {
 		args["actual_cost_usd"] = u.ActualCostUSD
 	}
 
