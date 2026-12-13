@@ -490,12 +490,14 @@ per run as a `replay_excluded` state change naming the model and the reason.
 On an endpoint, one cumulative USD ceiling (`CMX_MAX_CARD_COST`, default 5.0)
 spans the orchestrator and every subagent. A breach parks the card - WIP pushed, card
 released, failed callback - it does not kill mid-turn. The ledger's floor is
-CM's server-priced card totals, synced from every `report_usage` response -
-the ceiling holds even when the gateway reports no per-call cost. Subtask runs
-report against the subtask cards, and CM does not roll that spend into the
-parent's total, so a resumed run also floors the ledger on the parent's and
-every subtask's reported total, finished subtasks included, before the first
-phase runs. Claude Code mode enforces no ceiling (see [Budget](#budget)).
+CM's server-priced card totals, synced from every `report_usage` response, so
+the ceiling holds when the gateway reports no per-call cost but CM knows the
+model's price. Usage priced neither way adds nothing, and the ceiling cannot
+bind on it. Subtask runs report against the subtask cards, and CM does not
+roll that spend into the parent's total, so a resumed run also floors the
+ledger on the parent's and every subtask's reported total, finished subtasks
+included, before the first phase runs. Claude Code mode enforces no ceiling
+(see [Budget](#budget)).
 
 ## How a run ends
 
@@ -598,9 +600,11 @@ seat falls back as it does without a pin.
 
 ### Usage reports
 
-Usage is reported with `cost_basis: subscription` and the last-seen limit
-windows (`subscription_usage`), never a billed cost. The card total CM returns
-is notional (list-price) cost, and no ceiling applies to it.
+Usage is reported with `cost_basis: subscription`, the last-seen limit windows
+(`subscription_usage`) and, as `actual_cost_usd`, Claude Code's own
+API-equivalent figure for each `claude` process (omitted when it is 0). The
+figure is not billed money. CM's card total includes it, and no card ceiling
+applies to it (see [Budget](#budget)).
 
 ### Usage limit
 

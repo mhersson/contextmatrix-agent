@@ -361,7 +361,9 @@ func TestInvestigateOnClaudeCode(t *testing.T) {
 	ws := clonedInvestigation(t, spec)
 
 	window := cmclient.SubscriptionUsage{Window: "five_hour", Utilization: 0.4}
-	ex := &fakeExecutor{res: reported(`{"diagnosis":"d","cause":"environment"}`), windows: []cmclient.SubscriptionUsage{window}}
+	res := reported(`{"diagnosis":"d","cause":"environment"}`)
+	res.TotalCostUSD = 0.42
+	ex := &fakeExecutor{res: res, windows: []cmclient.SubscriptionUsage{window}}
 
 	got, usage, err := investigate(t.Context(), ws, spec, in, modelDeps{executor: ex, redact: func(s string) string { return s }}, discardEmitter())
 	require.NoError(t, err)
@@ -374,6 +376,7 @@ func TestInvestigateOnClaudeCode(t *testing.T) {
 	require.Len(t, usage, 1)
 	assert.Equal(t, protocol.CostBasisSubscription, usage[0].CostBasis)
 	assert.Equal(t, []protocol.SubscriptionUsage{window}, usage[0].Subscription)
+	assert.InDelta(t, res.TotalCostUSD, usage[0].CostUSD, 1e-12)
 }
 
 func TestInvestigatePromptStatesTheStrongerCoderFact(t *testing.T) {

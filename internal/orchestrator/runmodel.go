@@ -249,7 +249,8 @@ func (c *lastReplyClient) record(resp llm.Response) {
 // advisory: warned as warnMsg with card_id, any extraAttrs, and the error -
 // never propagated. On success, the response's server-priced card total is
 // synced into the RUN ledger (o.ledger), which owns the card's ceiling. This is
-// what keeps the ceiling enforcing when a gateway reports no per-call cost.
+// what keeps the ceiling enforcing when a gateway reports no per-call cost but
+// CM knows the model's price.
 func (o *run) spendAndReport(ctx context.Context, ledger *Ledger, targetCardID, warnMsg string,
 	res harness.Result, configuredModel, step string, dur time.Duration, extraAttrs ...any,
 ) string {
@@ -273,8 +274,7 @@ func (o *run) spendAndReport(ctx context.Context, ledger *Ledger, targetCardID, 
 		Source:              "collector",
 	}
 	if o.d.Cfg.ClaudeCode {
-		// A subscription is never billed per token: the cost stays notional.
-		report.ActualCostUSD = 0
+		// ActualCostUSD is Claude Code's API-equivalent figure, not billed money.
 		report.CostBasis = cmclient.CostBasisSubscription
 		report.SubscriptionUsage = o.d.Executor.SubscriptionUsage()
 	}

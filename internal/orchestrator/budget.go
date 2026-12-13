@@ -27,8 +27,8 @@ func (e *BudgetExceededError) Error() string {
 //
 // The local scalar (seed + gateway-reported call costs) and the per-card
 // server-priced totals synced from report_usage responses are two independent
-// lower bounds on true spend; enforcement uses their max, so gateways that
-// omit per-call cost still meet the ceiling through CM's catalog pricing.
+// lower bounds on true spend; enforcement uses their max, so a gateway that
+// omits per-call cost still meets the ceiling when CM knows the model's price.
 //
 // The type and its methods are exported for the phase implementations and
 // tests; the Ledger itself is held only by the unexported run struct.

@@ -2,15 +2,12 @@ package runkind
 
 import (
 	"context"
-	"errors"
 
 	"github.com/mhersson/contextmatrix-agent/internal/orchestrator"
 	"github.com/mhersson/contextmatrix-harness/harness"
 	"github.com/mhersson/contextmatrix-harness/llm"
 	protocol "github.com/mhersson/contextmatrix-protocol"
 )
-
-var errUnpriced = errors.New("run kind: a model call has neither a gateway cost nor a list price")
 
 // meteredClient enforces a run kind's own ceiling: a run kind has no MCP key,
 // so nothing else prices its calls.
@@ -59,50 +56,44 @@ func (m *meteredClient) charge(req llm.Request, resp llm.Response, err error) (l
 	}
 
 	c, listed := m.prices[req.Model]
-
-	usd, priced := callCost(resp.Usage, c.PromptPricePerTok, c.CompletionPricePerTok, listed)
-	if !priced {
-		return resp, errUnpriced
-	}
-
-	m.ledger.Spend(usd)
+	m.ledger.Spend(callCost(resp.Usage, c.PromptPricePerTok, c.CompletionPricePerTok, listed))
 
 	return resp, nil
 }
 
 // callCost prices one call: the gateway's cost when reported, else the list
-// price of a listed model, else unpriced.
-func callCost(u llm.Usage, prompt, completion float64, listed bool) (usd float64, priced bool) {
+// price of a listed model, else 0, so the ceiling cannot bind for that call.
+func callCost(u llm.Usage, prompt, completion float64, listed bool) float64 {
 	if u.Cost > 0 {
-		return u.Cost, true
+		return u.Cost
 	}
 
 	if !listed {
-		return 0, false
+		return 0
 	}
 
 	// Cache tokens are priced as plain input: an upper bound, never an undercount.
 	in, cacheRead, cacheCreation := u.Buckets()
 
-	return float64(in+cacheRead+cacheCreation)*prompt + float64(u.CompletionTokens)*completion, true
+	return float64(in+cacheRead+cacheCreation)*prompt + float64(u.CompletionTokens)*completion
 }
 
 // usageRow is the terminal status's row for one model. On the endpoint the
 // cost is the gateway's sum only, so ContextMatrix applies its own estimate
-// when the gateway reported none.
+// when the gateway reported none; on Claude Code it is Claude Code's
+// API-equivalent figure, never billed money.
 func usageRow(model string, res harness.Result, claudeCode bool, windows []protocol.SubscriptionUsage) protocol.RunUsage {
 	row := protocol.RunUsage{Model: model, LogTokenUsage: protocol.LogTokenUsage{
 		InputTokens:       res.PromptTokens,
 		OutputTokens:      res.CompletionTokens,
 		CacheReadTokens:   res.CacheReadTokens,
 		CacheCreateTokens: res.CacheCreationTokens,
+		CostUSD:           res.TotalCostUSD,
 	}}
 
 	if claudeCode {
 		row.CostBasis = protocol.CostBasisSubscription
 		row.Subscription = windows
-	} else {
-		row.CostUSD = res.TotalCostUSD
 	}
 
 	return row

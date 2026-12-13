@@ -436,18 +436,19 @@ A model run kind has no MCP key, so it cannot report usage to the card.
 wrapped (`meteredClient`, `internal/runkind/spend.go`) and checks the ceiling
 before every call; a breach ends the run without making the call. Each call is
 charged at the gateway's cost, else at the list price from the payload's
-model list (`callCost`) when the call's model is listed, else the run
-ends with cause `error`, so the ceiling never goes blind. A listed model with
-zero prices is free. A list-priced call charges cache tokens at the prompt
+model list (`callCost`) when the call's model is listed, else at 0: the run
+proceeds, and the ceiling cannot bind for that call. A listed model with
+zero prices charges 0 too. A list-priced call charges cache tokens at the prompt
 price, an upper bound. On Claude Code there is no wrapper: the ceiling goes to
-the `claude` binary through the harness config's `MaxCostUSD`, and it charges
-the notional cost.
+the `claude` binary through the harness config's `MaxCostUSD`, and the binary
+enforces it on Claude Code's own API-equivalent figure.
 
 Usage goes back as per-model rows on the terminal status (`usageRow`). A row
 carries the model's tokens; on an endpoint its cost is the gateway's sum, and
 ContextMatrix applies its catalog estimate when that is 0. A Claude Code row
-carries the subscription cost basis and the usage windows, with no cost. The
-rows never reach the card's budget.
+carries Claude Code's API-equivalent figure, never billed money, with the
+subscription cost basis and the usage windows. The rows never reach the card's
+budget.
 
 ## Where it lives
 

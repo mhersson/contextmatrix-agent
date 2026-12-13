@@ -648,7 +648,7 @@ func TestRunModelCoderRunsInTheGivenScope(t *testing.T) {
 }
 
 func TestSpendAndReportSubscriptionRun(t *testing.T) {
-	ops := &fakeOps{taskContext: cmclient.TaskContext{}}
+	ops := &fakeOps{taskContext: cmclient.TaskContext{}, reportUsageTotal: 0.4}
 	rec := &recordingExec{windows: []cmclient.SubscriptionUsage{{Window: "seven_day", Utilization: 0.2}}}
 	d := planTestDeps(ops, &planLLM{})
 	d.Executor = rec
@@ -660,10 +660,10 @@ func TestSpendAndReportSubscriptionRun(t *testing.T) {
 
 	require.Len(t, ops.usageReports, 1)
 	u := ops.usageReports[0]
-	assert.Zero(t, u.ActualCostUSD)
+	assert.InDelta(t, 0.4, u.ActualCostUSD, 1e-9, "Claude Code's figure is reported")
 	assert.Equal(t, cmclient.CostBasisSubscription, u.CostBasis)
 	assert.Equal(t, rec.windows, u.SubscriptionUsage)
-	assert.InDelta(t, 0.4, o.ledger.Spent(), 1e-9, "the budget still meters notional cost")
+	assert.InDelta(t, 0.4, o.ledger.Spent(), 1e-9, "the ledger spends Claude Code's figure once")
 }
 
 func TestSpendAndReportMeteredRunUnchanged(t *testing.T) {

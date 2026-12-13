@@ -17,37 +17,31 @@ func TestCallCost(t *testing.T) {
 	tokens := llm.Usage{PromptTokens: 1000, CompletionTokens: 500}
 
 	tests := []struct {
-		name       string
-		usage      llm.Usage
-		listed     bool
-		wantUSD    float64
-		wantPriced bool
+		name    string
+		usage   llm.Usage
+		listed  bool
+		wantUSD float64
 	}{
-		{"gateway cost wins", llm.Usage{Cost: 0.02, PromptTokens: 1000}, true, 0.02, true},
-		{"gateway cost without a listing", llm.Usage{Cost: 0.02}, false, 0.02, true},
-		{"list price", tokens, true, 0.002, true},
+		{"gateway cost wins", llm.Usage{Cost: 0.02, PromptTokens: 1000}, true, 0.02},
+		{"gateway cost without a listing", llm.Usage{Cost: 0.02}, false, 0.02},
+		{"list price", tokens, true, 0.002},
 		{"cache buckets priced as input", llm.Usage{
 			PromptTokens: 1000, CompletionTokens: 500,
 			PromptTokensDetails: &llm.PromptTokensDetails{CachedTokens: 600, CacheWriteTokens: 100},
-		}, true, 0.002, true},
+		}, true, 0.002},
 		{"separate cache buckets", llm.Usage{
 			PromptTokens: 400, CompletionTokens: 500, CacheReadInputTokens: 500, CacheCreationInputTokens: 100,
-		}, true, 0.002, true},
-		{"unlisted and unreported", tokens, false, 0, false},
-		{"free listed model", llm.Usage{}, true, 0, true},
+		}, true, 0.002},
+		{"unlisted and unreported", tokens, false, 0},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			usd, priced := callCost(tt.usage, 1e-6, 2e-6, tt.listed)
-			assert.InDelta(t, tt.wantUSD, usd, 1e-12)
-			assert.Equal(t, tt.wantPriced, priced)
+			assert.InDelta(t, tt.wantUSD, callCost(tt.usage, 1e-6, 2e-6, tt.listed), 1e-12)
 		})
 	}
 
-	usd, priced := callCost(llm.Usage{PromptTokens: 5}, 0, 0, true)
-	assert.Zero(t, usd)
-	assert.True(t, priced)
+	assert.Zero(t, callCost(llm.Usage{PromptTokens: 5}, 0, 0, true))
 }
 
 type fakeLLM struct {
@@ -114,12 +108,17 @@ func TestMeteredClientPricesByListing(t *testing.T) {
 	require.ErrorAs(t, err, &be)
 }
 
-func TestMeteredClientEndsAnUnpricedRun(t *testing.T) {
-	next := &fakeLLM{resp: llm.Response{Usage: llm.Usage{PromptTokens: 10}}}
-	m := newMeteredClient(next, 1, &protocol.SelectionContext{})
+func TestMeteredClientChargesNothingForAnUnpricedCall(t *testing.T) {
+	next := &fakeLLM{resp: llm.Response{Usage: llm.Usage{PromptTokens: 10000}}}
+	m := newMeteredClient(next, 0.01, &protocol.SelectionContext{})
 
-	_, err := m.Send(t.Context(), llm.Request{Model: "vendor/unknown"})
-	require.ErrorIs(t, err, errUnpriced)
+	for range 3 {
+		_, err := m.Send(t.Context(), llm.Request{Model: "vendor/unknown"})
+		require.NoError(t, err)
+	}
+
+	assert.Equal(t, 3, next.calls)
+	assert.Zero(t, m.ledger.Spent())
 }
 
 func TestMeteredClientKeepsTheCallError(t *testing.T) {
@@ -159,6 +158,6 @@ func TestUsageRow(t *testing.T) {
 		got := usageRow("claude-opus-5-5", res, true, []protocol.SubscriptionUsage{window})
 		assert.Equal(t, protocol.CostBasisSubscription, got.CostBasis)
 		assert.Len(t, got.Subscription, 1)
-		assert.Zero(t, got.CostUSD)
+		assert.InDelta(t, res.TotalCostUSD, got.CostUSD, 1e-12)
 	})
 }
