@@ -96,7 +96,7 @@ func twoCoderRegistry() *registry.Registry {
 		{ID: "capable/default", ContextLength: 200000, SupportedParameters: []string{"tools"}},
 	}
 
-	return registry.NewRegistryFromParts(catalog, registry.Priors{}, nil, nil, "capable/default").
+	return registry.NewRegistryFromParts(catalog, nil, "capable/default").
 		WithRow(registry.RoleCoder, modelRow("alpha/coder", "beta/coder"))
 }
 
@@ -184,13 +184,12 @@ func TestExecuteParksWhenIncapableModelsDrainTheCatalog(t *testing.T) {
 	assert.NotContains(t, ops.recorded(), "CompleteTask:SUB-1")
 }
 
-// TestExecutePinnedIncapableModelExhaustsTheCap pins the path that still
-// reaches the re-selection cap end to end. An operator pin is honoured even
-// once it is excluded - the run never substitutes an auto-selected model for an
-// explicit choice - so a pinned model that cannot drive the tool loop is
-// re-selected until the cap stops it. Unpinned coders cannot reach this branch
-// any more: exclusions drain the row and the default, and the coder refuses
-// first.
+// TestExecutePinnedIncapableModelExhaustsTheCap pins the path that reaches the
+// re-selection cap end to end. An operator pin is honoured even once it is
+// excluded - the run never swaps an explicit choice for a row entry or the
+// channel default - so a pinned model that cannot drive the tool loop is
+// re-selected until the cap stops it. Unpinned coders cannot reach this branch:
+// exclusions drain the row and the default, and the coder refuses first.
 func TestExecutePinnedIncapableModelExhaustsTheCap(t *testing.T) {
 	const pin = "alpha/coder"
 
@@ -222,7 +221,7 @@ func TestExecutePinnedIncapableModelExhaustsTheCap(t *testing.T) {
 		assert.Equal(t, pin, m, "an excluded pin is still the pick; the cap is the only bound")
 	}
 
-	assert.False(t, modelsUsed(llmFake, "beta/coder"), "an auto-selected substitute must never replace a pin")
+	assert.False(t, modelsUsed(llmFake, "beta/coder"), "a row entry must never replace a pin")
 
 	// The model that spent the last attempt is reported to CM like any other:
 	// the blacklist call happens before the cap decision.
@@ -245,14 +244,7 @@ func reviewFixRegistry() *registry.Registry {
 		{ID: "capable/default", ContextLength: 200000, SupportedParameters: []string{"tools"}},
 	}
 
-	judge := 0.92
-	priors := registry.Priors{
-		Models: map[string]registry.PriorEntry{
-			"rev/judge": {Reviewer: &judge},
-		},
-	}
-
-	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "capable/default").
+	return registry.NewRegistryFromParts(catalog, nil, "capable/default").
 		WithRow(registry.RoleReviewer, modelRow("rev/judge")).
 		WithRow(registry.RoleCoder, modelRow("fix/alpha", "fix/beta"))
 }

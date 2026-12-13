@@ -10,14 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// rowsRegistry builds a registry from a payload carrying only the row model.
-func rowsRegistry(t *testing.T, claudeCode bool, rows *protocol.ModelRows, models []protocol.ModelInfo, blacklist ...string) *Registry {
-	t.Helper()
-
-	r, faults := FromSelection(&protocol.SelectionContext{Rows: rows, Models: models, Blacklist: blacklist}, "channel/default", false, claudeCode)
-	require.Empty(t, faults)
-
-	return r
+// rowsRegistry builds a registry from a payload of rows, a model list and a
+// blacklist.
+func rowsRegistry(claudeCode bool, rows *protocol.ModelRows, models []protocol.ModelInfo, blacklist ...string) *Registry {
+	return FromSelection(&protocol.SelectionContext{Rows: rows, Models: models, Blacklist: blacklist}, "channel/default", claudeCode)
 }
 
 func listed(slugs ...string) []protocol.ModelInfo {
@@ -137,7 +133,7 @@ func TestWalk(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := rowsRegistry(t, tt.claudeCode, tt.rows, tt.models, tt.blacklist...)
+			r := rowsRegistry(tt.claudeCode, tt.rows, tt.models, tt.blacklist...)
 
 			model, idx, ok := r.Walk(RoleCoder, tt.from, tt.skip, tt.estTokens)
 
@@ -150,7 +146,7 @@ func TestWalk(t *testing.T) {
 
 func TestNoRowsGivesNoRowForEveryRole(t *testing.T) {
 	for _, rows := range []*protocol.ModelRows{nil, {}} {
-		r := rowsRegistry(t, true, rows, listed("opus"))
+		r := rowsRegistry(true, rows, listed("opus"))
 
 		for _, role := range []Role{RoleOrchestrator, RoleCoder, RoleReviewer} {
 			assert.Nil(t, r.Row(role), role)
@@ -167,7 +163,7 @@ func TestNoRowsGivesNoRowForEveryRole(t *testing.T) {
 }
 
 func TestRowReadsEachRole(t *testing.T) {
-	r := rowsRegistry(t, false, &protocol.ModelRows{
+	r := rowsRegistry(false, &protocol.ModelRows{
 		Orchestrator: protocol.ModelRow{Models: []string{"o/one"}},
 		Coder:        protocol.ModelRow{Models: []string{"c/one", "c/two"}},
 		Reviewer:     protocol.ModelRow{Models: []string{"r/one"}},
@@ -225,7 +221,7 @@ func TestSeats(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := rowsRegistry(t, false, &protocol.ModelRows{Reviewer: protocol.ModelRow{Models: tt.row}}, listed(tt.row...))
+			r := rowsRegistry(false, &protocol.ModelRows{Reviewer: protocol.ModelRow{Models: tt.row}}, listed(tt.row...))
 
 			seats, broke := r.Seats(RoleReviewer, tt.n, tt.avoid, tt.skip, 0)
 
@@ -241,7 +237,7 @@ func TestSeats(t *testing.T) {
 }
 
 func TestSeatsCarryTheRowPick(t *testing.T) {
-	r := rowsRegistry(t, false, &protocol.ModelRows{Reviewer: protocol.ModelRow{Models: []string{"a/one"}}},
+	r := rowsRegistry(false, &protocol.ModelRows{Reviewer: protocol.ModelRow{Models: []string{"a/one"}}},
 		[]protocol.ModelInfo{{Slug: "a/one", ContextWindow: 131072}})
 
 	seats, _ := r.Seats(RoleReviewer, 1, nil, nil, 0)
@@ -249,9 +245,7 @@ func TestSeatsCarryTheRowPick(t *testing.T) {
 	require.Len(t, seats, 1)
 	assert.Equal(t, Pick{
 		ModelSpec: ModelSpec{Model: "a/one", ContextWindow: 131072},
-		Role:      RoleReviewer,
 		Source:    SourceRow,
-		OK:        true,
 	}, seats[0])
 }
 
@@ -274,40 +268,37 @@ func TestDefaultUsable(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := rowsRegistry(t, tt.claudeCode, nil, tt.models, tt.blacklist...)
+			r := rowsRegistry(tt.claudeCode, nil, tt.models, tt.blacklist...)
 
 			assert.Equal(t, tt.want, r.DefaultUsable(tt.skip))
 		})
 	}
 
 	t.Run("an empty default is not usable", func(t *testing.T) {
-		r, _ := FromSelection(nil, "", false, false)
+		r := FromSelection(nil, "", false)
 
 		assert.False(t, r.DefaultUsable(nil))
 	})
 }
 
 func TestDefaultIsTheChannelDefaultItWasBuiltWith(t *testing.T) {
-	assert.Equal(t, "channel/default", rowsRegistry(t, false, nil, nil).Default())
-	assert.Equal(t, "parts/default", NewRegistryFromParts(nil, Priors{}, nil, nil, "parts/default").Default())
+	assert.Equal(t, "channel/default", rowsRegistry(false, nil, nil).Default())
+	assert.Equal(t, "parts/default", NewRegistryFromParts(nil, nil, "parts/default").Default())
 	assert.Empty(t, (*Registry)(nil).Default())
 }
 
 func TestHasAndContextWindowReadTheModelList(t *testing.T) {
 	t.Run("endpoint keys by slug", func(t *testing.T) {
-		r, _ := FromSelection(&protocol.SelectionContext{
-			Candidates: []protocol.CandidateModel{{Slug: "candidate/only", ContextWindow: 400000, CoderPrior: 0.9}},
-			Models:     []protocol.ModelInfo{{Slug: "a/one", ContextWindow: 163840}},
-		}, "channel/default", false, false)
+		r := FromSelection(&protocol.SelectionContext{
+			Models: []protocol.ModelInfo{{Slug: "a/one", ContextWindow: 163840}},
+		}, "channel/default", false)
 
 		assert.True(t, r.Has("a/one"))
 		assert.Equal(t, 163840, r.ContextWindow("a/one"))
-		assert.False(t, r.Has("candidate/only"), "a candidate absent from the model list is not listed")
-		assert.Zero(t, r.ContextWindow("candidate/only"))
 	})
 
 	t.Run("Claude Code keys by the Claude Code ID", func(t *testing.T) {
-		r := rowsRegistry(t, true, nil, []protocol.ModelInfo{
+		r := rowsRegistry(true, nil, []protocol.ModelInfo{
 			{Slug: "claude-opus-5-5", ContextWindow: 1000000},
 			{Slug: "sonnet", ContextWindow: 900000},
 			{Slug: "claude-Bad_Form", ContextWindow: 1000000},
@@ -330,12 +321,12 @@ func TestRowEffort(t *testing.T) {
 		Coder:        protocol.ModelRow{Models: []string{"sonnet"}},
 	}
 
-	claude := rowsRegistry(t, true, rows, nil)
+	claude := rowsRegistry(true, rows, nil)
 	assert.Equal(t, "high", claude.RowEffort(RoleOrchestrator))
 	assert.Empty(t, claude.RowEffort(RoleCoder), "a row without an effort leaves it to the channel")
 	assert.Empty(t, claude.RowEffort(RoleReviewer), "no row, no effort")
 
-	endpoint := rowsRegistry(t, false, rows, nil)
+	endpoint := rowsRegistry(false, rows, nil)
 	assert.Empty(t, endpoint.RowEffort(RoleOrchestrator), "effort is Claude Code only")
 }
 
@@ -385,13 +376,13 @@ func TestNewRegistryFromPartsListsTheCatalog(t *testing.T) {
 		entry("black/listed", 1, 2, 128000),
 		{ID: "no/tools", ContextLength: 100000},
 	}
-	r := NewRegistryFromParts(cat, Priors{}, map[string]bool{"black/listed": true}, nil, "a/one")
+	r := NewRegistryFromParts(cat, map[string]bool{"black/listed": true}, "a/one")
 
 	assert.True(t, r.Has("a/one"))
 	assert.Equal(t, 200000, r.ContextWindow("a/one"))
 	assert.True(t, r.Has("black/listed"), "a blacklisted model is still listed")
 	assert.Equal(t, 128000, r.ContextWindow("black/listed"))
-	assert.False(t, r.Has("no/tools"), "the tools filter applies to the model list as to the candidates")
+	assert.False(t, r.Has("no/tools"), "a model without tool support is not listed")
 
 	assert.True(t, r.Usable("a/one", nil, 0))
 	assert.False(t, r.Usable("black/listed", nil, 0), "the blacklist reaches the row rule")
@@ -399,7 +390,7 @@ func TestNewRegistryFromPartsListsTheCatalog(t *testing.T) {
 }
 
 func TestWithRowsLeavesItsReceiverUnchanged(t *testing.T) {
-	base := NewRegistryFromParts(llm.Catalog{entry("a/one", 1, 1, 200000), entry("b/two", 1, 1, 200000)}, Priors{}, nil, nil, "a/one")
+	base := NewRegistryFromParts(llm.Catalog{entry("a/one", 1, 1, 200000), entry("b/two", 1, 1, 200000)}, nil, "a/one")
 
 	in := protocol.ModelRows{Coder: protocol.ModelRow{Models: []string{"b/two", "a/one"}}}
 	withRows := base.WithRows(in)
@@ -437,7 +428,7 @@ func TestWithRowReplacesOnlyThatRole(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			base := rowsRegistry(t, true, all, nil)
+			base := rowsRegistry(true, all, nil)
 			in := tt.row
 			in.Models = slices.Clone(tt.row.Models)
 
@@ -463,7 +454,7 @@ func TestWithRowReplacesOnlyThatRole(t *testing.T) {
 	}
 
 	t.Run("an unknown role changes nothing", func(t *testing.T) {
-		got := rowsRegistry(t, true, all, nil).WithRow(Role("judge"), protocol.ModelRow{Models: []string{"x/one"}})
+		got := rowsRegistry(true, all, nil).WithRow(Role("judge"), protocol.ModelRow{Models: []string{"x/one"}})
 
 		for role, models := range kept {
 			assert.Equal(t, models, got.Row(role))

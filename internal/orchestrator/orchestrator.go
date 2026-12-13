@@ -469,12 +469,10 @@ type run struct {
 	replayMu       sync.Mutex
 	replayExcluded map[string]bool
 
-	// shortfallWarned guards the once-per-run advisory for a selection that
-	// could not be served at the tier it asked for, keyed per phase, role and
-	// the requested -> met bar pair. shortfallMu guards it and NOTHING else, so
-	// an advisory never takes selMu.
-	shortfallMu     sync.Mutex
-	shortfallWarned map[string]bool
+	// noted holds the keys firstNote has marked this run. noteMu guards it and
+	// nothing else, so a note never takes selMu.
+	noteMu sync.Mutex
+	noted  map[string]bool
 
 	// lastReviewBase is the HEAD SHA captured at the end of the previous round's
 	// specialist review (mirrors CM's review-task workflow skill, which records
@@ -979,8 +977,9 @@ func truncateBytes(s string, n int) string {
 
 // reselectCap bounds in-run model re-selections per card. A model that emits
 // tool calls every turn but never forms valid arguments (harness-incapable) is
-// blacklisted and swapped for the next-best pick; after this many swaps the run
-// parks rather than churning through the catalog indefinitely.
+// blacklisted and swapped for the next usable row entry or the channel default;
+// after this many swaps the run parks rather than churning through the catalog
+// indefinitely.
 const reselectCap = 3
 
 // recoverIncapable handles a harness-incapable model encountered mid-phase: it

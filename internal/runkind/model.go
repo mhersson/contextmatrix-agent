@@ -109,8 +109,7 @@ func runModel(
 func modelConfig(spec Spec, redact func(string) string, maxTurns int) (harness.Config, string) {
 	base := worker.CapableDefault(spec.Model, spec.DefaultModel)
 
-	// Run kinds read no tier ladder, so a ladder fault does not apply here.
-	reg, _ := registry.FromSelection(spec.Selection, base, false, claudeCode(spec))
+	reg := registry.FromSelection(spec.Selection, base, claudeCode(spec))
 
 	model, _, ok := reg.Walk(registry.RoleOrchestrator, 0, nil, 0)
 	if !ok {

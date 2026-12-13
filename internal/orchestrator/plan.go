@@ -17,7 +17,8 @@ import (
 )
 
 // validTiers is the closed set of complexity tiers the planner may emit, for
-// both the overall card and each subtask. It drives reviewer selection later.
+// both the overall card and each subtask. It sizes turn budgets and gates mob
+// checkpoints.
 var validTiers = map[string]bool{"simple": true, "moderate": true, "complex": true, "critical": true}
 
 // maxSubtasks caps a single plan; a runaway decomposition is a planning bug,
@@ -488,9 +489,7 @@ func resolveOrchestratorModel(
 	pick := func(model string, src registry.PickSource) registry.Pick {
 		return registry.Pick{
 			ModelSpec: registry.ModelSpec{Model: model, ContextWindow: reg.ContextWindow(model)},
-			Role:      registry.RoleOrchestrator,
 			Source:    src,
-			OK:        true,
 		}
 	}
 

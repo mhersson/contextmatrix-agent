@@ -271,11 +271,10 @@ func serviceDefaults() serviceRaw {
 	}
 }
 
-// removedKey is a serve.yaml key whose setting moved to ContextMatrix. The
-// loader refuses each in any form - a map, an empty map, a null, a scalar,
-// the flat or nested CMX_ override - rather than ignore it: an operator who
-// still has one set would believe their value applies. Err names where the
-// setting lives now.
+// removedKey is a serve.yaml key the agent does not read. The loader refuses
+// each in any form - a map, an empty map, a null, a scalar, the flat or nested
+// CMX_ override - rather than ignore it: an operator who has one set would
+// believe their value applies. Err says where model selection is set.
 type removedKey struct {
 	key string
 	err error
@@ -285,11 +284,11 @@ type removedKey struct {
 var removedKeys = []removedKey{
 	{
 		key: "selector_tier_bars",
-		err: errors.New("selector_tier_bars is no longer read here: the tier ladders are set on the ContextMatrix admin page (Model selection) and arrive with each run"),
+		err: errors.New("selector_tier_bars is not read here: the models each role runs are set as per-role model rows on ContextMatrix's Model selection admin page"),
 	},
 	{
 		key: "selector_price_headroom",
-		err: errors.New("selector_price_headroom is no longer read here: the price headroom is set on the ContextMatrix admin page (Model selection) and arrives with each run"),
+		err: errors.New("selector_price_headroom is not read here: the models each role runs are set as per-role model rows on ContextMatrix's Model selection admin page"),
 	},
 }
 
@@ -354,7 +353,7 @@ func LoadService(path string) (*ServiceConfig, error) {
 	}
 
 	// Checked on the merged key set (env included) and before the unknown-key
-	// check, so a leftover is told where its setting lives now.
+	// check, so a leftover gets its own message rather than the unknown-key one.
 	for _, r := range removedKeys {
 		if k.Exists(r.key) {
 			return nil, r.err

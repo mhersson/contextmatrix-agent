@@ -227,7 +227,7 @@ func commandCheck(root, command string) harness.Check {
 
 // resolveWindow best-effort fetches the catalog and returns model's context
 // window (0 if unavailable, which disables context-limit detection).
-// run uses the pinned --model directly; no registry or complexity selection.
+// run uses the pinned --model directly, with no registry.
 func resolveWindow(ctx context.Context, client *llm.Client, model string) int {
 	cat, err := client.FetchCatalog(ctx)
 	if err != nil {

@@ -746,13 +746,13 @@ func (o *run) resolveCoderModel(ctx context.Context, sub subtaskRef, prompt stri
 	reg := o.d.Registry
 
 	if resolvePin(reg, o.tc.ModelCoder) {
-		// A pinned model is returned even if it is in o.excluded: we never override
-		// an explicit operator pin with an auto-selected substitute. A pinned model
-		// that is harness-incapable therefore keeps being re-selected, exhausts the
-		// re-selection cap, and parks - the blacklist still records it.
-		p := offLadderPick(reg, o.tc.ModelCoder, registry.RoleCoder, sub.Sizing.Bar, registry.SourcePinned)
+		// A pinned model is returned even if it is in o.excluded: an explicit
+		// operator pin is never swapped for a row entry or the channel default. A
+		// pinned model that is harness-incapable therefore keeps being re-selected,
+		// exhausts the re-selection cap, and parks - the blacklist still records it.
+		p := pinnedPick(reg, o.tc.ModelCoder)
 
-		o.noteShortfall(ctx, "coder", sub.ID, p)
+		o.notePick("coder", sub.ID, p)
 
 		return coderPick{Pick: p, rowIdx: notARowEntry}, nil
 	}
@@ -769,7 +769,7 @@ func (o *run) resolveCoderModel(ctx context.Context, sub subtaskRef, prompt stri
 		return coderPick{}, o.noModelError(sub.Coder, skip, est)
 	}
 
-	o.noteShortfall(ctx, "coder", sub.ID, cp.Pick)
+	o.notePick("coder", sub.ID, cp.Pick)
 
 	return cp, nil
 }
@@ -783,9 +783,7 @@ func (o *run) walkCoderRow(pos int, skip map[string]bool, estTokens int) (coderP
 	pick := func(model string, src registry.PickSource) registry.Pick {
 		return registry.Pick{
 			ModelSpec: registry.ModelSpec{Model: model, ContextWindow: reg.ContextWindow(model)},
-			Role:      registry.RoleCoder,
 			Source:    src,
-			OK:        true,
 		}
 	}
 

@@ -2,16 +2,15 @@ package orchestrator
 
 import (
 	"context"
+	"log/slog"
 
 	"github.com/mhersson/contextmatrix-agent/internal/registry"
 	"github.com/mhersson/contextmatrix-harness/events"
 )
 
-// modelSelectedKind records on the run transcript which model a phase ran on,
-// what the selector was asked for, and what the chosen model was worth. The
-// operator's capable default and the lowest tier bar routinely resolve to the
-// same slug, so the model name alone cannot separate a laddered pick from an
-// off-ladder fallback; source is what separates them.
+// modelSelectedKind records on the run transcript which model a phase ran on
+// and where it came from. A pin, a row entry and the channel default can name
+// the same slug, so the model alone cannot tell them apart; source does.
 //
 // events.Kind is a defined string type, so a repo-local kind needs no harness
 // change. The consumer is the durable transcript (the JSON-lines file a local
@@ -37,32 +36,44 @@ func emitModelSelection(emit *events.Emitter, phase, subtaskID string, p registr
 		"phase":   phase,
 		"subtask": subtaskID,
 		"model":   p.Model,
-		// Where the model came from: a rung of the ladder, an operator
-		// favorite, an operator pin, a row entry, or the channel default.
-		"source": p.Source.String(),
-		// The bar the phase asked for, which is what makes an unexercised
-		// tier visible across runs.
-		"tier_requested": string(p.RequestedTier),
-		// The strictest bar this model's own prior actually clears, "" when
-		// it has no prior. Without it a met request and a silently degraded
-		// one are the same line.
-		"met_tier": string(p.MetTier),
+		"source":  p.Source.String(),
 	})
 }
 
-// offLadderPick describes a coder or reviewer pin, a model chosen without
-// consulting the tier ladder. It carries the bar the seat is sized at, if any
-// (a reviewer pin has none), and no measured prior, because nothing scored
-// this slug against a bar - which is what keeps it out of the shortfall
-// advisory while still recording the choice on the transcript.
-func offLadderPick(reg *registry.Registry, model string, role registry.Role, tier registry.Tier, src registry.PickSource) registry.Pick {
+// notePick records one seat's pick: the model_selected transcript event and the
+// `selector: pick` log line.
+func (o *run) notePick(phase, subtaskID string, p registry.Pick) {
+	emitModelSelection(o.d.Emit, phase, subtaskID, p)
+
+	slog.Info("selector: pick",
+		"card_id", o.d.Cfg.CardID, "phase", phase, "model", p.Model,
+		"source", p.Source.String())
+}
+
+// firstNote reports whether key has not been noted yet on this run, marking it
+// noted. Safe from concurrent goroutines.
+func (o *run) firstNote(key string) bool {
+	o.noteMu.Lock()
+	defer o.noteMu.Unlock()
+
+	if o.noted == nil {
+		o.noted = map[string]bool{}
+	}
+
+	if o.noted[key] {
+		return false
+	}
+
+	o.noted[key] = true
+
+	return true
+}
+
+// pinnedPick is the pick for a coder or reviewer pin that applies to the run.
+func pinnedPick(reg *registry.Registry, model string) registry.Pick {
 	return registry.Pick{
-		Model:         model,
-		ContextWindow: reg.ContextWindow(model),
-		Role:          role,
-		RequestedTier: tier,
-		Source:        src,
-		OK:            true,
+		ModelSpec: registry.ModelSpec{Model: model, ContextWindow: reg.ContextWindow(model)},
+		Source:    registry.SourcePinned,
 	}
 }
 
@@ -131,10 +142,8 @@ func (o *run) reviewerSeats(n int, avoid map[string]bool, estTokens int) (seats 
 	for i := range seats {
 		seats[i] = registry.Pick{
 			ModelSpec: registry.ModelSpec{Model: def, ContextWindow: reg.ContextWindow(def)},
-			Role:      registry.RoleReviewer,
 			Source:    registry.SourceDefault,
 			Duplicate: i > 0,
-			OK:        true,
 		}
 	}
 

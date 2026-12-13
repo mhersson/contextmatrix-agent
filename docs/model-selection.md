@@ -8,7 +8,7 @@ discussion seats and the verify proposer run the reviewer row (Rows, below).
 
 ## Rows
 
-CM also sends each run a model row per role, the order in which the operator
+CM sends each run a model row per role, the order in which the operator
 wants that role's models tried. The registry reads the rows and walks them
 (`internal/registry/rows.go`). The orchestrator seats and the run kinds read
 the orchestrator row (Orchestrator seats, below); the subtask coder, the
@@ -210,51 +210,15 @@ replay use) comes from `models`. The key is the slug on the endpoint and the
 Claude Code ID on Claude Code, so `anthropic/claude-opus-5.5` finds
 `claude-opus-5-5` and a form the Claude Code check rejects is never found.
 
-## Tier selector inputs
+## Agent host settings
 
-CM's `SelectionContext` also carries the inputs of the shared tier selector
-(the `selection` package of `contextmatrix-protocol`): the candidate set with
-per-role quality priors, operator favorites, the per-role tier ladders
-(`tier_bars`) and the price headroom (`price_headroom`).
-`registry.FromSelection` builds the selector from them, but no seat picks
-from it; the worker reads it only to validate the ladders (below) and to log
-tier reachability at run start. Nothing is embedded in the binary, and the
-only host-side selection setting is `default_model`.
-
-The headroom is not configurable on the agent host. A `serve.yaml` that still
-carries the old `selector_price_headroom` key fails startup with a message
-naming the admin page; `contextmatrix-agent config validate <file>` reports the
-same error, so a live file can be checked before a deploy.
-
-## Tier ladders
-
-There is one ladder per role, coder and reviewer. The operator edits both on
-ContextMatrix's admin page (Model selection); CM sends them with each run as
-`SelectionContext.TierBars`, role name to tier name to bar. A role CM sends
-nothing for uses the built-in bars, which both roles share: simple 0.50,
-moderate 0.76, complex 0.82, critical 0.90. A partial ladder merges over the
-built-in bars. No seat picks by tier, so neither ladder picks a model; both
-are validated.
-
-The agent validates each role's ladder with the shared rule (known tier
-names, every bar in [0,1], non-decreasing from simple to critical). A ladder
-that fails falls back to the built-in bars for that role only, the other
-role's ladder still applies, the run never fails on it, and the card gets
-one log line per failed role:
-
-```text
-selector: reviewer tier ladder from the payload did not validate (tier bars: ladder must not decrease: moderate 0.76 is below simple 0.9) - using the built-in bars
-```
-
-The ladder is not configurable on the agent host. A `serve.yaml` that still
-carries the old `selector_tier_bars` key fails startup with a message naming
-the admin page.
-
-## max_capability
-
-A per-card `max_capability` flag (trigger payload, the `maxCapability` argument
-of `registry.FromSelection`) reaches only the tier selector, so it changes no
-pick.
+The only selection setting on the agent host is `default_model`
+(`CMX_DEFAULT_MODEL`, the serve-config default under Channel default and
+effort, above). No rows, model list or blacklist is built into the binary; the
+only built-in model is the compiled-in channel default. A `serve.yaml` that
+carries `selector_tier_bars` or `selector_price_headroom` fails startup, and
+`contextmatrix-agent config validate <file>` reports the same error, so a live
+file can be checked before a deploy.
 
 ## Pins
 
@@ -283,14 +247,10 @@ verify proposer pick writes one `slog` INFO line, `selector: pick`, with
 `card_id`, `phase`, `model` and `source` (as on the transcript, below):
 
 ```text
-selector: pick card_id=... phase="mob review" model=rev/beta \
-  requested_tier="" met_tier="" bar=0 prior=0 has_prior=false source=row
+selector: pick card_id=... phase="mob review" model=rev/beta source=row
 ```
 
-No seat is scored against a bar, so `met_tier`, `bar`, `prior` and `has_prior`
-are empty or zero, and `requested_tier` is set only on a coder pin, which
-carries the bar the seat is sized at. The orchestrator seats write no pick
-line.
+The orchestrator seats write no pick line.
 
 ## Picks on the transcript
 
@@ -302,21 +262,18 @@ pick under the phases `plan decision`, `review gate`,
 `pr_gates` (Copilot triage):
 
 ```json
-{"seq":48,"kind":"model_selected","time":"2026-02-14T10:00:00Z","data":{"phase":"integrate","subtask":"","model":"anthropic/claude-sonnet","source":"row","tier_requested":"","met_tier":""}}
+{"seq":48,"kind":"model_selected","time":"2026-02-14T10:00:00Z","data":{"phase":"integrate","subtask":"","model":"anthropic/claude-sonnet","source":"row"}}
 ```
 
 `source` is `row` when an orchestrator-row entry ran, `pinned` when a card pin
 that applies chose the model, and `capable-default` for the channel default
 (payload default or serve-config fallback - `PickSource` does not separate the
-two). `subtask` is empty for these card-level phases, and `tier_requested` and
-`met_tier` are empty because nothing scored the model against a bar. Emitting
-the event does not change which model is chosen or whether the pin note fires.
+two). `subtask` is empty for these card-level phases. Emitting the event does
+not change which model is chosen or whether the pin note fires.
 
 The subtask coder (phase `coder`, with its subtask), every fix coder (phase
 `fix coder`: the pre-commit verify fix and the card's fix rounds), every review
 panel seat (phase `review panel`), every mob discussion seat (phase
 `mob plan`, `mob review` or `mob checkpoint`), one event per seat, and the
 verify proposer (phase `verify propose`) record the same event. Their events
-carry `source` `row`, `pinned` or `capable-default` and an empty `met_tier`;
-`tier_requested` is empty except on a coder pin, which carries the bar the seat
-ran at.
+carry `source` `row`, `pinned` or `capable-default`.

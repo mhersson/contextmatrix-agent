@@ -676,7 +676,7 @@ func blacklistedCoderRowRegistry(blacklisted []string, row ...string) *registry.
 		bl[m] = true
 	}
 
-	return registry.NewRegistryFromParts(cat, registry.Priors{}, bl, nil, "default/model").
+	return registry.NewRegistryFromParts(cat, bl, "default/model").
 		WithRow(registry.RoleCoder, modelRow(row...))
 }
 
@@ -2078,10 +2078,8 @@ func TestCoderPromptParentSlotOmitsRecordedHistory(t *testing.T) {
 // unresolvable coder pin reaches the card exactly once per run, however many
 // subtasks resolve a coder, and does not become the model selected.
 //
-// The count is taken over the lines that NAME the pin. The card log also
-// carries tier-shortfall advisories, deduped on their own key and therefore
-// one per distinct requested tier, so a total-line count would be measuring a
-// different guarantee and would move whenever an unrelated advisory is added.
+// The count is taken over the lines that name the pin, so an unrelated card
+// note cannot move it.
 func TestResolveCoderModelPinMissingAdvisory(t *testing.T) {
 	const missingPin = "pinned/missing" // not in planTestCatalog
 
@@ -2113,9 +2111,9 @@ func TestResolveCoderModelPinMissingAdvisory(t *testing.T) {
 	require.Len(t, pinAdvisories, 1, "exactly one advisory log for the missing pin")
 }
 
-// TestResolveCoderModelPinResolvableNoAdvisory proves that a resolvable coder
-// pin produces zero advisory log entries.
-func TestResolveCoderModelPinResolvableNoAdvisory(t *testing.T) {
+// TestResolveCoderModelApplyingPinWritesNoPinNote proves that a coder pin that
+// applies to the run writes nothing to the card log.
+func TestResolveCoderModelApplyingPinWritesNoPinNote(t *testing.T) {
 	ops := &fakeOps{}
 	d := execTestDeps(ops, &fakeGit{}, &planLLM{})
 	o := newExecRun(d, nil, 5)
@@ -2123,11 +2121,16 @@ func TestResolveCoderModelPinResolvableNoAdvisory(t *testing.T) {
 
 	o.tc.ModelCoder = "pinned/model" // IS in planTestCatalog
 
-	_, _ = o.resolveCoderModel(ctx, subtaskRef{ID: "SUB-1", Title: "First", Sizing: seedSizing("simple")}, "prompt1")
-	_, _ = o.resolveCoderModel(ctx, subtaskRef{ID: "SUB-2", Title: "Second", Sizing: seedSizing("moderate")}, "prompt2")
+	for _, sub := range []subtaskRef{
+		{ID: "SUB-1", Title: "First", Sizing: seedSizing("simple")},
+		{ID: "SUB-2", Title: "Second", Sizing: seedSizing("moderate")},
+	} {
+		pick, err := o.resolveCoderModel(ctx, sub, "prompt")
+		require.NoError(t, err)
+		assert.Equal(t, "pinned/model", pick.Model)
+	}
 
-	// No advisory logs because the pin is resolvable.
-	assert.Empty(t, ops.logs, "resolvable pin produces no advisory logs")
+	assert.Empty(t, ops.logs, "a pin that applies writes no pin note")
 }
 
 // TestResolveCoderModelParksOnlyWhenEvenTheDefaultIsBarred pins the narrow
@@ -2173,8 +2176,8 @@ func TestResolveCoderModelParksOnlyWhenEvenTheDefaultIsBarred(t *testing.T) {
 
 	t.Run("a blacklisted default parks the run", func(t *testing.T) {
 		d := execTestDeps(&fakeOps{}, &fakeGit{}, &planLLM{})
-		d.Registry = registry.NewRegistryFromParts(planTestCatalog(), registry.Priors{},
-			map[string]bool{"default/model": true, "payload/model": true}, nil, "default/model").
+		d.Registry = registry.NewRegistryFromParts(planTestCatalog(),
+			map[string]bool{"default/model": true, "payload/model": true}, "default/model").
 			WithRow(registry.RoleCoder, modelRow("payload/model"))
 		o := newExecRun(d, nil, 5)
 
@@ -2208,7 +2211,7 @@ func TestNoModelErrorNamesTheWindowWhenThatIsTheCause(t *testing.T) {
 					{ID: "small/window", ContextLength: 8000, SupportedParameters: []string{"tools"}},
 					{ID: "tiny/default", ContextLength: 8000, SupportedParameters: []string{"tools"}},
 				},
-				registry.Priors{}, nil, nil, "tiny/default").
+				nil, "tiny/default").
 				WithRow(registry.RoleCoder, modelRow("small/window"))
 			o := newExecRun(d, nil, 5)
 			o.excluded = tt.excluded
@@ -2223,101 +2226,6 @@ func TestNoModelErrorNamesTheWindowWhenThatIsTheCause(t *testing.T) {
 			assert.Equal(t, tt.wantWindow, nme.WindowLimited)
 		})
 	}
-}
-
-// belowBarPick is a selection that asked for complex and cleared only moderate:
-// the shape the shortfall advisory reports. No coder seat produces one - a
-// row pick asks for no tier - so the advisory tests feed it in directly.
-func belowBarPick() registry.Pick {
-	return registry.Pick{
-		ModelSpec:     registry.ModelSpec{Model: "mid/model"},
-		Role:          registry.RoleCoder,
-		RequestedTier: registry.TierComplex,
-		MetTier:       registry.TierModerate,
-		HasPrior:      true,
-		Prior:         0.78,
-		OK:            true,
-	}
-}
-
-// TestShortfallAdvisoryIsOncePerPhaseRoleAndTier mirrors the pin-advisory
-// guard: the fixed-tier callers ask for the same tier on every call and the
-// card's activity log is capped, so an undeduped advisory would evict real
-// history. A distinct requested bar is a distinct fact and earns its own line.
-func TestShortfallAdvisoryIsOncePerPhaseRoleAndTier(t *testing.T) {
-	t.Run("repeated selections at one tier advise once", func(t *testing.T) {
-		ops := &fakeOps{}
-		o := newExecRun(execTestDeps(ops, &fakeGit{}, &planLLM{}), nil, 5)
-		ctx := context.Background()
-
-		for _, id := range []string{"SUB-1", "SUB-2", "SUB-3"} {
-			o.noteShortfall(ctx, "coder", id, belowBarPick())
-		}
-
-		require.Len(t, ops.logs, 1,
-			"one shortfall advisory across repeated same-tier selections; logs=%v", ops.logs)
-		assert.Contains(t, ops.logs[0], "mid/model")
-	})
-
-	t.Run("two requested tiers in one phase advise separately", func(t *testing.T) {
-		ops := &fakeOps{}
-		o := newExecRun(execTestDeps(ops, &fakeGit{}, &planLLM{}), nil, 5)
-		ctx := context.Background()
-
-		critical := belowBarPick()
-		critical.RequestedTier = registry.TierCritical
-
-		o.noteShortfall(ctx, "coder", "SUB-1", belowBarPick())
-		o.noteShortfall(ctx, "coder", "SUB-2", critical)
-
-		require.Len(t, ops.logs, 2,
-			"a different requested bar is a different fact and earns its own line; logs=%v", ops.logs)
-	})
-}
-
-// TestShortfallAdvisoryNeverTakesTheSelectionLock observes the lock directly
-// instead of through a behaviour that happens to break: hold the selection
-// lock, raise an advisory from another goroutine, and wait. It returns only if
-// the advisory takes some other mutex.
-func TestShortfallAdvisoryNeverTakesTheSelectionLock(t *testing.T) {
-	o := newExecRun(execTestDeps(&fakeOps{}, &fakeGit{}, &planLLM{}), nil, 5)
-
-	o.selMu.Lock()
-	defer o.selMu.Unlock()
-
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
-
-		o.noteShortfall(context.Background(), "probe", "", belowBarPick())
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the shortfall advisory blocked on the selection lock")
-	}
-}
-
-// TestUnmeasuredPickReportsNoPriorRatherThanZero pins the difference HasPrior
-// exists to carry, at the point where it reaches a human. A model with no
-// rating that falls short of its bar must not be reported as "prior 0.00",
-// which tells an operator their model rated worst possible.
-func TestUnmeasuredPickReportsNoPriorRatherThanZero(t *testing.T) {
-	ops := &fakeOps{}
-	o := newExecRun(execTestDeps(ops, &fakeGit{}, &planLLM{}), nil, 5)
-
-	unmeasured := belowBarPick()
-	unmeasured.MetTier, unmeasured.HasPrior, unmeasured.Prior = "", false, 0
-
-	o.noteShortfall(context.Background(), "coder", "SUB-1", unmeasured)
-
-	require.Len(t, ops.logs, 1, "logs=%v", ops.logs)
-	// The advisory is written and never read back, so its own text is the
-	// only observable this path has.
-	assert.Contains(t, ops.logs[0], "no measured prior",
-		"nothing measured this model, so no number may be printed for it; logs=%v", ops.logs)
 }
 
 // verifyCall is one recorded invocation of the verify exec seam: everything a
@@ -3366,10 +3274,9 @@ func TestCoderSeatsRunAtTheCoderRowsEffort(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reg, faults := registry.FromSelection(&protocol.SelectionContext{
+			reg := registry.FromSelection(&protocol.SelectionContext{
 				Rows: &protocol.ModelRows{Coder: protocol.ModelRow{Models: []string{"sonnet", "opus"}, Effort: "max"}},
-			}, "haiku", false, true)
-			require.Empty(t, faults)
+			}, "haiku", true)
 
 			rec := &recordingExec{}
 			d := execTestDeps(&fakeOps{}, &fakeGit{committed: true}, &planLLM{})
@@ -3410,10 +3317,9 @@ func TestCardFixRoundsRunAtTheCoderRowsEffort(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reg, faults := registry.FromSelection(&protocol.SelectionContext{
+			reg := registry.FromSelection(&protocol.SelectionContext{
 				Rows: &protocol.ModelRows{Coder: protocol.ModelRow{Models: []string{"sonnet", "opus"}, Effort: "max"}},
-			}, "haiku", false, true)
-			require.Empty(t, faults)
+			}, "haiku", true)
 
 			rec := &recordingExec{}
 			d := reviewTestDeps(t, &fakeOps{}, &fakeGit{committed: true}, &planLLM{}, reg)
@@ -3468,7 +3374,7 @@ func TestVerifyFixWalksTheCoderRow(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			d := execTestDeps(&fakeOps{}, &fakeGit{}, &planLLM{})
-			d.Registry = registry.NewRegistryFromParts(cat, registry.Priors{}, nil, nil, "default/model").
+			d.Registry = registry.NewRegistryFromParts(cat, nil, "default/model").
 				WithRow(registry.RoleCoder, modelRow(tt.row...))
 			o := newExecRun(d, nil, 0)
 			o.excluded = tt.excluded

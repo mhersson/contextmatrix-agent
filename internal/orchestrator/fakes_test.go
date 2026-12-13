@@ -1033,7 +1033,7 @@ func planTestCatalog() llm.Catalog {
 }
 
 func planTestRegistry() *registry.Registry {
-	return registry.NewRegistryFromParts(planTestCatalog(), registry.Priors{}, nil, nil, "default/model")
+	return registry.NewRegistryFromParts(planTestCatalog(), nil, "default/model")
 }
 
 // modelRow is a row of models with no effort.

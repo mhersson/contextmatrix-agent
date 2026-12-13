@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"testing"
 	"time"
 
@@ -813,15 +814,23 @@ func TestServiceMetricsToken_FromEnv(t *testing.T) {
 	assert.Equal(t, "scrape-token", cfg.MetricsToken)
 }
 
-// TestServiceLoadRefusesTheRemovedSelectorTierBarsKey pins the cut-over:
-// the ladder moved to ContextMatrix, and a serve.yaml that still carries the
-// key must stop startup with a message naming where the ladder lives now,
-// whatever shape the leftover has. Ignoring it would let an operator believe
-// their bars still apply.
+// requireRefused asserts that startup failed with key's own removed-key
+// refusal, not the generic unknown-key error that also names it.
+func requireRefused(t *testing.T, err error, key string) {
+	t.Helper()
+
+	i := slices.IndexFunc(removedKeys, func(r removedKey) bool { return r.key == key })
+	require.GreaterOrEqual(t, i, 0, "%s is not a removed key", key)
+	require.ErrorIs(t, err, removedKeys[i].err)
+}
+
+// A serve.yaml that carries selector_tier_bars must stop startup with an error
+// naming the key, whatever shape the leftover has. Ignoring it would let an
+// operator believe their bars apply.
 func TestServiceLoadRefusesTheRemovedSelectorTierBarsKey(t *testing.T) {
 	clearServiceEnv(t)
 
-	const want = "selector_tier_bars is no longer read here: the tier ladders are set on the ContextMatrix admin page (Model selection) and arrive with each run"
+	const key = "selector_tier_bars"
 
 	write := func(t *testing.T, body string) string {
 		t.Helper()
@@ -834,36 +843,31 @@ func TestServiceLoadRefusesTheRemovedSelectorTierBarsKey(t *testing.T) {
 
 	t.Run("a ladder in the file", func(t *testing.T) {
 		_, err := LoadService(write(t, "contextmatrix_url: http://cm:8080\nselector_tier_bars:\n  critical: 0.95\n"))
-		require.Error(t, err)
-		assert.Equal(t, want, err.Error())
+		requireRefused(t, err, key)
 	})
 
 	t.Run("an empty map from an older generated file", func(t *testing.T) {
 		_, err := LoadService(write(t, "contextmatrix_url: http://cm:8080\nselector_tier_bars: {}\n"))
-		require.Error(t, err)
-		assert.Equal(t, want, err.Error())
+		requireRefused(t, err, key)
 	})
 
 	t.Run("a null value", func(t *testing.T) {
 		_, err := LoadService(write(t, "contextmatrix_url: http://cm:8080\nselector_tier_bars:\n"))
-		require.Error(t, err)
-		assert.Equal(t, want, err.Error())
+		requireRefused(t, err, key)
 	})
 
 	t.Run("the nested env override", func(t *testing.T) {
 		t.Setenv("CMX_SELECTOR_TIER_BARS__CRITICAL", "0.95")
 
 		_, err := LoadService(write(t, "contextmatrix_url: http://cm:8080\n"))
-		require.Error(t, err)
-		assert.Equal(t, want, err.Error())
+		requireRefused(t, err, key)
 	})
 
 	t.Run("the flat env form", func(t *testing.T) {
 		t.Setenv("CMX_SELECTOR_TIER_BARS", `{"critical":0.95}`)
 
 		_, err := LoadService(write(t, "contextmatrix_url: http://cm:8080\n"))
-		require.Error(t, err)
-		assert.Equal(t, want, err.Error())
+		requireRefused(t, err, key)
 	})
 
 	t.Run("a file without the key loads", func(t *testing.T) {
@@ -873,13 +877,13 @@ func TestServiceLoadRefusesTheRemovedSelectorTierBarsKey(t *testing.T) {
 	})
 }
 
-// The price headroom moved to ContextMatrix after the ladders did. A serve.yaml
-// that still carries the key must stop startup, whatever the leftover holds
-// (a value, the built-in 1.5, a 0, a null) and whichever surface set it.
+// A serve.yaml that carries selector_price_headroom must stop startup, whatever
+// the leftover holds (a value, the built-in 1.5, a 0, a null) and whichever
+// surface set it.
 func TestServiceLoadRefusesTheRemovedSelectorPriceHeadroomKey(t *testing.T) {
 	clearServiceEnv(t)
 
-	const want = "selector_price_headroom is no longer read here: the price headroom is set on the ContextMatrix admin page (Model selection) and arrives with each run"
+	const key = "selector_price_headroom"
 
 	write := func(t *testing.T, body string) string {
 		t.Helper()
@@ -898,8 +902,7 @@ func TestServiceLoadRefusesTheRemovedSelectorPriceHeadroomKey(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := LoadService(write(t, body))
-			require.Error(t, err)
-			assert.Equal(t, want, err.Error())
+			requireRefused(t, err, key)
 		})
 	}
 
@@ -907,14 +910,12 @@ func TestServiceLoadRefusesTheRemovedSelectorPriceHeadroomKey(t *testing.T) {
 		t.Setenv("CMX_SELECTOR_PRICE_HEADROOM", "1.5")
 
 		_, err := LoadService(write(t, "contextmatrix_url: http://cm:8080\n"))
-		require.Error(t, err)
-		assert.Equal(t, want, err.Error())
+		requireRefused(t, err, key)
 	})
 
-	t.Run("the tier-bars refusal still wins when both are present", func(t *testing.T) {
+	t.Run("the tier-bars refusal wins when both are present", func(t *testing.T) {
 		_, err := LoadService(write(t, "contextmatrix_url: http://cm:8080\nselector_tier_bars: {}\nselector_price_headroom: 1.5\n"))
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "selector_tier_bars is no longer read here")
+		requireRefused(t, err, "selector_tier_bars")
 	})
 }
 

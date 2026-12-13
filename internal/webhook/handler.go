@@ -577,10 +577,6 @@ func (s *Server) buildLaunchSpec(p protocol.TriggerPayload, correlationID, skill
 		"CM_MCP_API_KEY=" + mcpKey,
 	}
 
-	if p.MaxCapability {
-		env = append(env, "CM_MAX_CAPABILITY=true")
-	}
-
 	if p.POC {
 		env = append(env, "CM_POC=true")
 	}

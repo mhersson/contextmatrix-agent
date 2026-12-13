@@ -12,9 +12,9 @@ claiming the card, working the code in a target repository, and reporting
 progress back to the board over MCP.
 
 It is for operators who run [ContextMatrix](https://github.com/mhersson/contextmatrix)
-and want model-flexible, cost-optimized autonomous execution: any
-OpenAI-compatible model per role - operator-ordered model rows for the
-orchestrator, coder and reviewer roles - rather than a hard-coded vendor.
+and want model-flexible autonomous execution: operator-ordered model rows for
+the orchestrator, coder and reviewer roles, run on any OpenAI-compatible
+endpoint or on Claude Code, rather than a hard-coded vendor.
 
 ## How it fits ContextMatrix
 
@@ -313,12 +313,6 @@ When a role's row gives nothing usable, the **channel default** runs. It
 resolves with precedence: the trigger payload's `model` first, then the
 service's `default_model` (`CMX_DEFAULT_MODEL`), then the compiled-in
 `deepseek/deepseek-v4-flash`.
-
-Each trigger payload's `SelectionContext` also carries the shared tier
-selector's inputs (candidates with per-role quality priors, operator
-favorites, per-role tier ladders and the price headroom), and the card may set
-`max_capability`; `registry.FromSelection` builds the selector from them, but
-no seat picks from it.
 
 The blacklist is self-learning: when a model proves harness-incapable mid-run
 (for example, it cannot reliably call tools), the agent reports it back so it is
