@@ -157,7 +157,7 @@ func TestSpawnSubagentsReplaysPerChildModel(t *testing.T) {
 
 			o := replayRun(client, true)
 
-			results, err := o.spawnSubagents(t.Context(), client, t.TempDir(), specs, harness.SubagentOpts{})
+			results, err := o.spawnSubagents(t.Context(), client, t.TempDir(), "", specs, harness.SubagentOpts{})
 			require.NoError(t, err)
 			require.Len(t, results, len(tt.models))
 
@@ -202,7 +202,7 @@ func TestSpawnSubagentsFanOutCount(t *testing.T) {
 				specs[i] = harness.SubagentSpec{Role: m, Prompt: "review", Model: m}
 			}
 
-			_, err := o.spawnSubagents(t.Context(), client, t.TempDir(), specs, harness.SubagentOpts{})
+			_, err := o.spawnSubagents(t.Context(), client, t.TempDir(), "", specs, harness.SubagentOpts{})
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, strings.Count(transcript.String(), `"spawn_subagents"`))
 		})
@@ -313,13 +313,15 @@ func TestSpawnSubagentsFansOutThroughTheExecutor(t *testing.T) {
 		{Role: "c", Model: "wide/model"},
 	}
 
-	results, err := o.spawnSubagents(t.Context(), &planLLM{}, "/ws/main", specs, harness.SubagentOpts{})
+	results, err := o.spawnSubagents(t.Context(), &planLLM{}, "/ws/main", "high", specs, harness.SubagentOpts{})
 	require.NoError(t, err)
+	require.Len(t, rec.fanouts, 2, "the replay split sends one fan-out per side")
 
 	var roles []string
 
 	for _, f := range rec.fanouts {
 		assert.Equal(t, "/ws/main", f.Root)
+		assert.Equal(t, "high", f.Effort, "both halves of a split carry the effort")
 
 		for _, s := range f.Specs {
 			roles = append(roles, s.Role)
@@ -345,10 +347,11 @@ func TestSpawnSubagentsClaudeCodeSendsOneFanout(t *testing.T) {
 		{Role: "c", Model: "wide/model"},
 	}
 
-	results, err := o.spawnSubagents(t.Context(), &planLLM{}, "/ws/main", specs, harness.SubagentOpts{})
+	results, err := o.spawnSubagents(t.Context(), &planLLM{}, "/ws/main", "high", specs, harness.SubagentOpts{})
 	require.NoError(t, err)
 	require.Len(t, rec.fanouts, 1)
 	assert.Len(t, rec.fanouts[0].Specs, 3)
+	assert.Equal(t, "high", rec.fanouts[0].Effort)
 
 	var roles []string
 	for _, r := range results {

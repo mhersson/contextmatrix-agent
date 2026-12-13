@@ -3870,12 +3870,12 @@ func TestPRGates_ReEnteredCIGateRemembersEarlierChecks(t *testing.T) {
 
 // TestCopilotGate_FixRoundNoChangeParks: a Copilot fix round whose fix commits
 // nothing parks with the no-change reason instead of cycling to the rounds cap,
-// once the one-step retry the bar raise buys is already spent (see
+// once the one retry a first no-op round buys is already spent (see
 // TestCopilotGate_NoChangeRaisesTheBarBeforeParking for that retry itself). The
 // bar counter is shared with the review loop and the CI gate, so a card whose
-// rounds already escalated has had a stronger fixer tried on it and parks here
-// on the first no-op round. The fakeGit defaults to committed=false, producing
-// a no-change outcome.
+// rounds already failed a fix has had its next fixer tried and parks here on
+// the first no-op round. The fakeGit defaults to committed=false, producing a
+// no-change outcome.
 func TestCopilotGate_FixRoundNoChangeParks(t *testing.T) {
 	ops := &fakeOps{}
 	gates := &fakeGates{
@@ -3914,7 +3914,8 @@ func TestCopilotGate_FixRoundNoChangeParks(t *testing.T) {
 
 // TestCopilotGate_NoChangeRaisesTheBarBeforeParking: a Copilot fix round that
 // produced no change is QUALITY evidence, and one more round is already funded
-// by gatesRoundsCap - so the gate spends it on a stronger fixer instead of
+// by gatesRoundsCap - so the gate charges a failed round, which moves the fix
+// position, and spends the round on the next coder-row entry instead of
 // parking without ever having tried one, mirroring the CI gate's rule (see
 // TestCIGate_NoChangeRaisesTheBarBeforeParking). The repeated VALID finding on
 // the unchanged head buys the second round without a fresh triage call.
@@ -3936,9 +3937,9 @@ func TestCopilotGate_NoChangeRaisesTheBarBeforeParking(t *testing.T) {
 	}}
 
 	o := prGateRun(ops, gates, git, client, copilotGateContext("No change", "body"), 0)
-	// A pool with a second coder in it, so the round the bar raise buys has a
-	// model to run: the default gate registry carries one, and round 2's pick
-	// excludes round 1's failed fixer.
+	// A two-entry coder row, so the retry runs the next entry: on the default
+	// gate registry's channel default it would resolve the fixer that failed
+	// and park.
 	o.d.Registry = reviewFixRegistry()
 
 	var parked *GatesParkedError
@@ -3946,10 +3947,14 @@ func TestCopilotGate_NoChangeRaisesTheBarBeforeParking(t *testing.T) {
 	assert.Contains(t, parked.Reason, "Copilot fix produced no change",
 		"the park reason names the no-change outcome; reason=%q", parked.Reason)
 
-	assert.Equal(t, 1, o.fixBarSteps, "the second round got a stronger fixer")
+	assert.Equal(t, 1, o.fixBarSteps, "the no-change round was charged once")
+	assert.Equal(t, 1, o.fixPos, "the charge moved the fix position")
+	assert.Equal(t, []string{"1"}, savedFixMoves("body", ops.bodiesFor("CARD-1")), "the move is saved on the parent")
 	assert.Zero(t, o.fixBudgetSteps, "a no-op round is not volume evidence")
-	assert.Equal(t, 3, modelCallCount(client),
+	require.Equal(t, 3, modelCallCount(client),
 		"one triage call plus exactly one extra fix round was bought, not a spin")
+	assert.Equal(t, []string{"fix/alpha", "fix/beta"}, client.models[1:],
+		"the retry runs the next coder-row entry")
 	assert.Contains(t, ops.lastBody(), "- Copilot rounds used: 2/3")
 }
 
@@ -3978,9 +3983,9 @@ func TestCopilotGate_NoChangeRetrySkipsReRequest(t *testing.T) {
 	}}
 
 	o := prGateRun(ops, gates, git, client, copilotGateContext("No change no re-request", "body"), 0)
-	// A pool with a second coder in it, so the round the bar raise buys has a
-	// model to run: the default gate registry carries one, and round 2's pick
-	// excludes round 1's failed fixer.
+	// A two-entry coder row, so the retry runs the next entry: on the default
+	// gate registry's channel default it would resolve the fixer that failed
+	// and park.
 	o.d.Registry = reviewFixRegistry()
 
 	var parked *GatesParkedError
@@ -4069,10 +4074,9 @@ func TestCopilotGate_CappedFixRoundAfterPushReRequests(t *testing.T) {
 
 // TestCIGate_FixRoundNoChangeParks: a CI fix round whose fix commits nothing
 // parks with the no-change reason instead of cycling to the rounds cap - once
-// the bar raise that buys a first no-op round one more attempt is spent. The
-// bar counter is shared with the review loop, so a card whose review rounds
-// already escalated has had a stronger fixer tried on it and parks here on the
-// first no-op round.
+// the one retry a first no-op round buys is spent. The bar counter is shared
+// with the review loop, so a card whose review rounds already failed a fix has
+// had its next fixer tried and parks here on the first no-op round.
 func TestCIGate_FixRoundNoChangeParks(t *testing.T) {
 	shrinkFixRoundReserve(t, 0) // a millisecond-scale gate still funds its round
 
@@ -4197,8 +4201,9 @@ func TestCIGate_CappedFixRetriesOnlyWhenItPushed(t *testing.T) {
 }
 
 // A CI fix round that produced no change is QUALITY evidence, and one more
-// round is already funded by gatesRoundsCap - so the gate spends it on a
-// stronger fixer instead of parking without ever having tried one.
+// round is already funded by gatesRoundsCap - so the gate charges a failed
+// round, which moves the fix position, and spends the round on the next
+// coder-row entry instead of parking without ever having tried one.
 func TestCIGate_NoChangeRaisesTheBarBeforeParking(t *testing.T) {
 	ops := &fakeOps{}
 	gates := &fakeGates{checks: [][]CheckResult{
@@ -4211,45 +4216,75 @@ func TestCIGate_NoChangeRaisesTheBarBeforeParking(t *testing.T) {
 	}}
 
 	o := prGateRun(ops, gates, git, client, ciGateContext("No change", "body"), 0)
-	// A pool with a second coder in it, so the round the bar raise buys has a
-	// model to run: the default gate registry carries one, and round 2's pick
-	// excludes round 1's failed fixer.
+	// A two-entry coder row, so the retry runs the next entry: on the default
+	// gate registry's channel default it would resolve the fixer that failed
+	// and park.
 	o.d.Registry = reviewFixRegistry()
 
 	var parked *GatesParkedError
 	require.ErrorAs(t, runPRGates(context.Background(), o), &parked)
 
-	assert.Equal(t, 1, o.fixBarSteps, "the second round got a stronger fixer")
+	assert.Equal(t, 1, o.fixBarSteps, "the no-change round was charged once")
+	assert.Equal(t, 1, o.fixPos, "the charge moved the fix position")
+	assert.Equal(t, []string{"1"}, savedFixMoves("body", ops.bodiesFor("CARD-1")), "the move is saved on the parent")
 	assert.Zero(t, o.fixBudgetSteps, "a no-op round is not volume evidence")
-	assert.Equal(t, 2, modelCallCount(client), "exactly one extra round was bought, not a spin")
+	require.Equal(t, 2, modelCallCount(client), "exactly one extra round was bought, not a spin")
+	assert.Equal(t, []string{"fix/alpha", "fix/beta"}, client.models, "the retry runs the next coder-row entry")
 	assert.Contains(t, ops.lastBody(), "- CI rounds used: 2/3")
 }
 
 // A gate fix round can exhaust its fix models through the SHARED runFix: the
-// no-change bar raise excludes the model that failed, and a pool with no other
-// coder in it leaves the escalated round nothing to select. That park must reach
-// the card as a park. A hard error here would end a run whose work is already
-// pushed, instead of leaving the PR standing for a human.
+// no-change retry charges a failed round, and a pinned coder that failed parks
+// rather than run again. That park must reach the card as a park. A hard error
+// here would end a run whose work is already pushed, instead of leaving the PR
+// standing for a human.
 func TestCIGate_ExhaustedFixModelsParksInsteadOfFailing(t *testing.T) {
 	ops := &fakeOps{}
 	gates := &fakeGates{checks: [][]CheckResult{
 		{failingCheck()}, {failingCheck()}, {failingCheck()},
 	}}
-	// One coder model in the pool, and one scripted round: the second round never
-	// reaches a model call.
+	// One scripted round: the retry never reaches a model call.
 	client := &planLLM{responses: []llm.Response{stopResp("coder: nothing to change", 0.01)}}
 
-	o := prGateRun(ops, gates, &fakeGit{}, client, ciGateContext("Exhausted", "body"), 0)
+	tc := ciGateContext("Exhausted", "body")
+	tc.ModelCoder = "pinned/model"
+	o := prGateRun(ops, gates, &fakeGit{}, client, tc, 0)
 
 	var parked *GatesParkedError
 	require.ErrorAs(t, runPRGates(context.Background(), o), &parked,
 		"an exhausted fix pool parks the gate; a hard error would end the run and abandon the PR")
 
-	assert.Equal(t, reviewParkedNoFixModel, parked.Reason,
-		"the card names what actually happened: nothing was selectable, not that a round had failed")
-	assert.Equal(t, 1, modelCallCount(client), "the escalated round is refused before it spends a call")
+	assert.Equal(t, reviewParkedFixExhausted, parked.Reason,
+		"the card names what actually happened: the pinned fixer already failed")
+	assert.Equal(t, []string{"pinned/model"}, client.models, "the retry is refused before it spends a call")
 	assert.Equal(t, -1, indexOfCall(ops.recorded(), "TransitionCard:done"),
 		"a parked card must NOT reach done")
+}
+
+// TestCIGate_NoChangeRetryRunsTheSameModelOnTheLastEntry: on a one-entry coder
+// row the gate's one no-change retry runs that entry again rather than
+// parking; the second no-change round finds the retry spent and parks with the
+// no-change reason, so the gate never spins.
+func TestCIGate_NoChangeRetryRunsTheSameModelOnTheLastEntry(t *testing.T) {
+	ops := &fakeOps{}
+	gates := &fakeGates{checks: [][]CheckResult{
+		{failingCheck()}, {failingCheck()}, {failingCheck()}, {failingCheck()},
+	}}
+	client := &planLLM{responses: []llm.Response{
+		stopResp("coder: nothing to change", 0.01),
+		stopResp("coder: still nothing", 0.01),
+	}}
+
+	o := prGateRun(ops, gates, &fakeGit{}, client, ciGateContext("No change, one entry", "body"), 0)
+	o.d.Registry = fixRowRegistry("coder/a")
+
+	var parked *GatesParkedError
+	require.ErrorAs(t, runPRGates(context.Background(), o), &parked)
+
+	assert.Equal(t, gatesCIFixNoChangeParkReason, parked.Reason)
+	assert.Equal(t, []string{"coder/a", "coder/a"}, client.models, "the retry runs the one entry again")
+	assert.Equal(t, 1, o.fixBarSteps, "the round that bought the retry was charged once")
+	assert.Zero(t, o.fixPos, "a one-entry row never moves the position")
 }
 
 func TestCopilotGate_EmptyTriageStreakReadsAsUnreadableVerdict(t *testing.T) {

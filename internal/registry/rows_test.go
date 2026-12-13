@@ -287,6 +287,12 @@ func TestDefaultUsable(t *testing.T) {
 	})
 }
 
+func TestDefaultIsTheChannelDefaultItWasBuiltWith(t *testing.T) {
+	assert.Equal(t, "channel/default", rowsRegistry(t, false, nil, nil).Default())
+	assert.Equal(t, "parts/default", NewRegistryFromParts(nil, Priors{}, nil, nil, "parts/default").Default())
+	assert.Empty(t, (*Registry)(nil).Default())
+}
+
 func TestHasAndContextWindowReadTheModelList(t *testing.T) {
 	t.Run("endpoint keys by slug", func(t *testing.T) {
 		r, _ := FromSelection(&protocol.SelectionContext{

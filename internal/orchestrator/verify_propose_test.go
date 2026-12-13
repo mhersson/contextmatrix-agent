@@ -2,12 +2,14 @@ package orchestrator
 
 import (
 	"context"
+	"maps"
 	"runtime"
 	"testing"
 
 	"github.com/mhersson/contextmatrix-agent/internal/cmclient"
 	"github.com/mhersson/contextmatrix-agent/internal/registry"
 	"github.com/mhersson/contextmatrix-harness/llm"
+	protocol "github.com/mhersson/contextmatrix-protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -187,16 +189,114 @@ func TestProposeVerifyBudgetParkPropagates(t *testing.T) {
 }
 
 // TestProposeVerifySkipsWhenNoModelIsSelectable pins the propose step's
-// refusal arm: an unproposed gate is safe, so a run with nothing employable
-// skips the proposal instead of parking. The card still resolves a plan.
+// refusal arm: an unproposed gate is safe, so a run where neither the reviewer
+// row nor the channel default may run skips the proposal instead of parking.
 func TestProposeVerifySkipsWhenNoModelIsSelectable(t *testing.T) {
-	ops := &fakeOps{}
-	client := &planLLM{responses: []llm.Response{stopResp(`{"command":"cargo test"}`, 0.01)}}
-	o := newProposeRun(t, ops, client, t.TempDir())
-	o.d.Registry = registry.NewRegistryFromParts(llm.Catalog{}, registry.Priors{}, nil, nil, "")
+	const (
+		alpha = "rev/alpha"
+		def   = "default/model"
+	)
 
-	plan, err := o.proposeVerify(context.Background())
-	require.NoError(t, err, "an unproposed gate is safe; the run must not park here")
-	assert.Equal(t, verifyPlan{}, plan)
-	assert.Empty(t, client.models, "no model call is made when none is selectable")
+	tests := []struct {
+		name     string
+		reg      *registry.Registry
+		excluded map[string]bool
+	}{
+		{name: "no reviewer row and no channel default", reg: registry.NewRegistryFromParts(llm.Catalog{}, registry.Priors{}, nil, nil, "")},
+		{name: "the entry and the channel default are excluded", reg: reviewerRowRegistry(nil, alpha), excluded: map[string]bool{alpha: true, def: true}},
+		{name: "the entry and the channel default are blacklisted", reg: reviewerRowRegistry([]string{alpha, def}, alpha)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &planLLM{responses: []llm.Response{stopResp(`{"command":"cargo test"}`, 0.01)}}
+			o := newProposeRun(t, &fakeOps{}, client, t.TempDir())
+			o.d.Registry = tt.reg
+			o.excluded = maps.Clone(tt.excluded)
+
+			plan, err := o.proposeVerify(context.Background())
+			require.NoError(t, err, "an unproposed gate is safe; the run must not park here")
+			assert.Equal(t, verifyPlan{}, plan)
+			assert.Empty(t, client.models, "no model call is made when none is selectable")
+		})
+	}
+}
+
+// TestProposeVerifyRunsTheFirstUsableReviewerEntry: the proposal runs the
+// first reviewer-row entry that is neither excluded in the run nor
+// blacklisted, else the channel default. It avoids nobody, so a model that
+// wrote this run's code still runs it. The reviewer pin is not read.
+func TestProposeVerifyRunsTheFirstUsableReviewerEntry(t *testing.T) {
+	const (
+		alpha, beta = "rev/alpha", "rev/beta"
+		def         = "default/model"
+	)
+
+	tests := []struct {
+		name      string
+		row       []string
+		coders    map[string]bool
+		excluded  map[string]bool
+		blacklist []string
+		want      string
+	}{
+		{name: "the first entry", row: []string{alpha, beta}, want: alpha},
+		{name: "an entry that wrote this run's code still runs", row: []string{alpha, beta}, coders: map[string]bool{alpha: true}, want: alpha},
+		{name: "an excluded entry is skipped", row: []string{alpha, beta}, excluded: map[string]bool{alpha: true}, want: beta},
+		{name: "a blacklisted entry is skipped", row: []string{alpha, beta}, blacklist: []string{alpha}, want: beta},
+		{name: "no reviewer row: the channel default", want: def},
+		{name: "no usable entry: the channel default", row: []string{alpha}, excluded: map[string]bool{alpha: true}, want: def},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &planLLM{responses: []llm.Response{stopResp(`{"command":""}`, 0.01)}}
+			o := newProposeRun(t, &fakeOps{}, client, t.TempDir())
+			o.d.Registry = reviewerRowRegistry(tt.blacklist, tt.row...)
+			o.coderModels = maps.Clone(tt.coders)
+			o.excluded = maps.Clone(tt.excluded)
+			o.tc.ModelReviewer = "pinned/model"
+
+			_, err := o.proposeVerify(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, []string{tt.want}, client.models)
+		})
+	}
+}
+
+// TestProposeVerifyRunsAtTheReviewerRowsEffort: on Claude Code the proposal
+// carries the reviewer row's effort, whether a row entry or the channel
+// default runs.
+func TestProposeVerifyRunsAtTheReviewerRowsEffort(t *testing.T) {
+	tests := []struct {
+		name     string
+		excluded map[string]bool
+		want     string
+	}{
+		{name: "a row entry", want: "sonnet"},
+		{name: "the channel default", excluded: map[string]bool{"sonnet": true}, want: "haiku"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg, faults := registry.FromSelection(&protocol.SelectionContext{
+				Rows: &protocol.ModelRows{Reviewer: protocol.ModelRow{Models: []string{"sonnet"}, Effort: "max"}},
+			}, "haiku", false, true)
+			require.Empty(t, faults)
+
+			rec := &recordingExec{results: []execResult{done(`{"command":""}`)}}
+			o := newProposeRun(t, &fakeOps{}, &planLLM{}, t.TempDir())
+			o.d.Registry = reg
+			o.d.Executor = rec
+			o.d.Cfg.ClaudeCode = true
+			o.excluded = maps.Clone(tt.excluded)
+
+			_, err := o.proposeVerify(context.Background())
+			require.NoError(t, err)
+
+			require.Len(t, rec.runs, 1)
+			assert.Equal(t, tt.want, rec.runs[0].Config.Model)
+			assert.Equal(t, "max", rec.runs[0].Effort)
+		})
+	}
 }

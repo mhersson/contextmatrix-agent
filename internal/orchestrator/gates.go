@@ -855,8 +855,8 @@ func (o *run) copilotReviewCycle(
 
 		// gateNoChangeRetry funded a retry and HEAD is unchanged - a
 		// re-request would return the same findings verbatim. Work the
-		// same already-fetched findings with the stronger fixer the bar
-		// raise buys. The loop is self-bounding: a second no-change
+		// same already-fetched findings with the fixer the card's fix
+		// position now resolves. The loop is self-bounding: a second no-change
 		// round finds the retry already spent and parks, and a round
 		// that commits falls through to the re-request below.
 	}
@@ -2058,17 +2058,19 @@ func (o *run) ciFixRound(ctx context.Context, prURL string, st *gatesState, fail
 }
 
 // gateNoChangeRetry funds the one retry a no-change fix round earns before a
-// gate parks: it raises the shared fix bar so the retry runs on a stronger
-// fixer. Keyed on fixBarSteps, which the review loop also writes, so a card
-// that already escalated gets no second retry. Returns false when the caller
-// must park.
+// gate parks: it charges a failed fix round, which moves the card's fix
+// position when it can, so the retry runs the next coder-row entry, or the
+// same model on the last entry or the channel default (a pinned coder parks in
+// runFix instead). Keyed on fixBarSteps, which the review loop also writes, so
+// a card that already failed a fix round gets no second retry. Returns false
+// when the caller must park.
 func (o *run) gateNoChangeRetry(ctx context.Context, gate, label string, rounds int) bool {
 	if o.fixBarSteps != 0 || rounds >= gatesRoundsCap {
 		return false
 	}
 
-	o.markFixFailed("produced no change")
-	o.gateNote(ctx, gate, fmt.Sprintf("pr_gates: %s fix round %d produced no change - retrying with a stronger fixer",
+	o.markFixFailed(ctx, "produced no change")
+	o.gateNote(ctx, gate, fmt.Sprintf("pr_gates: %s fix round %d produced no change - retrying once",
 		label, rounds), map[string]any{"round": rounds})
 
 	return true

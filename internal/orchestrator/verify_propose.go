@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"strings"
 
-	"github.com/mhersson/contextmatrix-agent/internal/registry"
 	"github.com/mhersson/contextmatrix-agent/internal/verifyexec"
 )
 
@@ -90,27 +89,26 @@ func (o *run) proposeVerify(ctx context.Context) (verifyPlan, error) {
 		return verifyPlan{}, err // budget park propagates
 	}
 
-	p, rep := d.Registry.SelectByComplexityReport(registry.SelectInput{
-		Role: registry.RoleReviewer,
-		Tier: registry.TierSimple,
-	})
+	// One reviewer seat: the first usable reviewer-row entry, else the channel
+	// default. The reviewer pin is not read.
+	seat, _ := o.reviewerSeats(1, nil, 0)
 
-	// Nothing is employable: an unproposed gate is safe, so skip rather than
-	// park the run over a step that is itself best-effort.
-	if !p.OK {
+	// Nothing may run: an unproposed gate is safe, so skip rather than park
+	// the run over a step that is itself best-effort.
+	if len(seat) == 0 {
 		return verifyPlan{}, nil
 	}
 
-	o.noteShortfall(ctx, "verify propose", "", p, rep)
+	o.noteShortfall(ctx, "verify propose", "", seat[0])
 
-	model := p.Model
+	model := seat[0].Model
 
 	task := fmt.Sprintf(verifyProposePrompt, o.grounding, cfg.Workspace)
 
 	hc := o.harnessConfig(model)
 	hc.MaxTurns = min(cfg.MaxTurns, proposeTurnCap)
 
-	res, dur, err := o.runModelCfg(ctx, o.mainScope(), d.ReadTools, task, model, "", hc)
+	res, dur, err := o.runModelCfg(ctx, o.mainScope(), d.ReadTools, task, model, o.reviewerEffort(), hc)
 
 	used := o.spendAndReport(ctx, o.ledger, cfg.CardID, "verify: report propose usage failed", res, model, "verify_propose", dur)
 

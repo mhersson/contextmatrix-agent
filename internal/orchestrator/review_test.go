@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,6 +24,7 @@ import (
 	"github.com/mhersson/contextmatrix-harness/harness"
 	"github.com/mhersson/contextmatrix-harness/llm"
 	"github.com/mhersson/contextmatrix-harness/tools"
+	protocol "github.com/mhersson/contextmatrix-protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -97,7 +99,7 @@ func reviewerCatalog() llm.Catalog {
 }
 
 // reviewerRegistry scores the four rev/* models as reviewers and runs the
-// orchestrator seats on them in the same order.
+// orchestrator seats and the review panel on them in the same order.
 func reviewerRegistry() *registry.Registry {
 	alpha, beta, gamma, delta := 0.90, 0.88, 0.86, 0.84
 	priors := registry.Priors{
@@ -110,8 +112,13 @@ func reviewerRegistry() *registry.Registry {
 	}
 
 	return registry.NewRegistryFromParts(reviewerCatalog(), priors, nil, nil, "default/model").
-		WithRow(registry.RoleOrchestrator, modelRow("rev/alpha", "rev/beta", "rev/gamma", "rev/delta"))
+		WithRow(registry.RoleOrchestrator, modelRow(revRow...)).
+		WithRow(registry.RoleReviewer, modelRow(revRow...))
 }
+
+// revRow is the four rev/* models in prior order: reviewerRegistry's
+// orchestrator and reviewer rows.
+var revRow = []string{"rev/alpha", "rev/beta", "rev/gamma", "rev/delta"}
 
 // TestReviewSubagentsInheritReasoning pins the propagation contract: the three
 // review specialists (SubagentOpts) and the synthesis call (harnessConfig) all
@@ -463,124 +470,138 @@ func TestFormatFixesBasisOnlyBracket(t *testing.T) {
 		"file paths survive the formatFixes -> fixFiles round trip with basis-only bracket")
 }
 
-// fixTierCoder is measured between the default simple bar (0.50) and the
-// moderate (0.76) and complex (0.82) bars; fixTierFallback is the capable
-// default and carries no prior at all. Every fix-model test below reads that
-// one relationship, so it is stated once here.
-const (
-	fixTierCoder    = "cheap/coder"
-	fixTierFallback = "capable/fallback"
-)
-
-func fixTierCatalog() llm.Catalog {
-	return llm.Catalog{
-		{ID: fixTierCoder, ContextLength: 200000, PromptPricePerTok: 0.0000005, CompletionPricePerTok: 0.0000015, SupportedParameters: []string{"tools"}},
-		{ID: fixTierFallback, ContextLength: 200000, PromptPricePerTok: 0.000006, CompletionPricePerTok: 0.000012, SupportedParameters: []string{"tools"}},
+// fixRowRegistry is reviewerRegistry with coder/a, coder/b and coder/c on its
+// model list and its coder row set to row.
+func fixRowRegistry(row ...string) *registry.Registry {
+	cat := reviewerCatalog()
+	for _, m := range []string{"coder/a", "coder/b", "coder/c"} {
+		cat = append(cat, llm.CatalogEntry{ID: m, ContextLength: 200000, SupportedParameters: []string{"tools"}})
 	}
+
+	priors := registry.Priors{Models: map[string]registry.PriorEntry{
+		"rev/alpha": reviewerPrior(0.90),
+		"rev/beta":  reviewerPrior(0.88),
+		"rev/gamma": reviewerPrior(0.86),
+		"rev/delta": reviewerPrior(0.84),
+	}}
+
+	return registry.NewRegistryFromParts(cat, priors, nil, nil, "default/model").
+		WithRow(registry.RoleOrchestrator, modelRow(revRow...)).
+		WithRow(registry.RoleReviewer, modelRow(revRow...)).
+		WithRow(registry.RoleCoder, modelRow(row...))
 }
 
-func fixTierPriors() registry.Priors {
-	prior := 0.70
+// savedFixMoves lists the parent marker's fix value after every body write
+// that changed it, starting from the body the run was built from.
+func savedFixMoves(initial string, bodies []string) []string {
+	kv, _ := readMeta(initial)
+	prev := kv[fixPosKey]
 
-	return registry.Priors{
-		Models: map[string]registry.PriorEntry{fixTierCoder: {Coder: &prior}},
+	var out []string
+
+	for _, b := range bodies {
+		kv, _ := readMeta(b)
+		if kv[fixPosKey] != prev {
+			prev = kv[fixPosKey]
+			out = append(out, prev)
+		}
 	}
+
+	return out
 }
 
-func fixTierRun(t *testing.T) *run {
-	t.Helper()
-
-	reg := registry.NewRegistryFromParts(fixTierCatalog(), fixTierPriors(), nil, nil, fixTierFallback)
-	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reg)
-
-	// No coder pin, so every case goes down the complexity-selection path.
-	return newReviewRun(d, cmclient.TaskContext{}, 0)
-}
-
-// TestResolveFixModelRequestsTheRightTier pins what the synthesizer's fix_tier
-// and the authoritative flag actually control: the tier the fix coder is
-// REQUESTED at. What that request buys is a separate fact, and the pick
-// carries it. Only fixTierCoder is measured, at 0.70, so any request above
-// that bar walks down to the simple rung and reports the shortfall through
-// MetTier and AtBar. The unmeasured capable fallback is the floor below the
-// ladder, not the answer to a quality question.
-func TestResolveFixModelRequestsTheRightTier(t *testing.T) {
+// TestCardFixWalksTheCoderRowFromTheFixPosition drives resolveFixModel's card
+// branch: every card fix seat walks the coder row from the card's fix
+// position, skipping only hard exclusions, and the subtask scope keeps its own
+// position.
+func TestCardFixWalksTheCoderRowFromTheFixPosition(t *testing.T) {
 	tests := []struct {
-		name          string
-		fixTier       string
-		authoritative bool
-		wantRequested registry.Tier
-		wantMet       registry.Tier
-		wantAtBar     bool
+		name     string
+		fixPos   int
+		req      fixRequest
+		excluded map[string]bool
+		want     string
+		wantPark bool
 	}{
+		{name: "a fresh card runs the first entry", want: "coder/a"},
+		{name: "a moved position runs its entry", fixPos: 1, want: "coder/b"},
+		{name: "an excluded entry is walked past", fixPos: 1, excluded: map[string]bool{"coder/b": true}, want: "coder/c"},
+		{name: "a position past the row runs the last entry", fixPos: 5, want: "coder/c"},
+		{name: "the cleanup pass reads the position", fixPos: 1, req: fixRequest{NoEscalate: true}, want: "coder/b"},
+		{name: "the authoritative fix reads the position", fixPos: 1, req: fixRequest{Authoritative: true}, want: "coder/b"},
+		{name: "a subtask round walks from its own position", fixPos: 2, req: fixRequest{Subtask: "SUB-1"}, want: "coder/a"},
 		{
-			name:          "simple fix_tier clears the cheap coder's bar",
-			fixTier:       "simple",
-			wantRequested: registry.TierSimple,
-			wantMet:       registry.TierSimple,
-			wantAtBar:     true,
+			name: "nothing usable runs the channel default", fixPos: 1,
+			excluded: map[string]bool{"coder/b": true, "coder/c": true}, want: "default/model",
 		},
 		{
-			name:          "complex fix_tier clamps to the rung the coder clears",
-			fixTier:       "complex",
-			wantRequested: registry.TierComplex,
-			wantMet:       registry.TierSimple,
-			wantAtBar:     false,
-		},
-		{
-			name:          "authoritative overrides fix_tier and requests complex",
-			fixTier:       "simple",
-			authoritative: true,
-			wantRequested: registry.TierComplex,
-			wantMet:       registry.TierSimple,
-			wantAtBar:     false,
+			name: "nothing usable and the default barred parks", fixPos: 1,
+			excluded: map[string]bool{"coder/b": true, "coder/c": true, "default/model": true}, wantPark: true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			o := fixTierRun(t)
+			d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, fixRowRegistry("coder/a", "coder/b", "coder/c"))
+			o := newReviewRun(d, cmclient.TaskContext{}, 0)
+			o.fixPos = tt.fixPos
 
-			got, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: tt.fixTier, Authoritative: tt.authoritative})
+			if tt.excluded != nil {
+				o.excluded = tt.excluded
+			}
+
+			got, err := o.resolveFixModel(context.Background(), tt.req, 0)
+
+			if tt.wantPark {
+				var rpe *ReviewParkedError
+
+				require.ErrorAs(t, err, &rpe)
+				assert.Equal(t, reviewParkedNoFixModel, rpe.Reason)
+				assert.True(t, rpe.NoModel)
+
+				return
+			}
+
 			require.NoError(t, err)
-
-			assert.Equal(t, fixTierCoder, got.Pick.Model,
-				"the measured coder is the pick at every rung it clears; an unmeasured model never outranks it on quality")
-			assert.Equal(t, registry.SourceAuto, got.Pick.Source,
-				"a clamped pick is a real selection at its rung, not the capable default")
-			assert.Equal(t, tt.wantRequested, got.Pick.RequestedTier,
-				"fix_tier and the authoritative flag decide what is asked for")
-			assert.Equal(t, tt.wantMet, got.Pick.MetTier,
-				"the met tier is measured from the prior, never copied from the request")
-			assert.Equal(t, tt.wantAtBar, got.Pick.AtBar())
-
-			again, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: tt.fixTier, Authoritative: tt.authoritative})
-			require.NoError(t, err)
-			assert.Equal(t, got, again, "resolving the same round twice is stable")
+			assert.Equal(t, tt.want, got.Model)
 		})
 	}
 }
 
-// TestAuthoritativeFixGateLivesInAtBarNotInTheModel pins WHERE the
-// authoritative pass's complex floor is enforced. It is not enforced by which
-// model comes back: nothing in this catalog clears 0.82, so the authoritative
-// pass gets the same coder the plain pass got. The two picks differ in that
-// the authoritative one reports it did not reach the tier it asked for, and
-// that flag is what the escalated fix round and the shortfall advisory branch
-// on.
-func TestAuthoritativeFixGateLivesInAtBarNotInTheModel(t *testing.T) {
-	o := fixTierRun(t)
+// TestAuthoritativeFixRunsTheCurrentFixPosition drives the authoritative pass
+// at the cliff: its full-scope fix runs the entry at the card's fix position,
+// not one past it. Only its budget is sized up.
+func TestAuthoritativeFixRunsTheCurrentFixPosition(t *testing.T) {
+	tests := []struct {
+		name   string
+		fixPos int
+		want   string
+	}{
+		{name: "a fresh card", fixPos: 0, want: "coder/a"},
+		{name: "after a failed round", fixPos: 1, want: "coder/b"},
+	}
 
-	nonAuth, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"})
-	require.NoError(t, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ops := &fakeOps{reviewAttempts: 4}
+			git := &fakeGit{committed: true}
+			client := &planLLM{responses: slices.Concat(panelRejects("bug"),
+				[]llm.Response{stopResp("coder: full-scope fix", 0.05)}, panelApproves())}
+			d := reviewTestDeps(t, ops, git, client, fixRowRegistry("coder/a", "coder/b", "coder/c"))
 
-	auth, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple", Authoritative: true})
-	require.NoError(t, err)
+			// ReviewAttempts = cap-1 makes the first round the authoritative one.
+			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", Description: "body", State: "in_progress", ReviewAttempts: 4}, 0)
+			o.fixPos = tt.fixPos
 
-	assert.Equal(t, nonAuth.Pick.Model, auth.Pick.Model, "the catalog offers the authoritative pass nothing stronger")
-	assert.True(t, nonAuth.Pick.AtBar(), "a simple request served at simple got what it asked for")
-	assert.False(t, auth.Pick.AtBar(), "an authoritative pass that could not reach complex must say so")
-	assert.Equal(t, registry.TierComplex, auth.Pick.RequestedTier)
+			require.NoError(t, runReview(context.Background(), o))
+
+			require.GreaterOrEqual(t, len(client.models), 5, "models=%v", client.models)
+			assert.Equal(t, tt.want, client.models[4], "models=%v", client.models)
+			assert.Equal(t, tt.fixPos, o.fixPos, "a fix that landed moves nothing")
+			assert.Greater(t, o.fixSizing(fixRequest{Authoritative: true}).Budget, o.fixSizing(fixRequest{}).Budget,
+				"the authoritative fix keeps its wider budget")
+		})
+	}
 }
 
 // TestFormatFixesFixFilesRoundTrip pins the line-shape contract between
@@ -1146,7 +1167,7 @@ func TestVerifyRedRoundDoesNotConsumeAPanelAttempt(t *testing.T) {
 			finishResp("fix findings", 0.01),
 		)
 	}
-	// Authoritative pass: strong panel + synthesis reject + strong fix +
+	// Authoritative pass: strong panel + synthesis reject + authoritative fix +
 	// re-review panel + synthesis reject -> park.
 	responses = append(responses,
 		stopResp("Correctness: bug", 0.01), stopResp("Design: ok", 0.01), stopResp("Security: ok", 0.01),
@@ -1369,7 +1390,7 @@ func TestFixRunTierScalesTurnBudget(t *testing.T) {
 	tc := cmclient.TaskContext{Title: "Parent", Description: "body", State: "review"}
 	o := newReviewRun(d, tc, 0)
 
-	_, _, err := o.runFixModel(context.Background(), "fix prompt", fixRequest{Round: 1, FixTier: "complex"})
+	_, err := o.runFixModel(context.Background(), "fix prompt", fixRequest{Round: 1, FixTier: "complex"})
 	require.NoError(t, err, "a complex fix tier scales the budget above the base, so 25 turns do not cap")
 }
 
@@ -1385,7 +1406,7 @@ func TestFixRunSimpleTierCapsAtBase(t *testing.T) {
 	tc := cmclient.TaskContext{Title: "Parent", Description: "body", State: "review"}
 	o := newReviewRun(d, tc, 0)
 
-	_, _, err := o.runFixModel(context.Background(), "fix prompt", fixRequest{Round: 1, FixTier: "simple"})
+	_, err := o.runFixModel(context.Background(), "fix prompt", fixRequest{Round: 1, FixTier: "simple"})
 	require.Error(t, err, "a simple fix tier keeps the flat base, so 25 turns cap")
 
 	var mte *MaxTurnsError
@@ -1858,23 +1879,17 @@ func TestRoundTwoCarriesFixDelta(t *testing.T) {
 	}
 }
 
-// verifyRedFixRegistry provides two coder-capable models (in addition to the
-// usual reviewer panel) so a round-2 fix, which excludes round-1's fix model
-// (markFixFailed - the preceding fix left the verify red), still has a second
-// model to pick: with only one coder-capable model in the registry, that
-// exclusion would strand the round with no fix model at all, parking the run
-// before round 3 ever runs - a fixture artifact unrelated to the cross-round
-// memory behavior this test exercises.
+// verifyRedFixRegistry provides a two-entry coder row (beside a reviewer row
+// of rev/* models) so a round-2 fix, which runs after round-1's fix failed
+// (markFixFailed - the preceding fix left the verify red), runs the next
+// entry: a moved fix position shows in which model each fix round ran.
 func verifyRedFixRegistry() *registry.Registry {
 	revAlpha, revBeta, revGamma := 0.90, 0.88, 0.86
-	coderAlpha, coderBeta := 0.90, 0.88
 	priors := registry.Priors{
 		Models: map[string]registry.PriorEntry{
-			"rev/alpha":   {Reviewer: &revAlpha},
-			"rev/beta":    {Reviewer: &revBeta},
-			"rev/gamma":   {Reviewer: &revGamma},
-			"coder/alpha": {Coder: &coderAlpha},
-			"coder/beta":  {Coder: &coderBeta},
+			"rev/alpha": {Reviewer: &revAlpha},
+			"rev/beta":  {Reviewer: &revBeta},
+			"rev/gamma": {Reviewer: &revGamma},
 		},
 	}
 
@@ -1886,7 +1901,9 @@ func verifyRedFixRegistry() *registry.Registry {
 		{ID: "coder/beta", ContextLength: 200000, SupportedParameters: []string{"tools"}},
 	}
 
-	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "coder/alpha")
+	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "coder/alpha").
+		WithRow(registry.RoleReviewer, modelRow("rev/alpha", "rev/beta", "rev/gamma")).
+		WithRow(registry.RoleCoder, modelRow("coder/alpha", "coder/beta"))
 }
 
 // TestReviewPanelMandateSurvivesVerifyRedRound reproduces the cross-round
@@ -2046,11 +2063,12 @@ func TestReviewHITLPanelMandateSurvivesVerifyRedRound(t *testing.T) {
 }
 
 func TestReviewCapParks(t *testing.T) {
-	// At the review cliff the gated authoritative pass runs instead of parking on a
-	// cheap verdict: one strong review (rejects), ONE strong fix, one strong
-	// re-review (still rejects) -> park with the SECOND (strong) review's findings.
-	// Seed tc.ReviewAttempts = cap-1 (4) so iter 0 is the authoritative round, and
-	// ops.reviewAttempts = 4 so the running totals mirror the persisted count.
+	// At the review cliff the gated authoritative pass runs instead of parking
+	// on a cheap verdict: one strong review (rejects), ONE authoritative fix,
+	// one strong re-review (still rejects) -> park with the SECOND (strong)
+	// review's findings. Seed tc.ReviewAttempts = cap-1 (4) so iter 0 is the
+	// authoritative round, and ops.reviewAttempts = 4 so the running totals
+	// mirror the persisted count.
 	ops := &fakeOps{reviewAttempts: 4}
 	git := &fakeGit{committed: true}
 	client := &planLLM{responses: []llm.Response{
@@ -2059,7 +2077,7 @@ func TestReviewCapParks(t *testing.T) {
 		stopResp("Design: ok", 0.01),
 		stopResp("Security: ok", 0.01),
 		stopResp(`{"approved":false,"summary":"fix it","fixes":[{"file":"x.go","issue":"first","suggestion":"patch"}]}`, 0.02),
-		// Gated strong fix run.
+		// Gated authoritative fix run.
 		stopResp("coder: attempted fix", 0.05),
 		// Authoritative re-review: 3 specialists + synthesis (still rejects).
 		stopResp("Correctness: still bug", 0.01),
@@ -2094,7 +2112,7 @@ func TestReviewCapParks(t *testing.T) {
 
 	assert.True(t, logged, "AddLog must record the strong re-review's findings; calls=%v", calls)
 
-	// Exactly ONE fix run (the gated strong fix) happened.
+	// Exactly ONE fix run (the gated authoritative fix) happened.
 	fixupCount := 0
 
 	for _, c := range git.recorded() {
@@ -2275,101 +2293,233 @@ func TestReviewZeroCapDefaultsToConvention(t *testing.T) {
 	assert.Equal(t, 1, incCount, "one fix round under the defaulted cap; calls=%v", ops.recorded())
 }
 
-func TestReviewPanelDiversity(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{}
-	client := &planLLM{responses: []llm.Response{
-		stopResp("Correctness ok", 0.01),
-		stopResp("Design ok", 0.01),
-		stopResp("Security ok", 0.01),
-		stopResp(`{"approved":true,"summary":"ok","fixes":[]}`, 0.01),
-	}}
-	d := reviewTestDeps(t, ops, git, client, reviewerRegistry())
+// reviewerRowRegistry is an endpoint registry over reviewerCatalog plus
+// narrow/reviewer (an 8000-token window), with the instance blacklist set to
+// blacklisted, the reviewer row set to row (none when empty) and the channel
+// default default/model.
+func reviewerRowRegistry(blacklisted []string, row ...string) *registry.Registry {
+	cat := append(reviewerCatalog(),
+		llm.CatalogEntry{ID: "narrow/reviewer", ContextLength: 8000, SupportedParameters: []string{"tools"}})
 
-	tc := cmclient.TaskContext{Title: "Parent", Description: "body", State: "in_progress"}
-	o := newReviewRun(d, tc, 0)
-	// The coder used rev/alpha on a subtask; the panel must exclude it.
-	o.coderModels = map[string]bool{"rev/alpha": true}
-
-	specs := o.reviewPanel(context.Background(), estimateTokens("diff"), false)
-	require.Len(t, specs, 3)
-
-	for _, s := range specs {
-		assert.NotEqual(t, "rev/alpha", s.Model, "panel must exclude the coder model")
+	bl := map[string]bool{}
+	for _, m := range blacklisted {
+		bl[m] = true
 	}
+
+	return registry.NewRegistryFromParts(cat, registry.Priors{}, bl, nil, "default/model").
+		WithRow(registry.RoleReviewer, modelRow(row...))
 }
 
-// TestReviewPanelCoderOnlyFallback pins when the coder exclusion yields: only
-// when no other model is selectable, and never past an incapable or
-// blacklisted model.
-func TestReviewPanelCoderOnlyFallback(t *testing.T) {
-	const only = "stub/model"
+// panelModels lists a panel's models and repeat flags, seat by seat.
+func panelModels(panel []registry.Pick) ([]string, []bool) {
+	models := make([]string, len(panel))
+	dups := make([]bool, len(panel))
+
+	for i, p := range panel {
+		models[i] = p.Model
+		dups[i] = p.Duplicate
+	}
+
+	return models, dups
+}
+
+// TestReviewPanelFillsFromTheReviewerRow: the panel seats the reviewer row's
+// usable entries in row order, repeats them in order when the row is short
+// and flags every repeat, prefers entries that did not write this run's code,
+// and skips an entry that is excluded in the run, blacklisted, or whose known
+// window cannot hold the diff. With no reviewer row the channel default fills
+// every seat.
+func TestReviewPanelFillsFromTheReviewerRow(t *testing.T) {
+	const (
+		alpha, beta, gamma, delta = "rev/alpha", "rev/beta", "rev/gamma", "rev/delta"
+		def                       = "default/model"
+	)
 
 	tests := []struct {
-		name         string
-		reg          *registry.Registry
-		coders       map[string]bool
-		incapable    map[string]bool
-		wantSeats    int
-		wantModel    string
-		wantFallback bool
+		name       string
+		row        []string
+		coders     map[string]bool
+		excluded   map[string]bool
+		blacklist  []string
+		estTokens  int
+		want       []string
+		wantDup    []bool
+		wantSource registry.PickSource
 	}{
 		{
-			name:         "coder model is the only one: it reviews",
-			reg:          registry.NewRegistryFromParts(llm.Catalog{}, registry.Priors{}, nil, nil, only),
-			coders:       map[string]bool{only: true},
-			wantSeats:    3,
-			wantModel:    only,
-			wantFallback: true,
+			name: "row order fills the seats", row: revRow,
+			want: []string{alpha, beta, gamma}, wantDup: []bool{false, false, false}, wantSource: registry.SourceRow,
 		},
 		{
-			name:      "coder model is incapable: still parks",
-			reg:       registry.NewRegistryFromParts(llm.Catalog{}, registry.Priors{}, nil, nil, only),
-			coders:    map[string]bool{only: true},
-			incapable: map[string]bool{only: true},
-			wantSeats: 0,
+			name: "the row's order wins over the catalog's", row: []string{delta, beta, alpha},
+			want: []string{delta, beta, alpha}, wantDup: []bool{false, false, false}, wantSource: registry.SourceRow,
 		},
 		{
-			name:      "coder model is blacklisted: still parks",
-			reg:       registry.NewRegistryFromParts(llm.Catalog{}, registry.Priors{}, map[string]bool{only: true}, nil, only),
-			coders:    map[string]bool{only: true},
-			wantSeats: 0,
+			name: "a short row repeats in order", row: []string{alpha, beta},
+			want: []string{alpha, beta, alpha}, wantDup: []bool{false, false, true}, wantSource: registry.SourceRow,
 		},
 		{
-			name:      "alternatives exist: coder stays excluded",
-			reg:       reviewerRegistry(),
-			coders:    map[string]bool{"rev/alpha": true},
-			wantSeats: 3,
+			name: "a one-entry row repeats its entry", row: []string{gamma},
+			want: []string{gamma, gamma, gamma}, wantDup: []bool{false, true, true}, wantSource: registry.SourceRow,
+		},
+		{
+			name: "a model that wrote the code is not seated", row: revRow, coders: map[string]bool{alpha: true},
+			want: []string{beta, gamma, delta}, wantDup: []bool{false, false, false}, wantSource: registry.SourceRow,
+		},
+		{
+			name: "the other entries repeat before a writer is seated", row: []string{alpha, beta, gamma}, coders: map[string]bool{alpha: true},
+			want: []string{beta, gamma, beta}, wantDup: []bool{false, false, true}, wantSource: registry.SourceRow,
+		},
+		{
+			name: "an entry excluded in the run is skipped", row: revRow, excluded: map[string]bool{beta: true},
+			want: []string{alpha, gamma, delta}, wantDup: []bool{false, false, false}, wantSource: registry.SourceRow,
+		},
+		{
+			name: "a blacklisted entry is skipped", row: revRow, blacklist: []string{alpha},
+			want: []string{beta, gamma, delta}, wantDup: []bool{false, false, false}, wantSource: registry.SourceRow,
+		},
+		{
+			name: "an entry whose window cannot hold the diff is skipped", row: []string{"narrow/reviewer", alpha}, estTokens: 20000,
+			want: []string{alpha, alpha, alpha}, wantDup: []bool{false, true, true}, wantSource: registry.SourceRow,
+		},
+		{
+			name: "no reviewer row: the channel default fills every seat",
+			want: []string{def, def, def}, wantDup: []bool{false, true, true}, wantSource: registry.SourceDefault,
+		},
+		{
+			name: "no usable entry: the channel default fills every seat", row: []string{alpha}, excluded: map[string]bool{alpha: true},
+			want: []string{def, def, def}, wantDup: []bool{false, true, true}, wantSource: registry.SourceDefault,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ops := &fakeOps{}
-			d := reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, tt.reg)
+			d := reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, reviewerRowRegistry(tt.blacklist, tt.row...))
+			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "in_progress"}, 0)
+			o.coderModels = maps.Clone(tt.coders)
+			o.excluded = maps.Clone(tt.excluded)
+
+			panel := o.reviewPanel(context.Background(), tt.estTokens)
+			models, dups := panelModels(panel)
+
+			assert.Equal(t, tt.want, models)
+			assert.Equal(t, tt.wantDup, dups)
+
+			for _, p := range panel {
+				assert.Equal(t, tt.wantSource, p.Source)
+			}
+
+			assert.Empty(t, ops.logs, "a panel that kept its preference writes no card line")
+		})
+	}
+}
+
+// TestReviewPanelCoderOnlyFallback: a model that wrote this run's code is
+// seated only when nothing else in the reviewer row (or, with no usable entry,
+// the channel default) may run, and the card log says so once per run. An
+// incapable or blacklisted writer is never seated.
+func TestReviewPanelCoderOnlyFallback(t *testing.T) {
+	const (
+		alpha, beta, gamma, delta = "rev/alpha", "rev/beta", "rev/gamma", "rev/delta"
+		def                       = "default/model"
+	)
+
+	tests := []struct {
+		name      string
+		row       []string
+		coders    map[string]bool
+		incapable map[string]bool
+		blacklist []string
+		want      []string
+		wantLogs  int
+	}{
+		{
+			name: "other entries exist: the writer is not seated", row: revRow, coders: map[string]bool{alpha: true},
+			want: []string{beta, gamma, delta},
+		},
+		{
+			name: "the row's only entry wrote the code: it reviews", row: []string{alpha}, coders: map[string]bool{alpha: true},
+			want: []string{alpha, alpha, alpha}, wantLogs: 1,
+		},
+		{
+			name: "every entry wrote the code: they review in order", row: []string{alpha, beta}, coders: map[string]bool{alpha: true, beta: true},
+			want: []string{alpha, beta, alpha}, wantLogs: 1,
+		},
+		{
+			name: "an incapable writer is never seated", row: []string{alpha}, coders: map[string]bool{alpha: true}, incapable: map[string]bool{alpha: true},
+			want: []string{def, def, def},
+		},
+		{
+			name: "a blacklisted writer is never seated", row: []string{alpha}, coders: map[string]bool{alpha: true}, blacklist: []string{alpha},
+			want: []string{def, def, def},
+		},
+		{
+			name: "the channel default wrote the code: it reviews", coders: map[string]bool{def: true},
+			want: []string{def, def, def}, wantLogs: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ops := &fakeOps{}
+			d := reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, reviewerRowRegistry(tt.blacklist, tt.row...))
 
 			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", Description: "body", State: "in_progress"}, 0)
 			o.coderModels = tt.coders
-			o.excluded = tt.incapable
+			o.excluded = maps.Clone(tt.incapable)
 
-			panel := o.reviewPanel(context.Background(), estimateTokens("diff"), false)
-			require.Len(t, panel, tt.wantSeats)
-
-			logged := false
-
-			for _, seat := range panel {
-				if tt.wantModel != "" {
-					assert.Equal(t, tt.wantModel, seat.Model)
-				}
-
-				if !tt.wantFallback {
-					assert.False(t, tt.coders[seat.Model], "a coder model must not review while another model can")
-				}
-
-				logged = logged || slices.Contains(ops.logs, fmt.Sprintf(reviewCoderOnlyFallbackLog, seat.Model))
+			// Two panels, as two review rounds would fill: the line is written once.
+			for range 2 {
+				models, _ := panelModels(o.reviewPanel(context.Background(), estimateTokens("diff")))
+				assert.Equal(t, tt.want, models)
 			}
 
-			assert.Equal(t, tt.wantFallback, logged, "the fallback card line is written exactly when the fallback fires")
+			assert.Equal(t, tt.wantLogs, countCall(ops.logs, fmt.Sprintf(reviewCoderOnlyFallbackLog, tt.want[0])),
+				"the fallback card line is written once, exactly when a writer is seated")
+		})
+	}
+}
+
+// TestReviewPanelAvoidsThisRunsSubtaskCoders: a subtask coder that ran in this
+// run is recorded, so the run's review panel prefers another reviewer.
+func TestReviewPanelAvoidsThisRunsSubtaskCoders(t *testing.T) {
+	client := &planLLM{}
+	d := execTestDeps(&fakeOps{}, &fakeGit{committed: true}, client)
+	d.Registry = reviewerRegistry().WithRow(registry.RoleCoder, modelRow("rev/alpha"))
+	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("simple")}}, 0)
+
+	require.NoError(t, runExecute(context.Background(), o))
+	require.Equal(t, []string{"rev/alpha"}, client.models, "the subtask ran the coder row's entry")
+
+	models, _ := panelModels(o.reviewPanel(context.Background(), estimateTokens("diff")))
+	assert.Equal(t, []string{"rev/beta", "rev/gamma", "rev/delta"}, models)
+}
+
+// TestReviewPanelAvoidsThisRunsFixCoders: every fix round that ran a model -
+// a card fix round and the pre-commit verify fix alike - records it, so a
+// later panel in the run prefers another reviewer.
+func TestReviewPanelAvoidsThisRunsFixCoders(t *testing.T) {
+	tests := []struct {
+		name string
+		req  fixRequest
+	}{
+		{name: "a card fix round", req: fixRequest{Round: 1}},
+		{name: "the pre-commit verify fix", req: fixRequest{Round: 1, Subtask: "SUB-1", PlannerBar: "moderate"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &planLLM{responses: []llm.Response{stopResp("Applied the fix.", 0.01)}}
+			d := reviewTestDeps(t, &fakeOps{}, &fakeGit{committed: true}, client, fixRowRegistry("rev/alpha"))
+			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "in_progress"}, 0)
+
+			_, err := o.runFixModel(context.Background(), "fix it", tt.req)
+			require.NoError(t, err)
+			require.Equal(t, []string{"rev/alpha"}, client.models, "the fix ran the coder row's entry")
+
+			models, _ := panelModels(o.reviewPanel(context.Background(), estimateTokens("diff")))
+			assert.Equal(t, []string{"rev/beta", "rev/gamma", "rev/delta"}, models)
 		})
 	}
 }
@@ -2387,7 +2537,7 @@ func TestReviewPinOverridesPanel(t *testing.T) {
 	o := newReviewRun(d, tc, 0)
 	o.coderModels = map[string]bool{"rev/alpha": true}
 
-	specs := o.reviewPanel(context.Background(), estimateTokens("diff"), false)
+	specs := o.reviewPanel(context.Background(), estimateTokens("diff"))
 	require.Len(t, specs, 3)
 
 	for _, s := range specs {
@@ -2407,7 +2557,7 @@ func TestReviewUnresolvableReviewerPinEmitsAdvisory(t *testing.T) {
 	}
 	o := newReviewRun(d, tc, 0)
 
-	_ = o.reviewPanel(context.Background(), estimateTokens("diff"), false)
+	_ = o.reviewPanel(context.Background(), estimateTokens("diff"))
 
 	// Exactly one log entry for the unresolvable pin.
 	require.Len(t, ops.logs, 1, "unresolvable reviewer pin must produce exactly one advisory")
@@ -2426,7 +2576,7 @@ func TestReviewResolvableReviewerPinNoAdvisory(t *testing.T) {
 	}
 	o := newReviewRun(d, tc, 0)
 
-	_ = o.reviewPanel(context.Background(), estimateTokens("diff"), false)
+	_ = o.reviewPanel(context.Background(), estimateTokens("diff"))
 
 	assert.Empty(t, ops.logs, "resolvable reviewer pin must produce no advisory")
 }
@@ -2442,7 +2592,7 @@ func TestResolveFixModelUnresolvablePinEmitsAdvisory(t *testing.T) {
 	}
 	o := newReviewRun(d, tc, 0)
 
-	_, _ = o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"})
+	_, _ = o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"}, 0)
 
 	require.Len(t, ops.logs, 1, "unresolvable coder pin must produce exactly one advisory")
 	assert.Contains(t, ops.logs[0], "pinned/missing")
@@ -2459,7 +2609,7 @@ func TestResolveFixModelResolvablePinNoAdvisory(t *testing.T) {
 	}
 	o := newReviewRun(d, tc, 0)
 
-	_, _ = o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"})
+	_, _ = o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"}, 0)
 
 	assert.Empty(t, ops.logs, "resolvable coder pin must produce no advisory")
 }
@@ -2476,89 +2626,88 @@ func TestResolveFixModelUnresolvablePinDeduplicates(t *testing.T) {
 	o := newReviewRun(d, tc, 0)
 
 	// First call warns.
-	_, _ = o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"})
+	_, _ = o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"}, 0)
 
 	require.Len(t, ops.logs, 1)
 
 	// Second call with the same pin must NOT produce another entry (once-per-run).
-	_, _ = o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"})
+	_, _ = o.resolveFixModel(context.Background(), fixRequest{FixTier: "simple"}, 0)
 
 	require.Len(t, ops.logs, 1, "resolvedFixModel must deduplicate with the coderPinWarned guard")
 }
 
-// tierSplitReviewerRegistry is a reviewer pool split by tier: three cheap
-// models clear moderate (0.76) but not complex (0.82), and the returned strong
-// model clears complex. One vendor keeps vendor diversity out of the picture.
-func tierSplitReviewerRegistry() (*registry.Registry, string) {
-	const strong = "acme/strong-reviewer"
+// fanoutModels lists the models of every recorded fan-out, spec by spec.
+func fanoutModels(rec *recordingExec) []string {
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
 
-	catalog := llm.Catalog{
-		{ID: "acme/weak-one", ContextLength: 200000, PromptPricePerTok: 0.0000004, CompletionPricePerTok: 0.0000006, SupportedParameters: []string{"tools"}},
-		{ID: "acme/weak-two", ContextLength: 200000, PromptPricePerTok: 0.00000045, CompletionPricePerTok: 0.00000065, SupportedParameters: []string{"tools"}},
-		{ID: "acme/weak-three", ContextLength: 200000, PromptPricePerTok: 0.0000005, CompletionPricePerTok: 0.0000007, SupportedParameters: []string{"tools"}},
-		{ID: strong, ContextLength: 200000, PromptPricePerTok: 0.000005, CompletionPricePerTok: 0.000005, SupportedParameters: []string{"tools"}},
-		{ID: "default/model", ContextLength: 131072, SupportedParameters: []string{"tools"}},
-	}
+	var models []string
 
-	w1, w2, w3, st := 0.77, 0.78, 0.79, 0.90
-	priors := registry.Priors{
-		Models: map[string]registry.PriorEntry{
-			"acme/weak-one":   {Reviewer: &w1},
-			"acme/weak-two":   {Reviewer: &w2},
-			"acme/weak-three": {Reviewer: &w3},
-			strong:            {Reviewer: &st},
-		},
-	}
-
-	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "default/model"), strong
-}
-
-// TestReviewPanelEscalatesWhenAuthoritative proves the authoritative pass sizes
-// the panel above the card tier (complex for this moderate fixture). Three
-// cheap-but-weak reviewers clear the moderate bar (0.6) but not the complex bar
-// (0.8); one expensive strong reviewer clears both. At moderate the cheap trio
-// fills the three slots (the strong model is priced out of the band), so it
-// never appears. At complex the weak trio is gated out, forcing the strong
-// model in - a model the moderate panel does not select.
-func TestReviewPanelEscalatesWhenAuthoritative(t *testing.T) {
-	reg, strong := tierSplitReviewerRegistry()
-
-	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reg)
-	o := newReviewRun(d, cmclient.TaskContext{}, 0)
-	o.cardSizing = seedSizing("moderate") // no reviewer pin -> selection path
-
-	est := estimateTokens("diff")
-
-	moderatePanel := o.reviewPanel(context.Background(), est, false)
-	require.Len(t, moderatePanel, 3)
-
-	complexPanel := o.reviewPanel(context.Background(), est, true)
-	require.Len(t, complexPanel, 3)
-
-	moderateModels := map[string]bool{}
-	for _, s := range moderatePanel {
-		moderateModels[s.Model] = true
-	}
-
-	// The moderate panel never reaches the strong (expensive) model.
-	assert.NotContains(t, moderateModels, strong,
-		"moderate panel must be filled by the cheap trio; panel=%v", moderatePanel)
-
-	// The complex escalation must select at least one model the moderate panel did
-	// not - here the strong model, which only clears the complex bar.
-	escalated := false
-
-	for _, s := range complexPanel {
-		if !moderateModels[s.Model] {
-			escalated = true
+	for _, f := range rec.fanouts {
+		for _, s := range f.Specs {
+			models = append(models, s.Model)
 		}
 	}
 
-	assert.True(t, escalated,
-		"authoritative (complex) panel must pick a higher model the moderate panel does not; moderate=%v complex=%v",
-		moderatePanel, complexPanel)
-	assert.Contains(t, []string{complexPanel[0].Model, complexPanel[1].Model, complexPanel[2].Model}, strong,
-		"complex bar gates out the weak trio, forcing the strong model in; complex=%v", complexPanel)
+	return models
+}
+
+// TestAuthoritativeReviewPanelUsesTheSameRow: the authoritative pass fills its
+// panel from the reviewer row exactly as an ordinary round does, with the
+// same preference against this run's code writers.
+func TestAuthoritativeReviewPanelUsesTheSameRow(t *testing.T) {
+	for _, authoritative := range []bool{false, true} {
+		t.Run(fmt.Sprintf("authoritative=%t", authoritative), func(t *testing.T) {
+			rec := &recordingExec{}
+			d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reviewerRegistry())
+			d.Executor = rec
+			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "in_progress"}, 0)
+			o.coderModels = map[string]bool{"rev/alpha": true}
+
+			_, err := o.runSpecialists(context.Background(), authoritative)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"rev/beta", "rev/gamma", "rev/delta"}, fanoutModels(rec))
+		})
+	}
+}
+
+// TestReviewPanelRunsAtTheReviewerRowsEffort: on Claude Code the panel's
+// fan-out carries the reviewer row's effort whichever model fills the seats:
+// a row entry, the reviewer pin or the channel default.
+func TestReviewPanelRunsAtTheReviewerRowsEffort(t *testing.T) {
+	tests := []struct {
+		name     string
+		pin      string
+		excluded map[string]bool
+		want     []string
+	}{
+		{name: "a row entry", want: []string{"sonnet", "opus", "sonnet"}},
+		{name: "the pin", pin: "fable", want: []string{"fable", "fable", "fable"}},
+		{name: "the channel default", excluded: map[string]bool{"sonnet": true, "opus": true}, want: []string{"haiku", "haiku", "haiku"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg, faults := registry.FromSelection(&protocol.SelectionContext{
+				Rows: &protocol.ModelRows{Reviewer: protocol.ModelRow{Models: []string{"sonnet", "opus"}, Effort: "max"}},
+			}, "haiku", false, true)
+			require.Empty(t, faults)
+
+			rec := &recordingExec{}
+			d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reg)
+			d.Executor = rec
+			d.Cfg.ClaudeCode = true
+			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", ModelReviewer: tt.pin}, 0)
+			o.excluded = maps.Clone(tt.excluded)
+
+			_, err := o.runSpecialists(context.Background(), false)
+			require.NoError(t, err)
+
+			require.Len(t, rec.fanouts, 1)
+			assert.Equal(t, "max", rec.fanouts[0].Effort)
+			assert.Equal(t, tt.want, fanoutModels(rec))
+		})
+	}
 }
 
 func TestPanelLensesFollowPOCAndMobReview(t *testing.T) {
@@ -2594,22 +2743,47 @@ func TestPanelLensesFollowPOCAndMobReview(t *testing.T) {
 	}
 }
 
-func TestPOCReviewPanelIsOneSeatAtTheUsualTier(t *testing.T) {
-	reg, strong := tierSplitReviewerRegistry()
+// TestCollapsedPanelIsNotedOncePerPassKind: a panel of several seats on one
+// model gets one extra card line the first time on the ordinary rounds and
+// the first time on the authoritative pass, and none after.
+func TestCollapsedPanelIsNotedOncePerPassKind(t *testing.T) {
+	ops := &fakeOps{}
+	d := reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, reviewerRowRegistry(nil, "rev/alpha"))
+	d.Executor = &recordingExec{}
+	o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "in_progress"}, 0)
 
-	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reg)
-	d.Cfg.POC = true
-	o := newReviewRun(d, cmclient.TaskContext{}, 0)
+	var wrote []int
 
-	est := estimateTokens("diff")
+	for _, authoritative := range []bool{false, false, true, true} {
+		before := len(ops.logs)
 
-	cheap := o.reviewPanel(context.Background(), est, false)
-	require.Len(t, cheap, 1, "a POC round runs one reviewer")
-	assert.NotEqual(t, strong, cheap[0].Model, "a cheap POC round sits at the card tier")
+		_, err := o.runSpecialists(context.Background(), authoritative)
+		require.NoError(t, err)
 
-	authoritative := o.reviewPanel(context.Background(), est, true)
-	require.Len(t, authoritative, 1, "the authoritative pass runs one reviewer too")
-	assert.Equal(t, strong, authoritative[0].Model, "the authoritative reviewer sits at complex")
+		wrote = append(wrote, len(ops.logs)-before)
+	}
+
+	assert.Equal(t, wrote[1]+1, wrote[0], "the first ordinary panel adds the note")
+	assert.Equal(t, wrote[0], wrote[2], "the first authoritative panel adds it again")
+	assert.Equal(t, wrote[1], wrote[3], "later panels of either kind add nothing")
+}
+
+// TestPOCReviewPanelIsOneSeat: a POC card's cheap round and its authoritative
+// pass each seat one reviewer, the reviewer row's first usable entry.
+func TestPOCReviewPanelIsOneSeat(t *testing.T) {
+	for _, authoritative := range []bool{false, true} {
+		t.Run(fmt.Sprintf("authoritative=%t", authoritative), func(t *testing.T) {
+			rec := &recordingExec{}
+			d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reviewerRegistry())
+			d.Executor = rec
+			d.Cfg.POC = true
+			o := newReviewRun(d, cmclient.TaskContext{}, 0)
+
+			_, err := o.runSpecialists(context.Background(), authoritative)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"rev/alpha"}, fanoutModels(rec))
+		})
+	}
 }
 
 func TestPOCPinnedReviewerIsOneSeat(t *testing.T) {
@@ -2617,7 +2791,7 @@ func TestPOCPinnedReviewerIsOneSeat(t *testing.T) {
 	d.Cfg.POC = true
 	o := newReviewRun(d, cmclient.TaskContext{ModelReviewer: "pinned/model"}, 0)
 
-	panel := o.reviewPanel(context.Background(), estimateTokens("diff"), false)
+	panel := o.reviewPanel(context.Background(), estimateTokens("diff"))
 	require.Len(t, panel, 1)
 	assert.Equal(t, "pinned/model", panel[0].Model)
 	assert.False(t, panel[0].Duplicate, "a single pinned seat repeats nothing")
@@ -2647,7 +2821,10 @@ func TestPOCReviewRoundRunsOneReviewer(t *testing.T) {
 	}
 }
 
-func TestPOCAuthoritativePassRunsOneReviewerAtComplex(t *testing.T) {
+// TestPOCAuthoritativePassRunsOneReviewerFromTheRow drives a POC card into the
+// authoritative pass: it runs one reviewer, the reviewer row's first entry,
+// recorded on the transcript as a row pick.
+func TestPOCAuthoritativePassRunsOneReviewerFromTheRow(t *testing.T) {
 	var transcript bytes.Buffer
 
 	ops := &fakeOps{reviewAttempts: 4}
@@ -2668,7 +2845,8 @@ func TestPOCAuthoritativePassRunsOneReviewerAtComplex(t *testing.T) {
 
 	sels := selectionsForPhase(modelSelections(t, &transcript), "review panel")
 	require.Len(t, sels, 1, "the authoritative pass selected one seat")
-	assert.Equal(t, "complex", sels[0].TierRequested)
+	assert.Equal(t, "rev/alpha", sels[0].Model)
+	assert.Equal(t, "row", sels[0].Source)
 }
 
 // TestPOCWithMobReviewFallsBackToTheSpecialists proves a POC card's explicit
@@ -2840,8 +3018,8 @@ func TestPOCAdoptedApprovalRunsNoCleanupPass(t *testing.T) {
 }
 
 // TestRunSpecialistsNoReviewerParksInstead pins that an empty review panel
-// parks the card for a human rather than indexing into it. No prior clears
-// any bar and there is no capable default, so the panel is empty on the very
+// parks the card for a human rather than indexing into it. There is no
+// reviewer row and no channel default, so the panel is empty on the very
 // first seat.
 func TestRunSpecialistsNoReviewerParksInstead(t *testing.T) {
 	reg := registry.NewRegistryFromParts(reviewerCatalog(), registry.Priors{}, nil, nil, "")
@@ -2981,8 +3159,8 @@ func TestRunSpecialistsSpecsCarryWrapUp(t *testing.T) {
 	models := append([]string(nil), client.models...)
 	client.mu.Unlock()
 
-	// Each specialist runs a distinct model (reviewerRegistry's priors rank
-	// alpha/beta/gamma above delta), so the model on each call identifies
+	// Each specialist runs a distinct model (reviewerRegistry's reviewer row
+	// seats alpha, beta, gamma), so the model on each call identifies
 	// which specialist it belongs to - proving the nudge reached all 3, not
 	// just one specialist repeatedly.
 	nudgedModels := map[string]bool{}
@@ -3367,7 +3545,8 @@ func TestRunReviewHITLPromotedRejectPersistsParks(t *testing.T) {
 		stopResp("Correctness: bug", 0.001), stopResp("Design: ok", 0.001), stopResp("Security: ok", 0.001),
 		stopResp(reject, 0.001),
 		stopResp("Fixed.", 0.001),
-		// Authoritative round 3: specialists + synthesis reject, then the strong fix.
+		// Authoritative round 3: specialists + synthesis reject, then the
+		// authoritative fix.
 		stopResp("Correctness: still bug", 0.001), stopResp("Design: ok", 0.001), stopResp("Security: ok", 0.001),
 		stopResp(reject, 0.001),
 		stopResp("Fixed again.", 0.001),
@@ -3578,11 +3757,11 @@ func TestReviewMobFallsBackToSpecialists(t *testing.T) {
 	assert.Len(t, llmFake.tasks, 4, "the specialist pass ran after the discussion degraded")
 }
 
-// TestReviewMobPassesExclusionsAndPriorFindings keeps the two properties the
-// old delta-scope test really covered. Its snapshot assertion went with the
+// TestReviewMobAvoidsCodersAndPassesPriorFindings keeps the two properties
+// the old delta-scope test really covered. Its snapshot assertion went with the
 // scoping: it set lastReviewBase by hand, a state round 1 cannot reach, and
 // mobReviewBriefing no longer reads the field at all.
-func TestReviewMobPassesExclusionsAndPriorFindings(t *testing.T) {
+func TestReviewMobAvoidsCodersAndPassesPriorFindings(t *testing.T) {
 	ops := &fakeOps{}
 	git := &fakeGit{}
 	llmFake := &planLLM{}
@@ -3594,12 +3773,9 @@ func TestReviewMobPassesExclusionsAndPriorFindings(t *testing.T) {
 
 	require.NoError(t, runReview(context.Background(), o))
 
-	// The coder's model never takes a seat.
+	// The coder's model takes no seat while the reviewer row has others.
 	require.Len(t, eng.cfgs, 1)
-
-	for _, s := range eng.cfgs[0].Seats {
-		assert.NotEqual(t, "rev/alpha", s.Model, "review seats must exclude the coder's model")
-	}
+	assert.Equal(t, []string{"rev/beta", "rev/gamma", "rev/delta"}, seatModels(eng.cfgs[0]))
 
 	assert.Equal(t, []string{"main"}, git.diffBases, "the briefing diffs the base branch")
 	assert.Contains(t, eng.topics[0].Briefing, "prior finding about a.go")
@@ -4172,10 +4348,10 @@ func TestReviewAuthoritativeFirstIncrementParksAtServerCap(t *testing.T) {
 		"the authoritative pass's first increment must park on the ceiling; got %v", err)
 }
 
-// TestReviewAuthoritativeSecondIncrementParksAtServerCap guards the wiring of the
-// SECOND authoritative increment, the one immediately before the park. The first
-// increment succeeds and the strong fix plus re-review run, so only the final
-// call meets the ceiling.
+// TestReviewAuthoritativeSecondIncrementParksAtServerCap guards the wiring of
+// the SECOND authoritative increment, the one immediately before the park. The
+// first increment succeeds and the authoritative fix plus re-review run, so
+// only the final call meets the ceiling.
 func TestReviewAuthoritativeSecondIncrementParksAtServerCap(t *testing.T) {
 	capped := fmt.Errorf("increment review attempts: review attempts capped at 7: %w",
 		cmclient.ErrReviewAttemptsCapped)
@@ -4187,7 +4363,7 @@ func TestReviewAuthoritativeSecondIncrementParksAtServerCap(t *testing.T) {
 		stopResp("Design: ok", 0.01),
 		stopResp("Security: ok", 0.01),
 		stopResp(`{"approved":false,"summary":"fix it","fixes":[{"file":"x.go","issue":"first","suggestion":"patch"}]}`, 0.02),
-		// Gated strong fix run.
+		// Gated authoritative fix run.
 		stopResp("coder: attempted fix", 0.05),
 		// Authoritative re-review: 3 specialists + synthesis (still rejects).
 		stopResp("Correctness: still bug", 0.01),
@@ -4259,28 +4435,17 @@ func TestRunReviewHITLParksAtServerCap(t *testing.T) {
 	}
 }
 
-// escalationRegistry seeds three coder candidates across two vendors at equal
-// price: every one clears the moderate bar (0.76) and alpha/coder wins on
-// quality; only alpha/second and beta/coder clear the complex bar (0.82), so an
-// escalated pick that avoids vendor alpha lands on beta/coder.
+// escalationRegistry has the coder row [alpha/coder, beta/coder]: the card's
+// fix rounds start on alpha/coder, and a failed round moves them to beta/coder.
 func escalationRegistry() *registry.Registry {
 	catalog := llm.Catalog{
 		{ID: "alpha/coder", ContextLength: 200000, SupportedParameters: []string{"tools"}, PromptPricePerTok: 1e-6, CompletionPricePerTok: 1e-6},
-		{ID: "alpha/second", ContextLength: 200000, SupportedParameters: []string{"tools"}, PromptPricePerTok: 1e-6, CompletionPricePerTok: 1e-6},
 		{ID: "beta/coder", ContextLength: 200000, SupportedParameters: []string{"tools"}, PromptPricePerTok: 1e-6, CompletionPricePerTok: 1e-6},
 		{ID: "capable/default", ContextLength: 200000, SupportedParameters: []string{"tools"}},
 	}
 
-	alpha, second, beta := 0.90, 0.88, 0.85
-	priors := registry.Priors{
-		Models: map[string]registry.PriorEntry{
-			"alpha/coder":  {Coder: &alpha},
-			"alpha/second": {Coder: &second},
-			"beta/coder":   {Coder: &beta},
-		},
-	}
-
-	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "capable/default")
+	return registry.NewRegistryFromParts(catalog, registry.Priors{}, nil, nil, "capable/default").
+		WithRow(registry.RoleCoder, modelRow("alpha/coder", "beta/coder"))
 }
 
 // panelRejects scripts one specialist round (three specialists + synthesis)
@@ -4304,8 +4469,8 @@ func panelApproves() []llm.Response {
 }
 
 // TestReviewFixZeroEditRoundEscalatesModel: a fix round that lands no commit is
-// a failed round - the next fix runs on a different model, one tier up,
-// preferring another vendor, and the failed model is excluded.
+// a failed round - the card's fix position moves one past the entry that ran,
+// so the next fix in the same run runs the next coder-row entry.
 func TestReviewFixZeroEditRoundEscalatesModel(t *testing.T) {
 	ops := &fakeOps{}
 	git := &fakeGit{committed: false} // every fix round lands nothing
@@ -4326,15 +4491,15 @@ func TestReviewFixZeroEditRoundEscalatesModel(t *testing.T) {
 
 	// Call order per round: three specialists, synthesis, fix coder.
 	require.GreaterOrEqual(t, len(client.models), 10, "models=%v", client.models)
-	assert.Equal(t, "alpha/coder", client.models[4], "the first fix runs on the card-tier pick; models=%v", client.models)
-	assert.Equal(t, "beta/coder", client.models[9],
-		"a zero-edit round escalates: one tier up, another vendor, the failed model excluded; models=%v", client.models)
+	assert.Equal(t, "alpha/coder", client.models[4], "the first fix runs the first coder-row entry; models=%v", client.models)
+	assert.Equal(t, "beta/coder", client.models[9], "a zero-edit round moves the next fix to entry 1; models=%v", client.models)
+	assert.Equal(t, 1, o.fixPos, "the second failed round on the last entry stays there")
 }
 
 // TestReviewFixRedVerifyAfterFixEscalatesModel: a fix round that committed but
-// left the next round's verify red failed just as surely - the next fix
-// escalates. Round 1's red verify, with no fix run yet, does not: the first fix
-// runs on the card-tier pick.
+// left the next round's verify red failed just as surely - the next fix runs
+// the next coder-row entry. Round 1's red verify, with no fix run yet, moves
+// nothing: the first fix runs the first entry.
 func TestReviewFixRedVerifyAfterFixEscalatesModel(t *testing.T) {
 	ops := &fakeOps{}
 	git := &fakeGit{committed: true}
@@ -4363,33 +4528,22 @@ func TestReviewFixRedVerifyAfterFixEscalatesModel(t *testing.T) {
 	require.NoError(t, runReview(context.Background(), o))
 
 	require.GreaterOrEqual(t, len(client.models), 2, "models=%v", client.models)
-	assert.Equal(t, "alpha/coder", client.models[0], "round 1's red verify does not escalate; models=%v", client.models)
+	assert.Equal(t, "alpha/coder", client.models[0], "round 1's red verify moves nothing; models=%v", client.models)
 	assert.Equal(t, "beta/coder", client.models[1],
-		"a fix that left the verify red escalates the next fix; models=%v", client.models)
+		"a fix that left the verify red moves the next fix to entry 1; models=%v", client.models)
+	assert.Equal(t, 1, o.fixPos)
 }
 
-// TestReviewFixNoAlternativeModelParks: after a failed fix round, when the
-// escalated pick is the model that just failed - a single-model registry or an
-// operator coder pin - the loop parks at once with the model named, instead of
-// replaying the same fix round.
+// TestReviewFixNoAlternativeModelParks: a card that pins its coder allows no
+// other fix model, so after one failed fix round the next round parks at once
+// instead of replaying the pin - over a coder row too, which the pin beats.
 func TestReviewFixNoAlternativeModelParks(t *testing.T) {
-	only := 0.90
-	single := registry.NewRegistryFromParts(
-		llm.Catalog{{ID: "only/coder", ContextLength: 200000, SupportedParameters: []string{"tools"}}},
-		registry.Priors{Models: map[string]registry.PriorEntry{"only/coder": {Coder: &only}}},
-		nil, nil, "only/coder")
-
 	cases := []struct {
 		name string
 		reg  *registry.Registry
-		pin  string
-		// wantReason separates the two ways the pool can run out: a registry
-		// with nothing else in it never yields a pick at all, while a pin that
-		// applies yields the model that already failed.
-		wantReason string
 	}{
-		{"single-model registry", single, "", reviewParkedNoFixModel},
-		{"operator coder pin", reviewerRegistry(), "pinned/model", reviewParkedFixExhausted},
+		{"pin over a two-entry coder row", fixRowRegistry("coder/a", "coder/b")},
+		{"pin with no coder row", reviewerRegistry()},
 	}
 
 	for _, tc := range cases {
@@ -4405,17 +4559,85 @@ func TestReviewFixNoAlternativeModelParks(t *testing.T) {
 
 			client := &planLLM{responses: responses}
 			d := reviewTestDeps(t, ops, git, client, tc.reg)
+			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", Description: "body", State: "in_progress", ModelCoder: "pinned/model"}, 0)
+
+			err := runReview(context.Background(), o)
+
+			var parked *ReviewParkedError
+
+			require.ErrorAs(t, err, &parked, "a pinned coder that failed parks; err=%v", err)
+			assert.Equal(t, reviewParkedFixExhausted, parked.Reason)
+			assert.True(t, parked.NoModel, "a model-selection park carries the typed flag")
+			assert.Equal(t, []string{"pinned/model"}, fixCallsIn(client.models), "exactly one fix round ran, on the pin")
+			assert.Equal(t, 1, countPrefix(git.recorded(), "CommitFixup:"), "git=%v", git.recorded())
+			assert.Zero(t, o.fixPos, "a pin never moves the fix position")
+		})
+	}
+}
+
+// fixCallsIn keeps the fix-coder calls of a review run's model calls: the
+// coder-row models, the channel default and the pin of fixRowRegistry and
+// reviewerRegistry, none of which a review or orchestrator seat runs there.
+func fixCallsIn(models []string) []string {
+	var out []string
+
+	for _, m := range models {
+		if strings.HasPrefix(m, "coder/") || m == "default/model" || m == "pinned/model" {
+			out = append(out, m)
+		}
+	}
+
+	return out
+}
+
+// TestTheLastFixEntryRetriesTheSameModel: on the last coder-row entry, a
+// one-entry row or the channel default, a failed fix round is followed by
+// another round on the same model, not a park; so is a coder pin that does
+// not apply, which runs as no pin. The loop still ends: every round counts
+// against the attempts cap, so the cliff's authoritative pass runs its one fix
+// on the same model and parks on the cap.
+func TestTheLastFixEntryRetriesTheSameModel(t *testing.T) {
+	cases := []struct {
+		name    string
+		reg     *registry.Registry
+		pin     string
+		fixers  []string
+		wantPos int
+	}{
+		{"a one-entry coder row", fixRowRegistry("coder/a"), "", []string{"coder/a", "coder/a", "coder/a"}, 0},
+		{"the last entry of a longer row", fixRowRegistry("coder/a", "coder/b"), "", []string{"coder/a", "coder/b", "coder/b"}, 1},
+		{"the channel default with no coder row", reviewerRegistry(), "", []string{"default/model", "default/model", "default/model"}, 0},
+		// A Claude Code alias does not apply on an endpoint run.
+		{"a coder pin that does not apply", fixRowRegistry("coder/a"), "opus", []string{"coder/a", "coder/a", "coder/a"}, 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ops := &fakeOps{}
+			git := &fakeGit{committed: false} // every fix round lands nothing
+
+			// An attempts cap of 3. Rounds 1 and 2: panel, synthesis, fix. Round
+			// 3 is the cliff: the authoritative panel, its fix and its re-review.
+			client := &planLLM{responses: slices.Concat(
+				panelRejects("bug"), []llm.Response{stopResp("coder: tried", 0.05)},
+				panelRejects("still bug"), []llm.Response{stopResp("coder: tried again", 0.05)},
+				panelRejects("still bug"), []llm.Response{stopResp("coder: authoritative try", 0.05)},
+				panelRejects("still bug"),
+			)}
+			d := reviewTestDeps(t, ops, git, client, tc.reg)
+			d.Cfg.ReviewAttemptsCap = 3
 			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", Description: "body", State: "in_progress", ModelCoder: tc.pin}, 0)
 
 			err := runReview(context.Background(), o)
 
 			var parked *ReviewParkedError
 
-			require.ErrorAs(t, err, &parked, "no alternative fix model parks; err=%v", err)
-			assert.Equal(t, tc.wantReason, parked.Reason,
-				"the park names the cause this row exercises")
-			assert.True(t, parked.NoModel, "a model-selection park carries the typed flag")
-			assert.Equal(t, 1, countPrefix(git.recorded(), "CommitFixup:"), "exactly one fix round ran; git=%v", git.recorded())
+			require.ErrorAs(t, err, &parked, "err=%v models=%v", err, client.models)
+			assert.Equal(t, reviewParkedAttemptsCap, parked.Reason, "the attempts cap ends the loop, not a fixer park")
+			assert.Equal(t, tc.fixers, fixCallsIn(client.models), "models=%v", client.models)
+			assert.Equal(t, 3, countPrefix(git.recorded(), "CommitFixup:"), "two loop rounds and the authoritative fix; git=%v", git.recorded())
+			assert.Equal(t, 2, o.fixBarSteps, "both loop rounds were charged")
+			assert.Equal(t, tc.wantPos, o.fixPos)
 		})
 	}
 }
@@ -4751,20 +4973,47 @@ func reviewerPrior(v float64) registry.PriorEntry {
 	return registry.PriorEntry{Reviewer: &v}
 }
 
-// TestReviewPanelIsEmptyWhenNoReviewerIsSelectable pins the panel builder's own
-// contract: an unservable reviewer role yields no panel at all. That empty
-// panel is the condition the review phase turns into a park for a human, which
-// TestRunSpecialistsNoReviewerParksInstead pins separately.
+// TestReviewPanelIsEmptyWhenNoReviewerIsSelectable: when no reviewer-row entry
+// is usable and the channel default may not run either, the panel has no seat
+// and the review parks for a human with the no-reviewer reason.
 func TestReviewPanelIsEmptyWhenNoReviewerIsSelectable(t *testing.T) {
-	reg := registry.NewRegistryFromParts(
-		llm.Catalog{{ID: "weak/model", ContextLength: 200000, SupportedParameters: []string{"tools"}}},
-		registry.Priors{Models: map[string]registry.PriorEntry{"weak/model": reviewerPrior(0.30)}},
-		nil, nil, "") // no capable default: nothing is employable at all
-	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reg)
-	o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "in_progress"}, 0)
+	tests := []struct {
+		name     string
+		reg      *registry.Registry
+		excluded map[string]bool
+	}{
+		{
+			name: "no reviewer row and no channel default",
+			reg:  registry.NewRegistryFromParts(reviewerCatalog(), registry.Priors{}, nil, nil, ""),
+		},
+		{
+			name:     "every entry and the channel default excluded in the run",
+			reg:      reviewerRowRegistry(nil, "rev/alpha"),
+			excluded: map[string]bool{"rev/alpha": true, "default/model": true},
+		},
+		{
+			name: "every entry and the channel default blacklisted",
+			reg:  reviewerRowRegistry([]string{"rev/alpha", "default/model"}, "rev/alpha"),
+		},
+	}
 
-	assert.Empty(t, o.reviewPanel(context.Background(), estimateTokens("diff"), false),
-		"an unservable reviewer role yields no panel at all")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, tt.reg)
+			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "in_progress"}, 0)
+			o.excluded = maps.Clone(tt.excluded)
+
+			assert.Empty(t, o.reviewPanel(context.Background(), estimateTokens("diff")))
+
+			_, err := o.runSpecialists(context.Background(), false)
+
+			var parked *ReviewParkedError
+
+			require.ErrorAs(t, err, &parked)
+			assert.Equal(t, reviewParkedNoReviewer, parked.Reason)
+			assert.True(t, parked.NoModel)
+		})
+	}
 }
 
 // TestRefusalSentinelsDifferByPhase pins the deliberate asymmetry a future
@@ -4796,7 +5045,7 @@ func TestRefusalSentinelsDifferByPhase(t *testing.T) {
 		d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reg)
 		o := newReviewRun(d, cmclient.TaskContext{}, 0)
 
-		_, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: "moderate"})
+		_, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: "moderate"}, 0)
 
 		var rp *ReviewParkedError
 
@@ -4809,106 +5058,6 @@ func TestRefusalSentinelsDifferByPhase(t *testing.T) {
 	})
 }
 
-// TestFixEscalationThatBuysNothingIsRecorded pins the no-op the card currently
-// cannot see: the escalation climbs moderate -> complex, the complex rung is
-// dry, and the walk lands back on the same model the un-escalated round would
-// have used. The round still runs - the pick is fresh - but the card says the
-// climb bought nothing.
-func TestFixEscalationThatBuysNothingIsRecorded(t *testing.T) {
-	ops := &fakeOps{}
-	reg := registry.NewRegistryFromParts(
-		llm.Catalog{{ID: "mid/coder", ContextLength: 200000, SupportedParameters: []string{"tools"}}},
-		registry.Priors{Models: map[string]registry.PriorEntry{"mid/coder": coderPrior(0.78)}},
-		nil, nil, "capable/default")
-	client := &planLLM{responses: []llm.Response{stopResp("Applied the fix.", 0.01)}}
-	d := reviewTestDeps(t, ops, &fakeGit{}, client, reg)
-	o := newReviewRun(d, cmclient.TaskContext{}, 0)
-
-	plain, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: "moderate"})
-	require.NoError(t, err)
-	require.True(t, plain.Pick.AtBar())
-
-	o.fixBarSteps = 1
-	o.fixFailReason = "landed no commit"
-
-	climbed, err := o.resolveFixModel(context.Background(), fixRequest{FixTier: "moderate"})
-	require.NoError(t, err)
-
-	assert.Equal(t, plain.Pick.Model, climbed.Pick.Model, "the climb reached the same model")
-	assert.False(t, climbed.Pick.AtBar(), "and the caller can see the climb bought nothing")
-	assert.Equal(t, registry.TierComplex, climbed.Pick.RequestedTier)
-	assert.Equal(t, registry.TierModerate, climbed.Pick.MetTier)
-
-	model, _, err := o.runFixModel(context.Background(), "fix it", fixRequest{Round: 2, FixTier: "moderate"})
-	require.NoError(t, err)
-	assert.Equal(t, "mid/coder", model)
-
-	// The advisory line is the block's only output, so it is the only
-	// observable that the no-op climb was recorded at all.
-	assert.True(t, ops.loggedContains("bought nothing"),
-		"the card must record that the escalation reached no stronger model; logs=%v", ops.logs)
-}
-
-// belowComplexReviewerRegistry seeds three reviewers that clear the moderate
-// bar (0.76) but none that clears the complex bar (0.82) the authoritative
-// pass asks for. One vendor prefix keeps the diversity preference out of it.
-func belowComplexReviewerRegistry() *registry.Registry {
-	return registry.NewRegistryFromParts(
-		llm.Catalog{
-			{ID: "acme/one", ContextLength: 200000, PromptPricePerTok: 4e-7, CompletionPricePerTok: 6e-7, SupportedParameters: []string{"tools"}},
-			{ID: "acme/two", ContextLength: 200000, PromptPricePerTok: 4e-7, CompletionPricePerTok: 6e-7, SupportedParameters: []string{"tools"}},
-			{ID: "acme/three", ContextLength: 200000, PromptPricePerTok: 4e-7, CompletionPricePerTok: 6e-7, SupportedParameters: []string{"tools"}},
-			{ID: "default/model", ContextLength: 131072, SupportedParameters: []string{"tools"}},
-		},
-		registry.Priors{Models: map[string]registry.PriorEntry{
-			"acme/one":   reviewerPrior(0.77),
-			"acme/two":   reviewerPrior(0.78),
-			"acme/three": reviewerPrior(0.79),
-		}},
-		nil, nil, "default/model")
-}
-
-// TestAuthoritativeReviewBelowItsBarRunsAndRecords pins the escalation gate on
-// the last pass before a human park: refusing would spend a whole run to say
-// nothing, so the pass RUNS and its verdict stands - but the card records that
-// it ran below the bar it asked for, which is what turns an invisible collapse
-// into a fact a human reading the card can weigh.
-func TestAuthoritativeReviewBelowItsBarRunsAndRecords(t *testing.T) {
-	panelResponses := func() []llm.Response {
-		return []llm.Response{
-			stopResp("Correctness ok", 0.01),
-			stopResp("Design ok", 0.01),
-			stopResp("Security ok", 0.01),
-		}
-	}
-
-	t.Run("no seat clears the bar", func(t *testing.T) {
-		ops := &fakeOps{}
-		d := reviewTestDeps(t, ops, &fakeGit{}, &planLLM{responses: panelResponses()}, belowComplexReviewerRegistry())
-		o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "in_progress"}, 0)
-
-		_, err := o.runSpecialists(context.Background(), true)
-		require.NoError(t, err, "the authoritative pass still runs below its bar")
-
-		// The pass runs either way and records nothing else, so this line is
-		// the only observable the under-powered verdict has.
-		assert.True(t, ops.loggedContains("authoritative review ran below its bar"),
-			"the card must record that the last pass before a human park was under-powered; logs=%v", ops.logs)
-	})
-
-	t.Run("a seat clears the bar", func(t *testing.T) {
-		ops := &fakeOps{}
-		d := reviewTestDeps(t, ops, &fakeGit{}, &planLLM{responses: panelResponses()}, reviewerRegistry())
-		o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "in_progress"}, 0)
-
-		_, err := o.runSpecialists(context.Background(), true)
-		require.NoError(t, err)
-
-		assert.False(t, ops.loggedContains("authoritative review ran below its bar"),
-			"a panel that met its bar has nothing to record; logs=%v", ops.logs)
-	})
-}
-
 // TestReviewPinnedPanelRendersRepeatedSeats pins that three copies of one
 // pinned model do not read as three independent judgements: the synthesizer
 // reads agreement as signal, so the seat count and the distinct-model count
@@ -4917,7 +5066,7 @@ func TestReviewPinnedPanelRendersRepeatedSeats(t *testing.T) {
 	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reviewerRegistry())
 	o := newReviewRun(d, cmclient.TaskContext{ModelReviewer: "pinned/model"}, 0)
 
-	panel := o.reviewPanel(context.Background(), estimateTokens("diff"), false)
+	panel := o.reviewPanel(context.Background(), estimateTokens("diff"))
 	require.Len(t, panel, reviewPanelSize)
 	assert.Equal(t, 1, registry.DistinctModels(panel), "a pin fills every seat with the one model")
 
@@ -4939,9 +5088,9 @@ func TestPinnedFixModelReportsNoFabricatedShortfall(t *testing.T) {
 	o.fixBarSteps = 1
 	o.fixFailReason = "landed no commit"
 
-	model, _, err := o.runFixModel(context.Background(), "fix it", fixRequest{Round: 2, FixTier: "moderate"})
+	_, err := o.runFixModel(context.Background(), "fix it", fixRequest{Round: 2, FixTier: "moderate"})
 	require.NoError(t, err)
-	assert.Equal(t, "pinned/model", model)
+	assert.Equal(t, []string{"pinned/model"}, client.models)
 
 	for _, l := range ops.logs {
 		assert.NotContains(t, l, "prior 0.00",
@@ -4950,32 +5099,6 @@ func TestPinnedFixModelReportsNoFabricatedShortfall(t *testing.T) {
 			"nothing measured this model against a bar, so no line may say it missed one; logs=%v", ops.logs)
 		assert.NotContains(t, l, "no model clears",
 			"a pinned model was chosen by hand, so no bar was searched; logs=%v", ops.logs)
-		assert.NotContains(t, l, "bought nothing",
-			"an escalation cannot be scored against a pin that has no prior; logs=%v", ops.logs)
-	}
-}
-
-// TestFixEscalationNoOpReportsNoPriorRatherThanZero is the same guard on the
-// other card line that prints a prior: an escalated round that landed on the
-// operator's unrated fallback must not report it as rated zero.
-func TestFixEscalationNoOpReportsNoPriorRatherThanZero(t *testing.T) {
-	ops := &fakeOps{}
-	client := &planLLM{responses: []llm.Response{stopResp("Applied the fix.", 0.01)}}
-	// No priors: the escalated pick can only be the capable default.
-	reg := registry.NewRegistryFromParts(reviewerCatalog(), registry.Priors{}, nil, nil, "default/model")
-	d := reviewTestDeps(t, ops, &fakeGit{}, client, reg)
-	o := newReviewRun(d, cmclient.TaskContext{}, 0)
-	o.fixBarSteps = 1
-	o.fixFailReason = "landed no commit"
-
-	_, _, err := o.runFixModel(context.Background(), "fix it", fixRequest{Round: 2, FixTier: "moderate"})
-	require.NoError(t, err)
-
-	require.True(t, ops.loggedContains("bought nothing"), "logs=%v", ops.logs)
-
-	for _, l := range ops.logs {
-		assert.NotContains(t, l, "prior 0.00",
-			"the fallback is unrated, not rated worst possible; logs=%v", ops.logs)
 	}
 }
 
@@ -4993,13 +5116,13 @@ func TestReviewParkedErrorNamesItsCause(t *testing.T) {
 
 // TestFixModelRefusalNamesItsRealCause covers the one park path whose Error()
 // text IS the card line: the cleanup fix pass renders the error verbatim into
-// its own log entry, with no accurate line of its own ahead of it. A fixed
-// attempts-cap string there would tell the operator the cap was exhausted when
-// it was not, and hide the real cause entirely.
+// its own log entry, with no accurate line of its own ahead of it. The park
+// must carry the no-fix-model reason, never the attempts-cap one, when no
+// coder-row entry and no channel default may run.
 func TestFixModelRefusalNamesItsRealCause(t *testing.T) {
-	reg := registry.NewRegistryFromParts(llm.Catalog{}, registry.Priors{}, nil, nil, "")
-	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reg)
+	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, fixRowRegistry("coder/a", "coder/b"))
 	o := newReviewRun(d, cmclient.TaskContext{Title: "Parent"}, 0)
+	o.excluded = map[string]bool{"coder/a": true, "coder/b": true, "default/model": true}
 
 	committed, _, err := o.runFix(context.Background(), fixRequest{Findings: "- a.go: something", Round: 2, FixTier: "moderate"})
 	require.Error(t, err)
@@ -5008,11 +5131,8 @@ func TestFixModelRefusalNamesItsRealCause(t *testing.T) {
 	var parked *ReviewParkedError
 
 	require.ErrorAs(t, err, &parked, "the fix refusal still parks the card in review")
-
-	assert.Contains(t, err.Error(), "no fix model is selectable",
-		"the card must read the true cause; err=%v", err)
-	assert.NotContains(t, err.Error(), "attempts cap",
-		"no attempts cap was reached on this path; err=%v", err)
+	assert.Equal(t, reviewParkedNoFixModel, parked.Reason, "the park carries the true cause")
+	assert.True(t, parked.NoModel)
 }
 
 // The authoritative pass's fix, the last chance before a park, is floored at
@@ -5220,23 +5340,31 @@ func TestReviewFixSitesFloorCriticalFindingsAtTheCardBar(t *testing.T) {
 // runFix is SHARED with pr_gates, which runs AFTER approval - so resetting the
 // escalation state on an approving verdict made the first Copilot fix round
 // re-pick the exact model that had already failed twice, at the un-escalated
-// bar. The counters must be monotone across an approval.
+// bar. The counters and the fix position must be monotone across an approval.
 func TestFixEscalationSurvivesApproval(t *testing.T) {
 	ops := &fakeOps{}
-	o := newReviewRun(reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, reviewerRegistry()),
+	o := newReviewRun(reviewTestDeps(t, ops, &fakeGit{committed: true}, &planLLM{}, fixRowRegistry("coder/a", "coder/b", "coder/c")),
 		cmclient.TaskContext{Title: "Card"}, 0)
 	o.cardSizing = sizing{Bar: registry.TierModerate, Budget: 0}
-	o.lastFixModel = "vendor/weak"
 
-	o.markFixFailed("produced no change")
-	o.markFixFailed("left the verify red")
+	for _, reason := range []string{"produced no change", "left the verify red"} {
+		_, _, err := o.runFix(context.Background(), fixRequest{Findings: "- a.go: something", Round: 1})
+		require.NoError(t, err)
+		o.markFixFailed(context.Background(), reason)
+	}
+
 	o.markFixCapped()
 
-	gate := o.fixSizing(fixRequest{Round: 1}) // a pr_gates round, after approval
+	gateReq := fixRequest{Round: 1, Gate: "CI"} // a pr_gates round, after approval
+	gate := o.fixSizing(gateReq)
 	assert.Equal(t, registry.TierCritical, gate.Bar, "two failed rounds climb two bar rungs")
 	assert.Equal(t, maxBudgetStep, gate.Budget,
 		"the critical bar re-seeds the budget at the ladder's ceiling, and the capped round has nothing left to widen")
-	assert.True(t, o.fixFailed["vendor/weak"], "the failed fixer stays excluded after approval")
+	assert.Equal(t, 2, o.fixPos, "the fix position stays where the failed rounds moved it")
+
+	pick, err := o.resolveFixModel(context.Background(), gateReq, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "coder/c", pick.Model, "the gate round runs the position the two failed rounds reached")
 }
 
 // A failed round climbs the bar, and the round that runs at the CLIMBED bar
@@ -5263,8 +5391,7 @@ func TestEscalatedFixRoundKeepsThePreSplitTurnBudget(t *testing.T) {
 			o := newReviewRun(reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reviewerRegistry()),
 				cmclient.TaskContext{Title: "Card"}, 0)
 			o.cardSizing = sizing{Bar: tt.cardBar, Budget: seedBudgetStep(tt.cardBar)}
-			o.lastFixModel = "vendor/weak"
-			o.markFixFailed("produced no change")
+			o.markFixFailed(context.Background(), "produced no change")
 
 			got := o.fixSizing(fixRequest{Round: 2})
 			assert.Equal(t, tt.wantBar, got.Bar)
@@ -5281,14 +5408,13 @@ func TestFixCapWidensBudgetWithoutBlamingTheModel(t *testing.T) {
 	o := newReviewRun(reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, reviewerRegistry()),
 		cmclient.TaskContext{Title: "Card"}, 0)
 	o.cardSizing = sizing{Bar: registry.TierModerate, Budget: 0}
-	o.lastFixModel = "vendor/fine"
 
 	o.markFixCapped()
 
 	next := o.fixSizing(fixRequest{Round: 2})
 	assert.Equal(t, 1, next.Budget)
 	assert.Equal(t, registry.TierModerate, next.Bar, "a cap must not raise the bar")
-	assert.False(t, o.fixFailed["vendor/fine"], "a capped model is still eligible, with more room")
+	assert.Zero(t, o.fixBarSteps, "a cap is not charged as a failed round")
 }
 
 // The post-approval cleanup pass must not escalate - but as a property of that
@@ -5300,8 +5426,7 @@ func TestCleanupPassNeitherEscalatesNorLowers(t *testing.T) {
 	o := newReviewRun(reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, reviewerRegistry()),
 		cmclient.TaskContext{Title: "Card"}, 0)
 	o.cardSizing = sizing{Bar: registry.TierModerate, Budget: 1}
-	o.lastFixModel = "vendor/weak"
-	o.markFixFailed("produced no change")
+	o.markFixFailed(context.Background(), "produced no change")
 
 	cleanup := o.fixSizing(fixRequest{Round: 3, NoEscalate: true})
 	assert.Equal(t, registry.TierModerate, cleanup.Bar, "the cleanup pass runs at the un-escalated bar")
@@ -5314,17 +5439,15 @@ func TestCleanupPassNeitherEscalatesNorLowers(t *testing.T) {
 // earlier rounds failed must still get its pass - while an ordinary round on
 // the same state parks.
 func TestCleanupPassRunsDespiteExhaustedFixers(t *testing.T) {
-	// A pinned fix coder is returned by resolveFixModel even when it is
-	// excluded, so it is the one live shape in which the park guard sees a pick
-	// that already failed.
+	// A pinned fix coder that already failed a round is the one fixer that
+	// parks rather than run again.
 	newRunWithFailedPin := func(t *testing.T, ops *fakeOps, git *fakeGit) *run {
 		t.Helper()
 
 		client := &planLLM{responses: []llm.Response{stopResp("Applied the fix.", 0.01)}}
 		d := reviewTestDeps(t, ops, git, client, reviewerRegistry())
 		o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", ModelCoder: "pinned/model"}, 0)
-		o.lastFixModel = "pinned/model"
-		o.markFixFailed("produced no change")
+		o.markFixFailed(context.Background(), "produced no change")
 
 		return o
 	}
@@ -5353,66 +5476,306 @@ func TestCleanupPassRunsDespiteExhaustedFixers(t *testing.T) {
 }
 
 // A capped round widens the next one; it is never evidence that a fixer
-// FAILED, so it must not turn a "no model is selectable" refusal into the
+// FAILED, so a pinned coder runs again, wider, instead of taking the
 // exhausted-fixers park - which would put a cause on the card that nothing
 // observed.
 func TestCappedRoundDoesNotClaimTheFixersAreExhausted(t *testing.T) {
 	client := &planLLM{responses: []llm.Response{stopResp("Applied the fix.", 0.01)}}
 	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{committed: true}, client, reviewerRegistry())
 	o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", ModelCoder: "pinned/model"}, 0)
-	// Set directly rather than through markFixFailed, which would climb the BAR
-	// counter the guard is legitimately keyed on. A pin is returned by
-	// resolveFixModel even when excluded, so this is the one live shape in which
-	// the guard sees a pick that already failed.
-	o.fixFailed = map[string]bool{"pinned/model": true}
-	o.lastFixModel = "pinned/model"
 	o.markFixCapped()
 
 	committed, _, err := o.runFix(context.Background(), fixRequest{Findings: "- a.go: something", Round: 2})
 	require.NoError(t, err, "a cap is not evidence that any fixer was too weak")
 	assert.True(t, committed, "the widened round runs the same model again instead of parking")
+	assert.Equal(t, []string{"pinned/model"}, client.models)
 }
 
-// NoEscalate opts a call site out of the WHOLE correction, not just the bar.
-// The post-approval cleanup pass runs on a card review has already approved, so
-// it must take the plain pick - the failed-vendor preference is part of the
-// escalation the request declined, and applying it there would quietly steer
-// the pass away from a vendor it has no reason to avoid.
-func TestCleanupPassTakesThePlainPick(t *testing.T) {
-	reg := registry.NewRegistryFromParts(
-		llm.Catalog{
-			{ID: "acme/failed", ContextLength: 200000, PromptPricePerTok: 4e-7, CompletionPricePerTok: 6e-7, SupportedParameters: []string{"tools"}},
-			{ID: "acme/cheap", ContextLength: 200000, PromptPricePerTok: 4e-7, CompletionPricePerTok: 6e-7, SupportedParameters: []string{"tools"}},
-			{ID: "bravo/dear", ContextLength: 200000, PromptPricePerTok: 4e-6, CompletionPricePerTok: 6e-6, SupportedParameters: []string{"tools"}},
-		},
-		registry.Priors{Models: map[string]registry.PriorEntry{
-			"acme/failed": coderPrior(0.90),
-			"acme/cheap":  coderPrior(0.80),
-			"bravo/dear":  coderPrior(0.80),
-		}},
-		nil, nil, "")
-	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reg)
+// TestCleanupPassRunsTheCurrentFixPosition: the post-approval cleanup pass is
+// a card fix seat, so it runs the entry at the card's fix position - and it
+// never moves the position, not even when it produces no change.
+func TestCleanupPassRunsTheCurrentFixPosition(t *testing.T) {
+	ops := &fakeOps{}
+	client := &planLLM{responses: []llm.Response{stopResp("coder: nothing to change", 0.01)}}
+	d := reviewTestDeps(t, ops, &fakeGit{committed: false}, client, fixRowRegistry("coder/a", "coder/b", "coder/c"))
 	o := newReviewRun(d, cmclient.TaskContext{Title: "Parent"}, 0)
-	o.lastFixModel = "acme/failed"
-	o.markFixFailed("produced no change")
 
-	ordinary, err := o.resolveFixModel(context.Background(), fixRequest{Round: 2})
-	require.NoError(t, err)
-	assert.Equal(t, "bravo/dear", ordinary.Pick.Model,
-		"an escalating round prefers a vendor that has not failed this card")
+	// A failed round on coder/a moved the position to entry 1.
+	o.lastFixIdx = 0
+	o.markFixFailed(context.Background(), "produced no change")
+	require.Equal(t, 1, o.fixPos)
 
-	cleanup, err := o.resolveFixModel(context.Background(), fixRequest{Round: 3, NoEscalate: true})
-	require.NoError(t, err)
-	assert.Equal(t, "acme/cheap", cleanup.Pick.Model,
-		"the cleanup pass declined the escalation, so it declines its vendor preference too")
+	saved := ops.bodyFor("CARD-1")
+	before := len(ops.bodiesFor("CARD-1"))
+
+	fixes := []fix{{File: "a.go", Issue: "bug", Suggestion: "patch", Severity: "minor"}}
+	require.NoError(t, o.cleanupPass(context.Background(), verifyPlan{},
+		fixRequest{Findings: "a.go: bug", Round: 3, NoEscalate: true}, "a.go: bug", fixes))
+
+	require.Len(t, client.models, 1, "the cleanup pass ran once; models=%v", client.models)
+	assert.Equal(t, "coder/b", client.models[0], "the cleanup pass runs the current fix position")
+	assert.Equal(t, 1, o.fixPos, "the cleanup pass never moves the position")
+	assert.Empty(t, savedFixMoves(saved, ops.bodiesFor("CARD-1")[before:]), "nor saves one")
+	assert.Equal(t, 1, o.fixBarSteps, "nor charges a failed round")
 }
 
-// runFixModel returns ("", err) on a cap. Assigning that unconditionally wipes
-// lastFixModel, so the NEXT round's markFixFailed records nothing, fixFailed
-// stays empty, the exclusion never fires and the "no other fix model" park can
-// never trip. And a capped round's partial edits are the only evidence it
-// produced - leaving them uncommitted makes the caller's retry unsound.
-func TestCappedFixRoundKeepsTheModelAndCommitsItsWork(t *testing.T) {
+// TestFixPositionMovesOnlyOnAFailedRound drives one card fix round and its
+// charge on a run built from a parent body that may carry a saved position: a
+// failed round moves the fix position one past the coder-row entry that ran,
+// clamped to the last entry, and saves it on the parent's marker in one write
+// that keeps the other keys; a pin, the channel default, a one-entry row, the
+// last entry already and a budget-only cap move and write nothing.
+func TestFixPositionMovesOnlyOnAFailedRound(t *testing.T) {
+	tests := []struct {
+		name      string
+		row       []string
+		stored    string // the parent marker's fix value; "" for none
+		pin       string
+		excluded  map[string]bool
+		capped    bool
+		wantRan   string
+		wantPos   int
+		wantNext  string
+		wantSaved string // the fix value the charge writes; "" for no write
+	}{
+		{name: "a failed round moves one past the entry that ran", row: []string{"coder/a", "coder/b", "coder/c"}, wantRan: "coder/a", wantPos: 1, wantNext: "coder/b", wantSaved: "1"},
+		{name: "a saved position runs its entry and moves on", row: []string{"coder/a", "coder/b", "coder/c"}, stored: "1", wantRan: "coder/b", wantPos: 2, wantNext: "coder/c", wantSaved: "2"},
+		{name: "a failed round on the last entry stays there", row: []string{"coder/a", "coder/b"}, stored: "1", wantRan: "coder/b", wantPos: 1, wantNext: "coder/b"},
+		{name: "a position past a shortened row runs the last entry and is saved clamped", row: []string{"coder/a", "coder/b"}, stored: "5", wantRan: "coder/b", wantPos: 1, wantNext: "coder/b", wantSaved: "1"},
+		{name: "a garbage position reads as the first entry", row: []string{"coder/a", "coder/b", "coder/c"}, stored: "x", wantRan: "coder/a", wantPos: 1, wantNext: "coder/b", wantSaved: "1"},
+		{name: "a one-entry row never moves", row: []string{"coder/a"}, wantRan: "coder/a", wantNext: "coder/a"},
+		{name: "a pinned coder never moves", row: []string{"coder/a", "coder/b"}, pin: "pinned/model", wantRan: "pinned/model", wantNext: "pinned/model"},
+		{
+			name: "the channel default never moves", row: []string{"coder/a", "coder/b"},
+			excluded: map[string]bool{"coder/a": true, "coder/b": true}, wantRan: "default/model", wantNext: "default/model",
+		},
+		{name: "a budget-only cap never moves", row: []string{"coder/a", "coder/b"}, capped: true, wantRan: "coder/a", wantNext: "coder/a"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			kv := metaKV{"bar": "complex", "budget": "1", "seed": "complex"}
+			if tt.stored != "" {
+				kv[fixPosKey] = tt.stored
+			}
+
+			ops := &fakeOps{}
+			client := &planLLM{responses: []llm.Response{stopResp("coder: fixed", 0.01)}}
+			d := reviewTestDeps(t, ops, &fakeGit{committed: true}, client, fixRowRegistry(tt.row...))
+			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", Description: writeMeta("body", kv), ModelCoder: tt.pin}, 0)
+
+			if tt.excluded != nil {
+				o.excluded = tt.excluded
+			}
+
+			_, _, err := o.runFix(context.Background(), fixRequest{Findings: "- a.go: something", Round: 1})
+			require.NoError(t, err)
+			require.Equal(t, []string{tt.wantRan}, client.models)
+
+			before := countCalls(ops.recorded(), "UpdateCardBody:CARD-1")
+
+			if tt.capped {
+				o.markFixCapped()
+			} else {
+				o.markFixFailed(context.Background(), "left the verify red")
+			}
+
+			assert.Equal(t, tt.wantPos, o.fixPos)
+
+			writes := countCalls(ops.recorded(), "UpdateCardBody:CARD-1") - before
+			if tt.wantSaved == "" {
+				assert.Zero(t, writes, "nothing is saved")
+			} else {
+				require.Equal(t, 1, writes, "the move is saved in one write")
+
+				got, _ := readMeta(ops.bodyFor("CARD-1"))
+				kv[fixPosKey] = tt.wantSaved
+				assert.Equal(t, kv, got, "the write sets fix and keeps every other key")
+				assert.Equal(t, "body", stripMeta(ops.bodyFor("CARD-1")))
+			}
+
+			next, err := o.resolveFixModel(context.Background(), fixRequest{Round: 2}, 0)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantNext, next.Model)
+		})
+	}
+}
+
+// TestAFailedFixRoundSavesTheFixPositionOnTheParent: a review fix round that
+// lands nothing moves the card's fix position, and the move is saved on the
+// parent's marker in a write that changes nothing else. Every section the run
+// records after it keeps the saved position.
+func TestAFailedFixRoundSavesTheFixPositionOnTheParent(t *testing.T) {
+	ops := &fakeOps{}
+	client := &planLLM{responses: slices.Concat(panelRejects("bug"),
+		[]llm.Response{stopResp("coder: tried", 0.05)}, panelApproves())}
+	d := reviewTestDeps(t, ops, &fakeGit{committed: false}, client, fixRowRegistry("coder/a", "coder/b", "coder/c"))
+	initial := writeMeta("body\n\n## Plan\n\nthe plan", metaKV{"bar": "complex", "budget": "1", "seed": "complex"})
+	o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", Description: initial, State: "in_progress"}, 0)
+
+	require.NoError(t, runReview(context.Background(), o))
+	require.GreaterOrEqual(t, len(client.models), 5, "models=%v", client.models)
+	require.Equal(t, "coder/a", client.models[4])
+
+	bodies := ops.bodiesFor("CARD-1")
+	assert.Equal(t, []string{"1"}, savedFixMoves(initial, bodies), "one failed round saves one move")
+
+	at := slices.IndexFunc(bodies, func(b string) bool {
+		kv, _ := readMeta(b)
+
+		return kv[fixPosKey] != ""
+	})
+	require.GreaterOrEqual(t, at, 0)
+
+	prev := initial
+	if at > 0 {
+		prev = bodies[at-1]
+	}
+
+	assert.Equal(t, stripMeta(prev), stripMeta(bodies[at]), "the save changes only the marker")
+
+	require.Greater(t, len(bodies), at+1, "the run records a section after the save")
+
+	final := bodies[len(bodies)-1]
+	assert.NotEqual(t, stripMeta(bodies[at]), stripMeta(final))
+
+	kv, _ := readMeta(final)
+	assert.Equal(t, metaKV{"bar": "complex", "budget": "1", "seed": "complex", fixPosKey: "1"}, kv)
+	assert.Equal(t, extractSection(initial, "Plan"), extractSection(final, "Plan"), "the other sections are kept")
+}
+
+// TestAResumedReviewRunsTheSavedFixPosition: a run resumed at review from the
+// parent body a failed fix round saved starts at that position - its first fix
+// round runs entry 1 - and loading it writes nothing. A rerun reads the
+// position and does not move it again.
+func TestAResumedReviewRunsTheSavedFixPosition(t *testing.T) {
+	row := []string{"coder/a", "coder/b", "coder/c"}
+
+	// The first run's fix lands nothing; its next round parks on CM's
+	// review_attempts ceiling.
+	capped := fmt.Errorf("increment review attempts: %w", cmclient.ErrReviewAttemptsCapped)
+	ops := &fakeOps{incrementErr: capped, incrementErrAfter: 1}
+	client := &planLLM{responses: slices.Concat(panelRejects("bug"),
+		[]llm.Response{stopResp("coder: tried", 0.05)}, panelRejects("still bug"))}
+	d := reviewTestDeps(t, ops, &fakeGit{committed: false}, client, fixRowRegistry(row...))
+	initial := writeMeta("body", metaKV{"bar": "moderate", "budget": "0", "seed": "moderate"})
+	o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", Description: initial, State: "in_progress"}, 0)
+
+	var parked *ReviewParkedError
+
+	require.ErrorAs(t, runReview(context.Background(), o), &parked)
+	require.Equal(t, "coder/a", client.models[4])
+
+	stored := ops.bodyFor("CARD-1")
+	require.Equal(t, []string{"1"}, savedFixMoves(initial, ops.bodiesFor("CARD-1")))
+
+	ops2 := &fakeOps{}
+	client2 := &planLLM{responses: slices.Concat(panelRejects("bug"),
+		[]llm.Response{stopResp("coder: fixed", 0.05)}, panelApproves())}
+	d2 := reviewTestDeps(t, ops2, &fakeGit{committed: true}, client2, fixRowRegistry(row...))
+	o2 := newReviewRun(d2, cmclient.TaskContext{Title: "Parent", Description: stored, State: "in_progress", Phase: "review"}, 0)
+
+	assert.Equal(t, 1, o2.fixPos, "the run loads the saved position")
+	assert.Zero(t, countCalls(ops2.recorded(), "UpdateCardBody:CARD-1"), "loading the position writes nothing")
+
+	require.NoError(t, runReview(context.Background(), o2))
+	require.GreaterOrEqual(t, len(client2.models), 5, "models=%v", client2.models)
+	assert.Equal(t, "coder/b", client2.models[4], "the first fix round runs the saved entry")
+	assert.Empty(t, savedFixMoves(stored, ops2.bodiesFor("CARD-1")), "a fix that landed moves nothing")
+
+	kv, _ := readMeta(ops2.bodyFor("CARD-1"))
+	assert.Equal(t, "1", kv[fixPosKey], "every write of the rerun keeps the saved position")
+}
+
+// TestAReplanClearsTheFixPosition: a re-plan starts the card's fix rounds at
+// the first coder-row entry again, in the run and on the parent's marker.
+func TestAReplanClearsTheFixPosition(t *testing.T) {
+	ops := &fakeOps{}
+	d := reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, fixRowRegistry("coder/a", "coder/b", "coder/c"))
+	stored := writeMeta("parent body", metaKV{"bar": "complex", "budget": "1", "seed": "complex", fixPosKey: "2"})
+	o := newRun(t.Context(), d, cmclient.TaskContext{Title: "Parent", Description: stored, Phase: "plan"})
+	require.Equal(t, 2, o.fixPos, "the run loads the saved position")
+
+	require.NoError(t, o.createSubtasks(context.Background(), plan{
+		CardTier: "moderate",
+		Subtasks: []planSubtask{{Title: "A", Description: "do a", Tier: "moderate"}},
+	}))
+
+	assert.Zero(t, o.fixPos)
+
+	kv, _ := readMeta(ops.bodyFor("CARD-1"))
+	assert.NotContains(t, kv, fixPosKey, "the re-planned parent marker carries no fix position")
+
+	pick, err := o.resolveFixModel(context.Background(), fixRequest{Round: 1}, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "coder/a", pick.Model, "the next fix round runs the first entry")
+
+	resumed := newRun(t.Context(), d, cmclient.TaskContext{Title: "Parent", Description: ops.bodyFor("CARD-1"), Phase: "review"})
+	assert.Zero(t, resumed.fixPos, "a later run reads the cleared position")
+}
+
+// TestHITLFixRoundsNeverMoveTheFixPosition: in HITL mode the human decides, so
+// a fix round followed by a red verify is not charged as a failed round, and
+// the next fix runs the same coder-row entry.
+func TestHITLFixRoundsNeverMoveTheFixPosition(t *testing.T) {
+	ops := &fakeOps{}
+	git := &fakeGit{committed: true, lastCommitTarget: "abc123"}
+	client := &planLLM{responses: []llm.Response{
+		// Round 1: specialists + synthesis reject, the human adjusts, the fix runs.
+		stopResp("Correctness: bug", 0.01),
+		stopResp("Design: ok", 0.01),
+		stopResp("Security: ok", 0.01),
+		stopResp(`{"approved":false,"summary":"fix it","fixes":[{"file":"delta.go","issue":"nil deref","suggestion":"guard the pointer"}]}`, 0.02),
+		stopResp(`{"verdict":"adjust","feedback":"please address these"}`, 0.001),
+		stopResp("coder: fixed round 1", 0.05),
+		// Round 2: the verify gate is red, the human adjusts, the fix runs.
+		stopResp(`{"verdict":"adjust","feedback":"fix the build"}`, 0.001),
+		stopResp("coder: fixed the verify failure", 0.05),
+		// Round 3: the human approves.
+		stopResp("Correctness: fine", 0.01),
+		stopResp("Design: ok", 0.01),
+		stopResp("Security: ok", 0.01),
+		stopResp(`{"approved":true,"summary":"clean","fixes":[]}`, 0.02),
+		stopResp(`{"verdict":"approve","feedback":""}`, 0.001),
+	}}
+	d := reviewTestDeps(t, ops, git, client, verifyRedFixRegistry())
+	d.Cfg.Interactive = true
+	d.Human = &fakeInbox{msgs: []harness.UserMessage{
+		{Content: "please look again"}, {Content: "fix the build"}, {Content: "approved, ship it"},
+	}}
+
+	o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", Description: "body", State: "in_progress"}, 0)
+	o.verify = &verifyPlan{Argv: []string{"verify"}, Display: "verify", Source: verifySourceDetected, Timeout: time.Minute}
+
+	gateRuns := 0
+	o.runVerify = func(context.Context, string, []string, time.Duration, []string) verifyexec.Outcome {
+		gateRuns++
+		if gateRuns == 2 {
+			return verifyexec.Outcome{ExitCode: 1, Output: "still failing"}
+		}
+
+		return verifyexec.Outcome{ExitCode: 0}
+	}
+
+	require.NoError(t, runReview(context.Background(), o))
+
+	var fixers []string
+
+	for _, m := range client.models {
+		if strings.HasPrefix(m, "coder/") {
+			fixers = append(fixers, m)
+		}
+	}
+
+	assert.Equal(t, []string{"coder/alpha", "coder/alpha"}, fixers, "both HITL fix rounds run the first entry")
+	assert.Zero(t, o.fixPos)
+	assert.Empty(t, savedFixMoves("body", ops.bodiesFor("CARD-1")), "nothing is saved on the parent")
+	assert.Zero(t, o.fixBarSteps, "no HITL round is charged as a failed fix")
+}
+
+// A capped round's partial edits are the only evidence it produced - leaving
+// them uncommitted makes the caller's retry unsound.
+func TestCappedFixRoundCommitsItsWork(t *testing.T) {
 	ops := &fakeOps{}
 	git := &fakeGit{committed: true}
 	// Burn the whole (small) budget so the harness returns max_turns. A base of
@@ -5425,7 +5788,6 @@ func TestCappedFixRoundKeepsTheModelAndCommitsItsWork(t *testing.T) {
 
 	o := newReviewRun(d, cmclient.TaskContext{Title: "Card"}, 0)
 	o.cardSizing = sizing{Bar: registry.TierModerate, Budget: 0}
-	o.lastFixModel = "vendor/prior"
 
 	committed, _, err := o.runFix(context.Background(), fixRequest{Findings: "- a.go: something", Round: 1})
 
@@ -5435,8 +5797,6 @@ func TestCappedFixRoundKeepsTheModelAndCommitsItsWork(t *testing.T) {
 	assert.True(t, committed, "a capped fix's partial edits are the only evidence it produced")
 	assert.Contains(t, git.pushBranches, "cm/card-1",
 		"an uncommitted, unpushed capped fix makes the caller's retry unsound")
-	assert.NotEqual(t, "vendor/prior", o.lastFixModel, "lastFixModel must never be wiped or left stale")
-	assert.NotEmpty(t, o.lastFixModel)
 }
 
 // --- read-only roots on the review panel ----------------------------------
@@ -5741,11 +6101,11 @@ func TestCappedReviewFixRoundRetriesWiderInsteadOfParking(t *testing.T) {
 // the budget axis exactly like the capped-arm sibling above - and when the
 // round behind it also leaves the verify red, that red charges the bar axis
 // too, through the same fixCappedPending deferral the hard cap uses: the
-// next fix both climbs the bar and runs wider, with the capped fixer
-// excluded. A grace landing whose next gate comes back green stays
-// widen-only: the round was making progress and proved it, so no bar step
-// and no exclusion. The registry needs a second coder vendor because the
-// escalated red-gate row excludes the capped fixer (see escalationRegistry).
+// next fix both climbs the bar and runs wider, on the next coder-row entry. A
+// grace landing whose next gate comes back green stays widen-only: the round
+// was making progress and proved it, so no bar step and no move. The registry
+// needs a two-entry coder row because the red-gate row moves the fix position
+// past the capped fixer (see escalationRegistry).
 //
 // Response script, red-gate row: round 1's panel and synthesis (four one-turn
 // calls) reject; the round-1 fix coder then burns its whole 5-turn budget and
@@ -5814,10 +6174,10 @@ func TestGraceLandedFixRoundChargesBudgetAndRedVerifyEscalatesBar(t *testing.T) 
 
 			if tt.redGateOn != 0 {
 				assert.Equal(t, 1, o.fixBarSteps, "the red verify behind the grace landing is quality evidence on top of the volume evidence")
-				require.Len(t, o.fixFailed, 1, "the capped fixer is excluded once its verify came back red; fixFailed=%v", o.fixFailed)
-				require.GreaterOrEqual(t, len(client.models), 5, "models=%v", client.models)
-				assert.True(t, o.fixFailed[client.models[4]],
-					"the excluded fixer is the one that ran the grace-landed round; models=%v", client.models)
+				require.GreaterOrEqual(t, len(client.models), 6, "models=%v", client.models)
+				assert.Equal(t, []string{"alpha/coder", "beta/coder"}, []string{client.models[4], client.models[len(client.models)-5]},
+					"the round after the red verify runs past the fixer of the grace-landed round; models=%v", client.models)
+				assert.Equal(t, 1, o.fixPos, "the red verify moved the fix position")
 
 				next := o.fixSizing(fixRequest{Round: 3})
 				assert.Equal(t, registry.TierComplex, next.Bar, "one bar step above the moderate card bar")
@@ -5825,7 +6185,7 @@ func TestGraceLandedFixRoundChargesBudgetAndRedVerifyEscalatesBar(t *testing.T) 
 				assert.Equal(t, 3, gateRuns, "every scripted round's gate ran")
 			} else {
 				assert.Zero(t, o.fixBarSteps, "the gate came back green, so the cap stays widen-only")
-				assert.Empty(t, o.fixFailed, "a green gate excludes nobody; fixFailed=%v", o.fixFailed)
+				assert.Zero(t, o.fixPos, "a budget-only cap never moves the fix position")
 				next := o.fixSizing(fixRequest{Round: 2})
 				assert.Equal(t, registry.TierModerate, next.Bar, "no bar step, so the bar is unchanged")
 				assert.Equal(t, 1, next.Budget, "the cap step alone, on top of the base window")
@@ -5846,24 +6206,12 @@ func TestGraceLandedFixRoundChargesBudgetAndRedVerifyEscalatesBar(t *testing.T) 
 // any other quality failure, not the budget axis a no-op cap would have
 // claimed.
 //
-// A real bar charge escalates the next fix pick away from the failed
-// vendor (see resolveFixModel), so this test needs a second coder-capable
-// model behind a different vendor prefix - reviewerRegistry's only
-// coder-eligible model is the capable default, which would leave round 2
-// with nothing to escalate to and park for an unrelated reason.
+// A real bar charge moves the card's fix position, so this test needs a
+// two-entry coder row - reviewerRegistry has no coder row, so its fixer is the
+// channel default, and round 2 would resolve the fixer that failed and park
+// for an unrelated reason.
 func criticalCoderEscalationRegistry() *registry.Registry {
-	alpha, beta, gamma, delta := 0.90, 0.88, 0.86, 0.84
-	coderAlpha := 0.92
-	priors := registry.Priors{
-		Models: map[string]registry.PriorEntry{
-			"rev/alpha": {Reviewer: &alpha, Coder: &coderAlpha},
-			"rev/beta":  {Reviewer: &beta},
-			"rev/gamma": {Reviewer: &gamma},
-			"rev/delta": {Reviewer: &delta},
-		},
-	}
-
-	return registry.NewRegistryFromParts(reviewerCatalog(), priors, nil, nil, "default/model")
+	return reviewerRegistry().WithRow(registry.RoleCoder, modelRow("rev/alpha", "default/model"))
 }
 
 func TestGraceLandedFixRoundAtTopRungDoesNotChargeBudgetAgain(t *testing.T) {
@@ -5984,7 +6332,7 @@ var cappedFixRows = []struct {
 	{name: "an uncommitted capped fix stops on the cap", committed: false},
 }
 
-// The authoritative pass's strong fix: a committed capped fix goes to the
+// The authoritative pass's fix: a committed capped fix goes to the
 // strong re-review, which approves or parks on its own verdict.
 func TestAuthoritativeCappedFixIsReReviewedWhenItCommitted(t *testing.T) {
 	for _, tt := range cappedFixRows {
@@ -6140,7 +6488,7 @@ func TestFixRoundReportsTheCorrectionItActuallyMade(t *testing.T) {
 		{
 			name: "escalated then capped",
 			mark: func(o *run) {
-				o.markFixFailed("produced no change")
+				o.markFixFailed(context.Background(), "produced no change")
 				o.markFixCapped()
 			},
 			wantCapReason:  "hit its turn cap",
@@ -6153,7 +6501,6 @@ func TestFixRoundReportsTheCorrectionItActuallyMade(t *testing.T) {
 			o := newReviewRun(reviewTestDeps(t, &fakeOps{}, &fakeGit{committed: true},
 				&planLLM{}, reviewerRegistry()),
 				cmclient.TaskContext{Title: "Card"}, 0)
-			o.lastFixModel = "vendor/weak"
 
 			tt.mark(o)
 
@@ -6190,8 +6537,8 @@ func TestFixRoundReportsTheCorrectionItActuallyMade(t *testing.T) {
 //     same tree and carries no new information - charging that too would jump
 //     the bar two rungs on the evidence of one round.
 //
-// Every exclusion shrinks the pool toward the exhausted-fixers park, which the
-// third row reaches for real.
+// The third row pins the coder, so its one charge reaches the exhausted-fixers
+// park for real.
 func TestOneFixRoundOutcomeIsChargedOnce(t *testing.T) {
 	panelRejects := func() []llm.Response {
 		return []llm.Response{
@@ -6220,13 +6567,15 @@ func TestOneFixRoundOutcomeIsChargedOnce(t *testing.T) {
 		script    []llm.Response
 		redGate   int
 		wantGates int
-		// committed is what every fixup in the row lands. wantParked marks the
-		// row that ends on the exhausted-fixers park instead of an approval.
-		committed   bool
-		wantParked  bool
-		wantBar     int
-		wantBudget  int
-		wantFailers int
+		// committed is what every fixup in the row lands. pin pins the coder;
+		// wantParked marks the row that ends on the exhausted-fixers park
+		// instead of an approval.
+		committed  bool
+		pin        string
+		wantParked bool
+		wantBar    int
+		wantBudget int
+		wantPos    int
 	}{
 		{
 			name: "the cap is the first fix round",
@@ -6235,12 +6584,12 @@ func TestOneFixRoundOutcomeIsChargedOnce(t *testing.T) {
 			// tree left behind is quality evidence on top of volume evidence.
 			script: slices.Concat(panelRejects(), burnResps(5),
 				[]llm.Response{fixCompletes}, panelApproves()),
-			redGate:     2,
-			wantGates:   3,
-			committed:   true,
-			wantBar:     1,
-			wantBudget:  1,
-			wantFailers: 1,
+			redGate:    2,
+			wantGates:  3,
+			committed:  true,
+			wantBar:    1,
+			wantBudget: 1,
+			wantPos:    1,
 		},
 		{
 			name: "a completed fix round precedes the cap",
@@ -6250,25 +6599,25 @@ func TestOneFixRoundOutcomeIsChargedOnce(t *testing.T) {
 			script: slices.Concat(panelRejects(), []llm.Response{fixCompletes},
 				panelRejects(), burnResps(5),
 				[]llm.Response{fixCompletes}, panelApproves()),
-			redGate:     3,
-			wantGates:   4,
-			committed:   true,
-			wantBar:     1,
-			wantBudget:  1,
-			wantFailers: 1,
+			redGate:    3,
+			wantGates:  4,
+			committed:  true,
+			wantBar:    1,
+			wantBudget: 1,
+			wantPos:    1,
 		},
 		{
 			name: "the round before the red verify committed nothing",
 			// pass/reject/no-op fix, red. The no-op is charged on the spot, so
-			// the red verify behind it adds nothing; round 2's escalated pick
-			// then finds the pool empty and parks, which is where the run ends.
-			script:      slices.Concat(panelRejects(), []llm.Response{fixCompletes}),
-			redGate:     2,
-			wantGates:   2,
-			committed:   false,
-			wantParked:  true,
-			wantBar:     1,
-			wantFailers: 1,
+			// the red verify behind it adds nothing; round 2's pinned coder
+			// already failed, so it parks, which is where the run ends.
+			script:     slices.Concat(panelRejects(), []llm.Response{fixCompletes}),
+			redGate:    2,
+			wantGates:  2,
+			committed:  false,
+			pin:        "alpha/coder",
+			wantParked: true,
+			wantBar:    1,
 		},
 	}
 
@@ -6277,19 +6626,10 @@ func TestOneFixRoundOutcomeIsChargedOnce(t *testing.T) {
 			ops := &fakeOps{}
 			git := &fakeGit{committed: tt.committed, lastCommitTarget: "abc123"}
 
-			// Row-keyed registry: rows that keep fixing need a second coder
-			// vendor (escalationRegistry) once the first fixer is excluded,
-			// while the park row needs reviewerRegistry's single coder pick
-			// so the exhausted-fixers park can actually trip.
-			reg := reviewerRegistry()
-			if !tt.wantParked {
-				reg = escalationRegistry()
-			}
-
-			d := reviewTestDeps(t, ops, git, &planLLM{responses: tt.script}, reg)
+			d := reviewTestDeps(t, ops, git, &planLLM{responses: tt.script}, escalationRegistry())
 			d.Cfg.MaxTurns = 5
 
-			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", Description: "body", State: "in_progress"}, 0)
+			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", Description: "body", State: "in_progress", ModelCoder: tt.pin}, 0)
 			o.verify = &verifyPlan{Argv: []string{"verify"}, Display: "verify", Source: verifySourceDetected, Timeout: time.Minute}
 
 			gateRuns := 0
@@ -6308,12 +6648,12 @@ func TestOneFixRoundOutcomeIsChargedOnce(t *testing.T) {
 			// otherwise mask the count this test exists for.
 			assert.Equal(t, tt.wantBar, o.fixBarSteps, "one round, one charge on the bar axis")
 			assert.Equal(t, tt.wantBudget, o.fixBudgetSteps, "one round, one charge on the budget axis")
-			assert.Len(t, o.fixFailed, tt.wantFailers,
-				"only a round judged too weak excludes its fixer; fixFailed=%v", o.fixFailed)
+			assert.Equal(t, tt.wantPos, o.fixPos, "one charge moves an unpinned fixer once")
 
 			if tt.wantParked {
 				var parked *ReviewParkedError
 				require.ErrorAs(t, err, &parked, "the row ends on the exhausted-fixers park")
+				assert.Equal(t, reviewParkedFixExhausted, parked.Reason)
 			} else {
 				require.NoError(t, err, "the fixer must still be selectable for the round that follows")
 			}
@@ -6395,11 +6735,10 @@ func TestReviewRegressingFixIsDiscarded(t *testing.T) {
 	assert.GreaterOrEqual(t, indexOfPrefix(calls[reset:], "CommitFixup:"), 0,
 		"the fix that follows the discard commits onto the restored tree; git=%v", calls)
 
-	require.Len(t, o.fixFailed, 1, "exactly the fixer that regressed the gate is excluded; fixFailed=%v", o.fixFailed)
 	require.GreaterOrEqual(t, len(client.models), 6, "models=%v", client.models)
-	assert.True(t, o.fixFailed[client.models[4]],
-		"the excluded fixer is the one that ran the discarded round; models=%v", client.models)
-	assert.NotEqual(t, client.models[4], client.models[5], "the round after the discard runs on a different fixer")
+	assert.Equal(t, []string{"coder/alpha", "coder/beta"}, client.models[4:6],
+		"the round after the discard runs past the fixer that regressed the gate; models=%v", client.models)
+	assert.Equal(t, 1, o.fixPos, "the regression moved the fix position once")
 	assert.Equal(t, 1, o.fixBarSteps, "a regression is quality evidence: one rung on the bar axis")
 	assert.Zero(t, o.fixBudgetSteps, "nothing here says the round ran out of turns")
 
@@ -6412,19 +6751,22 @@ func TestReviewRegressingFixIsDiscarded(t *testing.T) {
 		"a verify tail describing a tree the branch no longer holds must not reach the coder")
 }
 
-// The whole point of the discard, end to end: when the fixers run out, the card
+// The whole point of the discard, end to end: when the loop stops, the card
 // parks on the MERGEABLE tree with the mandate on it, instead of on a red
 // commit with a green one a revision behind and nothing saying so. Two fix
 // rounds in a row regress the gate; both are discarded, the branch is back on
-// the same green commit each time, and the exhausted-fixers park quotes the
-// findings neither round landed.
+// the same green commit each time, and the board's review-attempts ceiling
+// parks the card with the findings neither round landed.
 //
 // It also pins the half of the comparison a discard has to restore: a
 // discarding round records itself as GREEN, because the branch it hands
 // forward is the tree the previous gate proved. Reading the red gate result
 // there instead would let the SECOND regression through unchallenged.
 func TestRepeatedRegressionsParkOnTheGreenTree(t *testing.T) {
-	ops := &fakeOps{}
+	ops := &fakeOps{
+		incrementErr:      fmt.Errorf("review attempts capped at 2: %w", cmclient.ErrReviewAttemptsCapped),
+		incrementErrAfter: 2,
+	}
 	git := &fakeGit{
 		committed:        true,
 		lastCommitTarget: "abc123",
@@ -6455,35 +6797,31 @@ func TestRepeatedRegressionsParkOnTheGreenTree(t *testing.T) {
 	var parked *ReviewParkedError
 
 	require.ErrorAs(t, runReview(context.Background(), o), &parked,
-		"both fixers regressed the gate, so the pool is exhausted and the card parks")
+		"the board's ceiling stops the loop after the second regression")
+	assert.Equal(t, reviewParkedServerCap, parked.Reason)
 
 	assert.Equal(t, []string{"green-head", "green-head"}, git.hardResetRefs,
 		"every regression goes back to the same green commit; git=%v", git.recorded())
 	assert.Equal(t, []string{"red-fixup-1", "red-fixup-2"}, git.leaseTips,
 		"each discard leases against the fixup it is dropping; git=%v", git.recorded())
-	assert.Len(t, o.fixFailed, 2, "both fixers regressed the gate; fixFailed=%v", o.fixFailed)
+	assert.Equal(t, []string{"coder/alpha", "coder/beta"}, client.models[4:],
+		"one fix round per entry, and no fix after the ceiling; models=%v", client.models)
+	assert.Equal(t, 2, o.fixBarSteps, "both regressions were charged")
 
-	parkNote := ""
-
-	for _, m := range ops.logs {
-		if strings.Contains(m, "no other fix model is available") {
-			parkNote = m
-		}
-	}
-
-	require.NotEmpty(t, parkNote, "the run parks on the exhausted fix pool; logs=%v", ops.logs)
-	assert.Contains(t, parkNote, "regressed the verify", "the park names what the fix rounds actually did")
-	assert.Contains(t, parkNote, "nil deref",
-		"the park hands the operator the mandate neither round landed, not a verify tail for a discarded tree")
+	assert.Contains(t, o.lastFindings, "nil deref",
+		"the park hands the operator the mandate neither round landed")
+	assert.NotContains(t, o.lastFindings, verifyFailedPrefix,
+		"not a verify tail for a discarded tree")
 }
 
-// The authoritative pass is the loop's PRIMARY park gate, and its gated strong
-// fix runs between two gates of its own - so a strong fix that takes the pass
-// from green to red parks the operator on the regression with the mergeable
-// commit one revision behind, the exact failure the cheap loop's arm exists to
-// prevent, on the likelier route. The strong fixup is discarded, the park lands
-// on the restored tree, and the park quotes the mandate the discarded fix was
-// sent to address rather than a verify tail for a tree that is gone.
+// The authoritative pass is the loop's PRIMARY park gate, and its gated fix
+// runs between two gates of its own - so an authoritative fix that takes
+// the pass from green to red parks the operator on the regression with the
+// mergeable commit one revision behind, the exact failure the cheap loop's arm
+// exists to prevent, on the likelier route. The authoritative fixup is
+// discarded, the park lands on the restored tree, and the park quotes the
+// mandate the discarded fix was sent to address rather than a verify tail for a
+// tree that is gone.
 //
 // Seeded at the cliff (ReviewAttempts = cap-1) so the first iteration IS the
 // authoritative pass.
@@ -6492,8 +6830,9 @@ func TestAuthoritativeRegressingFixParksOnTheGreenTree(t *testing.T) {
 	git := &fakeGit{
 		committed:        true,
 		lastCommitTarget: "abc123",
-		// The pass's review snapshot, the green commit its strong fix starts
-		// from, and the regressing fixup its re-review finds on the branch.
+		// The pass's review snapshot, the green commit its authoritative fix
+		// starts from, and the regressing fixup its re-review finds on the
+		// branch.
 		headSHAs: []string{"snapshot-1", "green-head", "red-fixup"},
 	}
 	client := &planLLM{responses: slices.Concat(
@@ -6528,9 +6867,7 @@ func TestAuthoritativeRegressingFixParksOnTheGreenTree(t *testing.T) {
 	assert.Equal(t, []string{"red-fixup"}, git.leaseTips,
 		"the lease expects the regressing fixup the pass itself pushed; git=%v", git.recorded())
 
-	require.GreaterOrEqual(t, len(client.models), 5, "models=%v", client.models)
-	assert.True(t, o.fixFailed[client.models[4]],
-		"the strong fixer that regressed the gate is recorded as failed, as in the loop; models=%v", client.models)
+	assert.Equal(t, 1, o.fixBarSteps, "the authoritative fix's regression is charged as a failed round, as in the loop")
 
 	parkNote := ""
 
@@ -6557,7 +6894,8 @@ func TestAuthoritativeParkKeepsTheFixItCannotDiscard(t *testing.T) {
 	tests := []struct {
 		name string
 		// responses is the model script; firstGateRed makes the pass's own
-		// opening gate red, so its strong fix never had a green tree to break.
+		// opening gate red, so its authoritative fix never had a green tree to
+		// break.
 		responses    []llm.Response
 		firstGateRed bool
 		hardResetErr error
@@ -6791,12 +7129,13 @@ func TestReviewRegressingFixUndiscardable(t *testing.T) {
 
 // The full escalation, end to end: round 1's fix coder spends its whole turn
 // window and commits a red tree anyway, so round 2's fix must run on a raised
-// bar (fixBarSteps) AND a widened budget (fixBudgetSteps), with the capped
-// model excluded and its partial work still on the branch. Covered for both
-// cap shapes: the hard MaxTurnsError and the grace-turn landing that returns
-// no error, and at both ends of the budget ladder - a round that opens at the
-// top rung has no wider window to buy, so nothing is charged on the budget
-// axis, but it still defers its verdict rather than parking the run.
+// bar (fixBarSteps) AND a widened budget (fixBudgetSteps), on the next
+// coder-row entry, with the capped round's partial work still on the branch.
+// Covered for both cap shapes: the hard MaxTurnsError and the grace-turn
+// landing that returns no error, and at both ends of the budget ladder - a
+// round that opens at the top rung has no wider window to buy, so nothing is
+// charged on the budget axis, but it still defers its verdict rather than
+// parking the run.
 func TestCappedFixRoundWithRedVerifyEscalatesBarAndBudget(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -6867,10 +7206,11 @@ func TestCappedFixRoundWithRedVerifyEscalatesBarAndBudget(t *testing.T) {
 			assert.Equal(t, 1, o.fixBarSteps, "the red verify behind the cap climbed the bar")
 			assert.Equal(t, min(tt.budgetSteps+1, maxBudgetStep), o.fixBudgetSteps,
 				"the cap widened the budget, clamped at the top rung")
-			require.Len(t, o.fixFailed, 1, "fixFailed=%v", o.fixFailed)
-			require.GreaterOrEqual(t, len(client.models), 5, "models=%v", client.models)
-			assert.True(t, o.fixFailed[client.models[4]],
-				"the capped round's fixer is excluded from later picks; models=%v", client.models)
+			require.GreaterOrEqual(t, len(client.models), 10, "models=%v", client.models)
+			assert.Equal(t, "alpha/coder", client.models[4], "the capped round ran the first entry; models=%v", client.models)
+			assert.Equal(t, 1, o.fixPos, "the red verify behind the cap moved the fix position")
+			assert.Equal(t, "beta/coder", client.models[len(client.models)-5],
+				"round 2's fix runs the next coder-row entry; models=%v", client.models)
 
 			next := o.fixSizing(fixRequest{Round: 3})
 			assert.Equal(t, registry.TierComplex, next.Bar, "one bar step above the moderate card bar")
@@ -6888,14 +7228,14 @@ func TestCappedFixRoundWithRedVerifyEscalatesBarAndBudget(t *testing.T) {
 // flag-consumption block can run, so a fix round capped on the round
 // immediately before the cliff carries fixCappedPending into the pass, which
 // captures and clears it on entry and settles it from the captured value once
-// ITS gate result is known. Red gate: the bar is raised and the capped fixer
-// joins fixFailed BEFORE the strong fix is selected. Green gate: widen-only,
-// no bar step and no exclusion.
+// ITS gate result is known. Red gate: the bar is raised and the fix position
+// moves past the capped fixer BEFORE the authoritative fix is selected. Green
+// gate: widen-only, no bar step and no move.
 //
 // Script shape, red row: round 4's gate is green, so its panel runs and
 // rejects; the round-4 fix coder burns its whole 5-turn window and returns
-// max_turns with a commit, so it caps with fixCappedPending set; round 5 is
-// the cliff (attemptsCap 5), whose authoritative gate is red; the strong fix
+// max_turns with a commit, so it caps with fixCappedPending set; round 5 is the
+// cliff (attemptsCap 5), whose authoritative gate is red; the authoritative fix
 // lands cleanly; the strong re-review's gate is green and its panel approves.
 // Green row: the round-5 authoritative gate passes and its panel approves,
 // ending the run there.
@@ -6967,24 +7307,100 @@ func TestAuthoritativeGateSettlesCappedRoundVerdict(t *testing.T) {
 
 			if tt.authGateRed {
 				assert.Equal(t, 1, o.fixBarSteps, "the red authoritative gate is quality evidence on top of the volume evidence")
-				require.Len(t, o.fixFailed, 1, "the capped fixer joins fixFailed; fixFailed=%v", o.fixFailed)
-				require.GreaterOrEqual(t, len(client.models), 9, "models=%v", client.models)
-				assert.True(t, o.fixFailed[client.models[8]],
-					"the excluded fixer is the one that ran the capped round; models=%v", client.models)
-				assert.NotEqual(t, client.models[8], client.models[9],
-					"the strong fix runs on a different fixer than the capped round; models=%v", client.models)
-				// The bar was raised BEFORE the strong fix was selected, so the
-				// strong fix's sizing already carries the climb on top of the
-				// authoritative floor.
+				require.GreaterOrEqual(t, len(client.models), 10, "models=%v", client.models)
+				assert.Equal(t, []string{"alpha/coder", "beta/coder"}, client.models[8:10],
+					"the authoritative fix runs the entry the red gate moved the position to; models=%v", client.models)
+				assert.Equal(t, 1, o.fixPos)
+				// The bar was raised BEFORE the authoritative fix was selected,
+				// so the authoritative fix's sizing already carries the climb
+				// on top of the authoritative floor.
 				strong := o.fixSizing(fixRequest{Round: 6, Authoritative: true})
 				assert.Equal(t, registry.TierCritical, strong.Bar, "one bar step above the authoritative complex floor")
 				assert.Equal(t, 2, strong.Budget, "the bar reseed plus the cap step, clamped at the top rung")
 				assert.Equal(t, 3, gateRuns, "every scripted round's gate ran")
 			} else {
 				assert.Zero(t, o.fixBarSteps, "the gate came back green, so the cap stays widen-only on the cliff too")
-				assert.Empty(t, o.fixFailed, "a green gate excludes nobody; fixFailed=%v", o.fixFailed)
+				assert.Zero(t, o.fixPos, "a budget-only cap never moves the fix position")
 				assert.Equal(t, 2, gateRuns, "every scripted round's gate ran")
 			}
+		})
+	}
+}
+
+// TestAuthoritativeGateChargesThePreCliffFix: the fix of the round before the
+// cliff committed, and the authoritative gate judges it. A red gate is a failed
+// fix round, charged before the authoritative fix is selected, so that fix runs
+// the next coder-row entry; a green gate charges nothing. Under a coder pin a
+// red gate charges nothing either, so the pin runs its authoritative fix
+// instead of parking.
+func TestAuthoritativeGateChargesThePreCliffFix(t *testing.T) {
+	tests := []struct {
+		name        string
+		authGateRed bool
+		pin         string
+		// authReview is the authoritative round's model calls: none on a red
+		// gate, which goes straight to the fix, else a rejecting panel.
+		authReview []llm.Response
+		wantFixers []string
+		wantPos    int
+		wantSteps  int
+	}{
+		{
+			name: "red authoritative gate", authGateRed: true,
+			wantFixers: []string{"alpha/coder", "beta/coder"}, wantPos: 1, wantSteps: 1,
+		},
+		{
+			name: "green authoritative gate", authReview: panelRejects("still bug"),
+			wantFixers: []string{"alpha/coder", "alpha/coder"},
+		},
+		{
+			name: "red authoritative gate under a coder pin", authGateRed: true, pin: "beta/coder",
+			wantFixers: []string{"beta/coder", "beta/coder"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ops := &fakeOps{}
+			git := &fakeGit{committed: true, lastCommitTarget: "abc123"}
+			client := &planLLM{responses: slices.Concat(
+				panelRejects("bug"), []llm.Response{stopResp("coder: pre-cliff fix", 0.05)},
+				tt.authReview, []llm.Response{stopResp("coder: authoritative fix", 0.05)},
+				panelApproves())}
+
+			d := reviewTestDeps(t, ops, git, client, escalationRegistry())
+
+			// ReviewAttempts 3 puts the first in-process round at 4 and the
+			// second at 5, the cliff.
+			o := newReviewRun(d, cmclient.TaskContext{
+				Title: "Parent", Description: "body", State: "in_progress", ReviewAttempts: 3, ModelCoder: tt.pin,
+			}, 0)
+			o.verify = &verifyPlan{Argv: []string{"verify"}, Display: "verify", Source: verifySourceDetected, Timeout: time.Minute}
+
+			gateRuns := 0
+			o.runVerify = func(context.Context, string, []string, time.Duration, []string) verifyexec.Outcome {
+				gateRuns++
+				// Gate run 2 is the authoritative round's.
+				if gateRuns == 2 && tt.authGateRed {
+					return verifyexec.Outcome{ExitCode: 1, Output: "still failing"}
+				}
+
+				return verifyexec.Outcome{ExitCode: 0}
+			}
+
+			require.NoError(t, runReview(context.Background(), o))
+
+			var fixers []string
+
+			for _, m := range client.models {
+				if strings.HasSuffix(m, "/coder") {
+					fixers = append(fixers, m)
+				}
+			}
+
+			assert.Equal(t, tt.wantFixers, fixers, "models=%v", client.models)
+			assert.Equal(t, tt.wantPos, o.fixPos)
+			assert.Equal(t, tt.wantSteps, o.fixBarSteps)
 		})
 	}
 }
@@ -7878,7 +8294,8 @@ func TestSynthesisEmptyReplyStreakTakesRepairTurn(t *testing.T) {
 
 // TestReviewPanelReportsNoExclusionForAnUnusedDefault pins that the panel's
 // reasoning lookup does not decide replay for the default model: when every
-// seat runs a wide-window model, a narrow default is never reported excluded.
+// seat runs a wide-window reviewer-row entry, a narrow default is never
+// reported excluded.
 func TestReviewPanelReportsNoExclusionForAnUnusedDefault(t *testing.T) {
 	cat := reviewerCatalog()
 	for i := range cat {
@@ -7887,14 +8304,8 @@ func TestReviewPanelReportsNoExclusionForAnUnusedDefault(t *testing.T) {
 		}
 	}
 
-	alpha, beta, gamma, delta := 0.90, 0.88, 0.86, 0.84
-	priors := registry.Priors{Models: map[string]registry.PriorEntry{
-		"rev/alpha": {Reviewer: &alpha},
-		"rev/beta":  {Reviewer: &beta},
-		"rev/gamma": {Reviewer: &gamma},
-		"rev/delta": {Reviewer: &delta},
-	}}
-	reg := registry.NewRegistryFromParts(cat, priors, nil, nil, "default/model")
+	reg := registry.NewRegistryFromParts(cat, registry.Priors{}, nil, nil, "default/model").
+		WithRow(registry.RoleReviewer, modelRow(revRow...))
 
 	client := &planLLM{responses: []llm.Response{
 		stopResp("Correctness: fine", 0.01),

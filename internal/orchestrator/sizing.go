@@ -12,11 +12,13 @@ import (
 	"github.com/mhersson/contextmatrix-agent/internal/registry"
 )
 
-// sizing is a subtask's two independent axes. Bar is how capable the model must
-// be (registry.Tier, a cross-repo wire word), corrected one rung at a time and
-// only on quality evidence. Budget is a step index into turnBudgetLadder - a
-// factor of the operator's base cap, so a persisted step survives a base change
-// - corrected only on turn-cap evidence. Volume never buys a stronger model.
+// sizing is a subtask's two independent axes. Bar is how hard the work is
+// (registry.Tier, a cross-repo wire word): it seeds turn budgets and gates mob
+// checkpoints; it picks no model, because every seat walks a model row. It is
+// corrected one rung at a time and only on quality
+// evidence. Budget is a step index into turnBudgetLadder - a factor
+// of the operator's base cap, so a persisted step survives a base change -
+// corrected only on turn-cap evidence. Volume never buys a stronger model.
 type sizing struct {
 	Bar    registry.Tier
 	Budget int
@@ -108,8 +110,8 @@ func escalateTier(t registry.Tier) registry.Tier {
 	}
 }
 
-// authoritativeTier is the tier the authoritative review pass runs at: one
-// above the card's, never below complex.
+// authoritativeTier is the bar the authoritative pass's fix round is sized at:
+// one above the card's, never below complex.
 func authoritativeTier(card registry.Tier) registry.Tier {
 	if up := escalateTier(card); tierRank(up) > tierRank(registry.TierComplex) {
 		return up
@@ -188,7 +190,8 @@ func windowExhausted(turns, maxTurns int) bool {
 // metaKV is one marker's raw key/value pairs, including keys this package does
 // not understand. Every writer must fetch, parse, mutate keys and re-serialise
 // the WHOLE map - never rebuild from a subset - so a later stage can add keys
-// without touching this code, and a turn cap cannot delete them.
+// without touching this code, and a turn cap cannot delete them. The one
+// exception is a fresh plan's marker (markerFor), which starts the card over.
 type metaKV map[string]string
 
 // markerFor is the marker a freshly sized card or subtask is created with: both
@@ -208,6 +211,26 @@ func setSizing(kv metaKV, s sizing) metaKV {
 	kv["budget"] = strconv.Itoa(s.Budget)
 
 	return kv
+}
+
+// coderPosKey is the subtask marker key holding the subtask's coder-row
+// position, and fixPosKey the parent marker key holding the card's fix
+// position. Only a non-negative integer is ever written to either: CM's body
+// renderer hides a marker only while every value matches [a-z0-9_]+.
+const (
+	coderPosKey = "coder"
+	fixPosKey   = "fix"
+)
+
+// readPos reads a row position off a marker. Total: a missing key, garbage or a
+// negative value reads as 0, the row's first entry.
+func readPos(kv metaKV, key string) int {
+	n, err := strconv.Atoi(kv[key])
+	if err != nil || n < 0 {
+		return 0
+	}
+
+	return n
 }
 
 // metaRe matches the marker line. The value class is deliberately permissive so

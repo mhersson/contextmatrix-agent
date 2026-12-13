@@ -20,7 +20,7 @@ Read the relevant one before working in its area:
 | ------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `docs/orchestrator.md`    | The FSM: phases, git workflow, review loop, verify resolution, plan split, HITL gates, budget/context bounds, repo grounding, task skills, POC projects. |
 | `docs/pr-gates.md`        | The `pr_gates` phase: CI gate, Copilot gate, triage verdicts, thread replies.                                    |
-| `docs/model-selection.md` | Selection policy: tier bars, favorites, vendor diversity, `max_capability`, fallback precedence.                 |
+| `docs/model-selection.md` | Selection policy: model rows, seat fills, channel default, pins, effort, the tier selector inputs.              |
 | `docs/secrets.md`         | Credential staging, the LLM proxy, env scrubbing, redaction, `verify.env` pass-throughs.                         |
 | `docs/observability.md`   | Prometheus metrics and the admin listener.                                                                       |
 | `docs/custom-images.md`   | Custom worker images and `CMX_READ_ONLY_ROOTS`.                                                                  |
@@ -46,7 +46,7 @@ cmd/contextmatrix-agent/main.go → entrypoint; builds the cobra root command
 
 internal/cli/        → cobra commands: run, serve, work
 internal/config/     → koanf config; Config (harness) and ServiceConfig (serve); CMX_* env tags
-internal/registry/   → the agent's model selection: FromSelection reads the run payload for the run's channel - the per-role model rows with their walk and seat fill (rows.go), the model list (context windows, and on the endpoint whether a card pin applies), the blacklist - and builds the shared contextmatrix-protocol/selection tier selector (candidates, priors, favorites, per-role tier ladders, price headroom) for the seats that still pick by tier; reachability and pool logging stay agent-side
+internal/registry/   → the agent's model selection: FromSelection reads the run payload for the run's channel - the per-role model rows with their walk and seat fill (rows.go), the model list (context windows, and on the endpoint whether a card pin applies), the blacklist - and builds the shared contextmatrix-protocol/selection tier selector (candidates, priors, favorites, per-role tier ladders, price headroom), which picks no seat; its ladder validation and reachability logging stay agent-side
 
 # Autonomous executor - the FSM and its container lifecycle
 internal/orchestrator/ → hand-written FSM plan → execute → document → review → integrate → pr_gates → done; phase persistence; git finalize
@@ -226,10 +226,12 @@ Summaries only - full detail lives in the reference documents above.
    `review_attempts` cap (default 3, range 1-6). The synthesis verdict is
    severity-gated: approval cannot carry a critical or important finding.
 5. **Model selection is deterministic.** The orchestrator seats and run kinds
-   run the orchestrator row; for the coder and reviewer seats the planner emits
-   a complexity tier per subtask and code maps it to a model by quality priors.
-   The LLM never names a model; there is no measured-capability gate. Pins
-   always override.
+   run the orchestrator row, each subtask's coder and verify fix the coder row
+   from the subtask's saved position, the card's fix rounds the coder row from
+   the card's fix position, and the review panels, the mob discussion seats
+   and the verify proposer the reviewer row. The LLM never names a model;
+   there is no measured-capability gate. A pin overrides its role's row for
+   the seats that read it.
 6. **Context bounds.** On the harness, no compactor by default (in `claude_code`
    mode Claude Code compacts itself): a reply that nears the window
    mid-run, or a phase's final reply that nears it and is cut at the token

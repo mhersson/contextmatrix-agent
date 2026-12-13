@@ -33,7 +33,9 @@ WIP, so a resumed coder can rightly find nothing left to change. A subtask
 that ends unfinished therefore records, once, the HEAD its run started from
 (a `start` key in its card's sizing marker); a resumed run completes it
 instead of parking when HEAD has moved past that start and the pre-commit
-verify passes.
+verify passes. The same marker holds the subtask's coder-row position (a
+`coder` key), and the parent card's marker holds the card's fix position (a
+`fix` key); see [Coder row position](#coder-row-position).
 
 The planner is told that every subtask commits only once the pre-commit verify
 passes, so it cuts subtasks that each leave the verify command green. In an
@@ -55,6 +57,71 @@ what it describes, or as a docs-only subtask when no code changes accompany
 it. The best-effort document phase runs after execution and decides only
 whether unrequested documentation is warranted; it never rewrites or restates
 documentation the branch already changed for the card's own criteria.
+
+## Coder row position
+
+Each subtask's coder walks the coder row (see
+[model-selection.md](model-selection.md)) from the subtask's position: the
+`coder` key in its sizing marker, the 0-based index of the entry to start from.
+A missing key, garbage or a negative value reads as the first entry, and a
+position past the end of a shortened row runs the row's last entry. A fresh
+plan, and so a re-plan, starts every subtask it creates at the first entry. A
+resumed run reads the key and writes nothing on load. The pre-commit verify fix
+and the mob checkpoint's revise pass walk from the same position. The card log
+names the entry that ran, numbered from 1 as ContextMatrix shows the row.
+
+A quality failure moves the position once, when it is recorded: a pre-commit
+verify still red after its fix pass, or a turn cap whose verify then failed on
+the model's work. The new position is one past the entry that ran, never
+behind the saved position (a position never moves back within its subtask),
+clamped to the row's last entry; it lands in the same body write that raises
+the subtask's `bar`, which still sizes the verify fix's turns and gates mob
+checkpoints. A quality failure that may move the position also rewrites a
+saved value past the end of the row, clamped.
+Nothing else moves it: a turn cap with nothing committed or no
+verify to confirm the work, an environmental verify failure, an empty subtask,
+a HITL round, an incapable model (the walk skips it for the rest of the run
+instead), a row of fewer than two entries, a channel default that ran because
+no entry was usable, or a `model_coder` pin that applies, which beats the row.
+On the last entry a rerun runs the same model, and gets more turns only when
+the coder spent its turn window. When a failure moves nothing - every axis it
+raises at its ceiling and the next attempt on the entry that ran - the card log
+says so.
+
+The card's fix seats - the review fix (autonomous and HITL rounds), the
+authoritative pass's fix, the CI and Copilot gate fixes and the post-approval
+cleanup pass - share a second position, the card's fix position: the `fix` key
+in the parent card's sizing marker, read at the start of every run. A missing
+key, garbage or a negative value reads as the first entry, a position past the
+end of a shortened row runs the row's last entry, and loading it writes
+nothing. A re-plan starts it again at the first entry and writes the parent's
+marker without it. Each card fix round walks the coder row from it, and the
+card log names the entry that ran. A failed fix round moves it once, when the
+failure is recorded, one past the entry that ran (after any incapable
+re-selection), never behind the current position, clamped to the row's last
+entry, and saves it on the parent's marker; such a round also rewrites a saved
+value past the end of the row, clamped. A rerun reads it and does not move it
+again. A failed round is a committed fix whose next verify is red (it left the
+verify red, or regressed it and was discarded), a capped fix whose next verify
+is red, a review fix round that finished without landing a commit, and a gate
+fix round that produced no change and earns the gate's one retry, which then
+runs the next entry, or the same model on the last entry. The authoritative
+pass's gate judges the fix of the round before the cliff as the loop's gate
+would, and charges a red verify before its own fix is selected (it discards
+nothing there, and charges nothing when a coder pin applies). Nothing else
+moves it: a turn cap with a green or skipped verify behind it, a gate fix that
+pushed while CI stayed red, a HITL round, an incapable model, a row of fewer
+than two entries, a channel default that ran, or a `model_coder` pin that
+applies. The authoritative pass's fix runs the current position, and only its
+turn budget is sized one tier above the card's (at least complex); the cleanup
+pass reads the position and never moves it. On the last entry, a one-entry row
+or the channel default, a failed fix round is retried on the same model. The
+review loop bounds those retries with its attempts cap, after which the
+authoritative pass runs at most one more fix before it approves or parks, and
+with the board's `review_attempts` ceiling; each `pr_gates` gate bounds them
+with its round cap, and a second no-change round parks the gate. A
+`model_coder` pin that applies parks the review or gate after one failed fix
+round in the run instead; the cleanup pass is exempt and runs anyway.
 
 ## Git workflow
 
@@ -113,7 +180,10 @@ model client; under Claude Code the fan-out takes it as a callback.
 Three specialists - Correctness, Design & Maintainability, Security &
 Performance - run in parallel, read-only, behind a spec/test gate that
 short-circuits to the fix loop before spending reviewer tokens; the
-orchestrator synthesizes the report.
+orchestrator synthesizes the report. Their seats are filled from the reviewer
+row, the same way on every round and on the authoritative pass, preferring
+models that did not write the run's code (see
+[model-selection.md](model-selection.md#review-panels)).
 A POC card without mob review runs one generic reviewer instead - see [POC
 projects](#poc-projects).
 
@@ -303,9 +373,10 @@ adopts the approval only when the current branch HEAD equals the recorded SHA
 and the resolved verify gate still passes - a red or erroring verify refuses
 adoption, so an approval never bypasses a red gate. Adoption skips the
 specialist panel and synthesis, runs the recorded surviving fixes as the usual
-non-escalating cleanup pass (skipped when the list is empty or nit-only, or on
-a POC review, and gated by the same verify-or-discard of the fixup as a live
-approval), logs `adopted recorded approval` on the card, then clears the record
+non-escalating cleanup pass, which runs the card's fix position and never moves
+it (skipped when the list is empty or nit-only, or on a POC review, and gated
+by the same verify-or-discard of the fixup as a live approval), logs
+`adopted recorded approval` on the card, then clears the record
 before the FSM proceeds to the next phase. Any mismatch - no record, a different
 HEAD, a red verify, a POC review's approval on a run that reviews at the full
 bar - falls through to the normal review loop unchanged, and only approvals are
@@ -335,10 +406,9 @@ A POC card still has to work: the verify gate still gates every round.
 A POC card without mob review (`pocReview`: `Config.POC` set and
 `Mob.reviews()` false) runs one generic reviewer per review round instead of
 the three specialists, and so does the authoritative pass at the cliff
-(`panelLenses`). The seat is selected like a specialist seat: at the card
-tier on a cheap round, one tier above the card tier on the authoritative
-pass (at least complex, at most critical), and on the pinned model when
-the card pins a reviewer. Its bar is whether the change
+(`panelLenses`). The seat is filled like a specialist seat, from the reviewer
+row on every round and on the authoritative pass alike, and on the pinned
+model when the card pins a reviewer. Its bar is whether the change
 does what the card asks and works. A real bug, an exploitable vulnerability
 (a committed secret included), a broken or vacuous test, a missed acceptance
 criterion and unscoped work block. Missing edge-case tests, coverage,
@@ -470,8 +540,10 @@ sets, else the endpoint's `effort` (CM's `claude_code.effort`, staged as
 the endpoint's with a warning. A role's row `effort` applies to the seats that
 read its row, whichever model runs there (a row entry, the role's pin or the
 channel default): the orchestrator seats and the run kinds (see
-[run-kinds.md](run-kinds.md)) take the orchestrator row's. The coder and
-reviewer seats set none yet, so their runs take the endpoint's.
+[run-kinds.md](run-kinds.md)) take the orchestrator row's, every coder-role
+run (the subtask coder, the pre-commit verify fix and the card's fix rounds)
+the coder row's, and every review panel seat, mob discussion seat (its
+backstop call too) and verify proposal the reviewer row's.
 `CMX_REASONING_EFFORT` does not apply, and no effort leaves Claude Code at its
 default.
 The phase registry splits into Claude Code built-ins (Read, Write, Edit, Bash)
@@ -493,7 +565,6 @@ Lost in this mode:
   transcripts are still redacted; bridged Go tools are redacted as on the
   harness)
 - keeping the credential out of the worker (see [secrets](secrets.md))
-- vendor diversity: every model is a Claude model
 - the tool-output byte cap for the built-ins (Claude Code's own limits apply;
   bridged Go tools are capped as on the harness: `tool_output_max_bytes`, 16 KiB
   for mob seats)

@@ -94,7 +94,11 @@ type subtaskRef struct {
 	// StartHead is the HEAD an earlier, unfinished run of this subtask started
 	// from, restored from the marker's write-once start key; "" when no earlier
 	// run left it unfinished.
-	StartHead    string
+	StartHead string
+	// Coder is the subtask's coder-row position, restored from the marker's
+	// coder key: its coder and verify fix walk the row from here. 0 on a fresh
+	// plan.
+	Coder        int
 	State        string
 	DependsOnIDs []string
 }
@@ -1417,12 +1421,14 @@ func (o *run) createSubtasks(ctx context.Context, p plan) error {
 
 	o.cardSizing = seedSizing(p.CardTier)
 	o.cardPlannerBar = p.CardTier
+	o.fixPos = 0
 
 	// Fold the card-level marker into the body BEFORE the "## Plan" record
 	// pushes it: the parent card is the only persistence a resumed run can
 	// read, and without this every resumed run sizes its review panel at the
 	// moderate default. recordSection preserves whatever is above its heading,
-	// so one write carries both.
+	// so one write carries both. The marker is built fresh, so a re-plan drops
+	// the previous plan's fix position with it.
 	o.body = writeMeta(o.body, markerFor(o.cardSizing, p.CardTier))
 
 	// Record the plan on the parent card body so it carries the full history

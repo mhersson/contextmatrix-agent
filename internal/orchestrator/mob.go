@@ -189,48 +189,55 @@ func (o *run) mobDiscuss(ctx context.Context, t mob.Topic) (mob.Outcome, bool) {
 	return out, true
 }
 
+// mobCoderOnlyFallbackLog is the card line written when a review or checkpoint
+// discussion seats a coder's own model because no other model may run.
+const mobCoderOnlyFallbackLog = "mob discussion (%s): no model other than this run's coders is selectable - discussing with %s, a model that coded this card"
+
+// mobDependentLog is the card line written when a discussion's seats repeat a
+// model: the topic kind, the seat count and the distinct models seated.
+const mobDependentLog = "mob discussion (%s) is not fully independent: %d seats share %d distinct model(s)"
+
 // buildEngineConfig assembles the discussion engine's configuration for one
-// topic: registry-selected seat models (every topic excludes the run's
-// incapable models; review topics also exclude the models that coded the
-// card), operator guests, the harness-backed seat runner, the orchestrator-model
+// topic: seat models from the reviewer row (reviewerSeats; review and
+// checkpoint topics prefer models that did not write this run's code),
+// operator guests, the harness-backed seat runner, the orchestrator-model
 // moderator, live "discussion" events, the human inbox, and the mob session
-// budget term. SeatEndpoint is NOT set here - the caller
-// wires it once the loopback server has started (the server is built from
-// this config's Seats/Runner, so it cannot exist before this call returns).
+// budget term. SeatEndpoint is NOT set here - the caller wires it once the
+// loopback server has started (the server is built from this config's
+// Seats/Runner, so it cannot exist before this call returns).
 func buildEngineConfig(ctx context.Context, o *run, t mob.Topic, bearer string) (mob.EngineConfig, bool) {
-	// No topic may seat a model proven harness-incapable this run. Review and
-	// checkpoint topics judge code this run wrote, so they exclude the models
-	// that coded it as well (reviewExclusions folds in the incapable set).
-	exclude := o.excludedModels()
+	// Review and checkpoint topics judge code this run wrote; a plan topic has
+	// none to judge, so it avoids nobody.
+	var avoid map[string]bool
 	if t.Kind == "review" || t.Kind == "checkpoint" {
-		exclude = o.reviewExclusions()
+		avoid = o.codeWriters()
 	}
 
-	panel := o.d.Registry.SelectDiscussionPanelReport(registry.SelectInput{
-		Role:      registry.RoleReviewer,
-		Tier:      registry.TierComplex,
-		EstTokens: estimateTokens(t.Briefing),
-		Exclude:   exclude,
-	}, len(t.Lenses))
+	panel, broke := o.reviewerSeats(len(t.Lenses), avoid, estimateTokens(t.Briefing))
 
-	// Nothing is employable for the reviewer role, so the topic cannot be
-	// seated. A discussion is an enhancement over the normal path; the caller
-	// continues on it rather than failing the run.
+	// Neither the reviewer row nor the channel default may run, so the topic
+	// cannot be seated. A discussion is an enhancement over the normal path;
+	// the caller continues on it rather than failing the run.
 	if len(panel) == 0 {
 		return mob.EngineConfig{}, false
 	}
 
+	// Once per topic kind, keyed apart from the review panel's line, so a review
+	// that falls back to the solo panel still notes the panel's seats.
+	if broke && o.firstNote("mob-coder-only/"+t.Kind) {
+		o.d.logCard(ctx, mobCoderOnlyFallbackLog, t.Kind, panel[0].Model)
+	}
+
 	for _, seat := range panel {
-		o.noteShortfall(ctx, "mob "+t.Kind, "", seat.Pick, seat.Report)
+		o.noteShortfall(ctx, "mob "+t.Kind, "", seat)
 	}
 
 	// The panel is always one seat per lens, so a discussion whose seats share
 	// a model looks full while being one model talking to itself - and a
 	// synthesizer reads that as agreement.
-	if distinct := registry.DistinctModels(registry.SeatPicks(panel)); distinct < len(t.Lenses) &&
+	if distinct := registry.DistinctModels(panel); distinct < len(t.Lenses) &&
 		o.firstNote(fmt.Sprintf("mob-dependent/%s/%d", t.Kind, distinct)) {
-		o.d.logCard(ctx, "mob discussion (%s) is not fully independent: %d seats share %d distinct model(s)",
-			t.Kind, len(t.Lenses), distinct)
+		o.d.logCard(ctx, mobDependentLog, t.Kind, len(t.Lenses), distinct)
 	}
 
 	seats := make([]mob.SeatConfig, len(t.Lenses))
@@ -238,7 +245,7 @@ func buildEngineConfig(ctx context.Context, o *run, t mob.Topic, bearer string) 
 		seats[i] = mob.SeatConfig{
 			Name:  fmt.Sprintf("seat-%d", i+1),
 			Lens:  lens,
-			Model: panel[i].Pick.Model,
+			Model: panel[i].Model,
 		}
 	}
 
@@ -353,15 +360,16 @@ func newSessionID() string {
 }
 
 // mobSeatRunner returns the SeatRunner: each turn is one executor run on
-// the seat's model with read-only tools, the seat persona system prompt, and
-// the per-turn cost cap. sessions carries each seat's full message
-// transcript (tool calls and results included) and the model that wrote it,
-// whose reasoning goes back only to that model, across rounds of one
-// discussion, so a seat argues round N from what it read in rounds 0..N-1
-// instead of re-exploring. The text-only A2A history remains the fallback
-// for the first round and for replacement tasks. Events go to the
-// seat-debug emitter so seat tool chatter stays off the live stream. Usage
-// is spent against the run ledger and reported to CM per turn.
+// the seat's model with read-only tools, the seat persona system prompt, the
+// per-turn cost cap and the reviewer row's Claude Code effort (the backstop
+// call too). sessions carries each seat's full message transcript (tool
+// calls and results included) and the model that wrote it, whose reasoning
+// goes back only to that model, across rounds of one discussion, so a seat
+// argues round N from what it read in rounds 0..N-1 instead of re-exploring.
+// The text-only A2A history remains the fallback for the first round and for
+// replacement tasks. Events go to the seat-debug emitter so seat tool chatter
+// stays off the live stream. Usage is spent against the run ledger and
+// reported to CM per turn.
 func (o *run) mobSeatRunner(sink *seatDebugSink, perTurnCap float64, step string) mob.SeatRunner {
 	var (
 		mu       sync.Mutex
@@ -389,7 +397,10 @@ func (o *run) mobSeatRunner(sink *seatDebugSink, perTurnCap float64, step string
 		// call locally; the duration travels by value here because seats fan out
 		// concurrently under the loopback server.
 		start := time.Now()
-		req := RunRequest{Client: o.d.Client, Registry: o.d.ReadTools, Emit: emit, Task: prompt, Config: cfg, Dir: o.d.Cfg.Workspace}
+		req := RunRequest{
+			Client: o.d.Client, Registry: o.d.ReadTools, Emit: emit, Task: prompt, Config: cfg,
+			Dir: o.d.Cfg.Workspace, Effort: o.reviewerEffort(),
+		}
 
 		session := s.claudeSession
 		if o.d.Cfg.ClaudeCode {
@@ -436,7 +447,10 @@ func (o *run) mobSeatRunner(sink *seatDebugSink, perTurnCap float64, step string
 			finalCfg.WrapUpMessage = ""
 
 			bstart := time.Now()
-			fres, ferr := o.execRun(ctx, RunRequest{Client: o.d.Client, Registry: tools.NewRegistry(), Emit: emit, Task: seatForcedFinalPrompt, Config: finalCfg, Dir: o.d.Cfg.Workspace})
+			fres, ferr := o.execRun(ctx, RunRequest{
+				Client: o.d.Client, Registry: tools.NewRegistry(), Emit: emit, Task: seatForcedFinalPrompt, Config: finalCfg,
+				Dir: o.d.Cfg.Workspace, Effort: o.reviewerEffort(),
+			})
 			bdur := time.Since(bstart)
 
 			// Report on the first call's resolved model: clearing ModelUsed keeps

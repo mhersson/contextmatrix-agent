@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -398,7 +399,7 @@ func (o *run) reviewLoop(ctx context.Context, plan verifyPlan, consumed int) err
 		// verdict here, except when the server's own ceiling refuses this round's
 		// increment. It is terminal: returns nil (finished) or parks.
 		if round >= attemptsCap+verifyRedCredit {
-			return o.authoritativeReview(ctx, plan, round)
+			return o.authoritativeReview(ctx, plan, round, fixRan)
 		}
 
 		findings, fixTier, approved, vres, fixes, err := o.reviewRound(ctx, plan, round, false)
@@ -483,7 +484,7 @@ func (o *run) reviewLoop(ctx context.Context, plan verifyPlan, consumed int) err
 				findings = o.lastPanelFindings
 			}
 
-			o.markFixFailed(reason)
+			o.markFixFailed(ctx, reason)
 		} else if cappedPending && vres.Status == verifyFailed {
 			// The round behind was truncated at its turn cap and still
 			// committed a red tree: a full budget spent and nothing to show
@@ -491,7 +492,7 @@ func (o *run) reviewLoop(ctx context.Context, plan verifyPlan, consumed int) err
 			// cap already charged, so the bar rises too. No regression
 			// discard on this path - the capped round's partial work stays,
 			// whatever the gate says about it.
-			o.markFixFailed("hit its turn cap with a failing verify")
+			o.markFixFailed(ctx, "hit its turn cap with a failing verify")
 		}
 
 		// Recorded before the fix below runs, so every exit from this iteration -
@@ -584,7 +585,7 @@ func (o *run) reviewLoop(ctx context.Context, plan verifyPlan, consumed int) err
 		fixRan = committed
 
 		if !committed {
-			o.markFixFailed("produced no change")
+			o.markFixFailed(ctx, "produced no change")
 		}
 	}
 
@@ -976,11 +977,15 @@ func mergeFeedback(findings, feedback string) string {
 	return findings + "\n\nADDITIONAL HUMAN FEEDBACK:\n" + feedback
 }
 
-// authoritativeReview is the gated strong pass run at the review cliff instead of
-// parking on a cheap verdict: a strong, full-scope review; if it approves the
-// card finishes; if it confirms real issues, ONE strong full-scope fix and one
-// strong re-review; still failing → park with the strong findings. It never loops.
-func (o *run) authoritativeReview(ctx context.Context, plan verifyPlan, round int) error {
+// authoritativeReview is the gated last pass run at the review cliff instead of
+// parking on a cheap verdict: a full-scope review on the same reviewer row as
+// every round; if it approves the card finishes; if it confirms real issues,
+// ONE full-scope fix (on the card's current fix position, at a wider budget)
+// and one full-scope re-review; still failing → park with its findings. It
+// never loops. fixRan is the loop's flag for a fix that completed and
+// committed on the round before the cliff: this pass's gate judges it, as the
+// loop's own gate would have.
+func (o *run) authoritativeReview(ctx context.Context, plan verifyPlan, round int, fixRan bool) error {
 	d := o.d
 
 	// reviewLoop delegates to this pass at the cliff, before its own
@@ -989,9 +994,10 @@ func (o *run) authoritativeReview(ctx context.Context, plan verifyPlan, round in
 	// verdict. This pass's verify gate is that settling gate: capture the flag
 	// and clear it on entry - before any early return this pass can take, so
 	// it can never ride into a park or error path - then settle from the
-	// captured value once the gate result is known. A red gate charges the bar
-	// and excludes the capped fixer before the strong fix below is selected; a
-	// green or skipped gate consumes the flag with no bar charge.
+	// captured value once the gate result is known. A red gate charges a failed
+	// fix round (moving the fix position past the capped fixer) before the fix
+	// below is selected; a green or skipped gate consumes the flag with no
+	// charge.
 	cappedPending := o.fixCappedPending
 	o.fixCappedPending = false
 
@@ -1019,7 +1025,7 @@ func (o *run) authoritativeReview(ctx context.Context, plan verifyPlan, round in
 		// Deliberately no cleanup pass here, unlike reviewLoop's approval branch:
 		// this IS the cliff, so any surviving findings are simply surfaced
 		// through reviewSummary (and the PR body) rather than spending another
-		// strong-tier fix run right before a park. They still reach the PR body
+		// full-scope fix run right before a park. They still reach the PR body
 		// framed as open, never as raw findings text.
 		o.reviewSummary = findings
 		if len(fixes) > 0 {
@@ -1031,23 +1037,31 @@ func (o *run) authoritativeReview(ctx context.Context, plan verifyPlan, round in
 
 	o.lastFindings = findings
 
-	if cappedPending && vres.Status == verifyFailed {
+	switch {
+	// A coder pin is not charged here: its position never moves, and the
+	// charge would park the pin before the authoritative fix it always got.
+	case fixRan && vres.Status == verifyFailed && !resolvePin(o.d.Registry, o.tc.ModelCoder):
+		// The round behind committed a fix that left this gate red: a failed
+		// fix round, charged before the fix below is selected so it runs the
+		// position past that fixer. Unlike the loop's gate, nothing is
+		// discarded here.
+		o.markFixFailed(ctx, "left the verify red")
+	case cappedPending && vres.Status == verifyFailed:
 		// The round behind was truncated at its turn cap and still committed a
 		// red tree: a full budget spent and nothing to show for it is quality
 		// evidence on top of the volume evidence the cap already charged, so
-		// the bar rises (and the capped fixer is excluded) before the strong
-		// fix below is selected.
-		o.markFixFailed("hit its turn cap with a failing verify")
+		// it is charged as a failed round before the fix below is selected.
+		o.markFixFailed(ctx, "hit its turn cap with a failing verify")
 	}
 
 	if _, err := o.incrementReviewAttempt(ctx, findings); err != nil {
 		return err
 	}
 
-	// The commit the strong fix starts from, read BEFORE it runs, so a fix that
-	// regresses the gate below can be discarded. Cleared on an unreadable head
-	// for the same reason the loop clears it: a value left over from a cheap
-	// round would discard more than the strong fixup.
+	// The commit the full-scope fix starts from, read BEFORE it runs, so a fix
+	// that regresses the gate below can be discarded. Cleared on an unreadable
+	// head for the same reason the loop clears it: a value left over from a
+	// cheap round would discard more than the full-scope fixup.
 	o.preFixHead = ""
 
 	if sha, herr := d.Git.Head(ctx); herr != nil {
@@ -1057,8 +1071,8 @@ func (o *run) authoritativeReview(ctx context.Context, plan verifyPlan, round in
 		o.preFixHead = sha
 	}
 
-	// Gated strong fix - runs only because the authoritative review confirmed
-	// real issues.
+	// Gated full-scope fix - runs only because the authoritative review
+	// confirmed real issues.
 	req := fixRequest{
 		Findings: findings, Round: round, FixTier: fixTier, Authoritative: true, CriticalFinding: hasCriticalFinding(fixes),
 	}
@@ -1071,7 +1085,7 @@ func (o *run) authoritativeReview(ctx context.Context, plan verifyPlan, round in
 	o.recordFixResponse(ctx, req, response)
 	o.recordLastFixBase(committed)
 
-	// One strong re-review of the full change.
+	// One re-review of the full change.
 	round2 := round + 1
 
 	findings2, _, approved2, vres2, fixes2, err := o.reviewRound(ctx, plan, round2, true)
@@ -1096,8 +1110,8 @@ func (o *run) authoritativeReview(ctx context.Context, plan verifyPlan, round in
 		return nil
 	}
 
-	// The strong fix ran between this pass's two gates, so a green-then-red pair
-	// is that fix regressing a tree that worked - the same event the cheap
+	// The full-scope fix ran between this pass's two gates, so a green-then-red
+	// pair is that fix regressing a tree that worked - the same event the cheap
 	// loop's arm discards, on the route that actually parks. Discarding it here
 	// is what puts the mergeable commit under the operator's park instead of one
 	// revision behind it, with nothing saying the green commit exists. Every git
@@ -1113,9 +1127,9 @@ func (o *run) authoritativeReview(ctx context.Context, plan verifyPlan, round in
 		// still outstanding is the mandate the discarded fix was sent to address.
 		parkFindings = findings
 
-		// Recorded exactly as the loop records it, so the run's account of which
-		// fixers failed does not depend on which gate caught them.
-		o.markFixFailed("regressed the verify")
+		// Recorded exactly as the loop records it, so the fix position and the
+		// bar step do not depend on which gate caught the failure.
+		o.markFixFailed(ctx, "regressed the verify")
 	}
 
 	o.lastFindings = parkFindings
@@ -1125,7 +1139,7 @@ func (o *run) authoritativeReview(ctx context.Context, plan verifyPlan, round in
 		return err
 	}
 
-	// Park with the strong findings. n is the persisted counter after both
+	// Park with the pass's findings. n is the persisted counter after both
 	// increments, and is the card's only visible record of how many rounds the
 	// configured cap actually bought. A discard changes what the park is handing
 	// over: the branch is mergeable, which is the first thing the operator needs
@@ -1134,7 +1148,7 @@ func (o *run) authoritativeReview(ctx context.Context, plan verifyPlan, round in
 
 	switch {
 	case discarded:
-		head = fmt.Sprintf("review parked after %d attempts (authoritative pass); the strong fix regressed the verify and was discarded, so the branch is back on the tree its gate passed - outstanding findings:\n", n)
+		head = fmt.Sprintf("review parked after %d attempts (authoritative pass); the authoritative fix regressed the verify and was discarded, so the branch is back on the tree its gate passed - outstanding findings:\n", n)
 	case o.lastPriorResolved:
 		head = fmt.Sprintf("review parked after %d attempts (authoritative pass); the final round resolved every earlier finding - the outstanding items are new observations:\n", n)
 	}
@@ -1383,8 +1397,8 @@ func (o *run) runSpecialists(ctx context.Context, authoritative bool) (string, e
 	cfg := d.Cfg
 
 	// The authoritative pass is FULL scope even when a delta snapshot exists: it
-	// re-widens to the base branch so the strong panel reviews the whole change,
-	// not just the latest increment.
+	// re-widens to the base branch so its panel reviews the whole change, not
+	// just the latest increment.
 	base := o.lastReviewBase
 	if base == "" || authoritative {
 		base = cfg.BaseBranch
@@ -1395,7 +1409,7 @@ func (o *run) runSpecialists(ctx context.Context, authoritative bool) (string, e
 		return "", fmt.Errorf("review diff: %w", err)
 	}
 
-	panel := o.reviewPanel(ctx, estimateTokens(diff), authoritative)
+	panel := o.reviewPanel(ctx, estimateTokens(diff))
 	if len(panel) == 0 {
 		d.logCard(ctx, "review: no model is selectable for the reviewer role - parking the card in review for a human")
 
@@ -1405,17 +1419,8 @@ func (o *run) runSpecialists(ctx context.Context, authoritative bool) (string, e
 	d.logCard(ctx, "review panel: %s", panelSummary(panel))
 
 	if distinct := registry.DistinctModels(panel); len(panel) > 1 && distinct < 2 &&
-		o.firstNote(fmt.Sprintf("panel-collapsed/%s/%d", panel[0].RequestedTier, distinct)) {
+		o.firstNote(fmt.Sprintf("panel-collapsed/%t/%d", authoritative, distinct)) {
 		d.logCard(ctx, "review panel collapsed to %d distinct model(s) - an approval from it is single-model evidence", distinct)
-	}
-
-	// The authoritative pass is the last thing before parking the card for a
-	// human. When no seat met the bar it asked for, the pass still RUNS -
-	// refusing would spend a whole run to say nothing - but the card records
-	// that the verdict came from an under-powered panel.
-	if authoritative && panelBelowBar(panel) && o.firstNote("authoritative-below-bar") {
-		d.logCard(ctx, "authoritative review ran below its bar: no seat cleared %s, and the panel held %d distinct model(s) - the verdict stands, weigh it accordingly",
-			panel[0].RequestedTier, registry.DistinctModels(panel))
 	}
 
 	lenses := o.panelLenses()
@@ -1447,7 +1452,7 @@ func (o *run) runSpecialists(ctx context.Context, authoritative bool) (string, e
 		client = progressClient{LLM: d.Client, onDelta: o.progress.onDelta}
 	}
 
-	results, err := o.spawnSubagents(ctx, client, cfg.Workspace, specs,
+	results, err := o.spawnSubagents(ctx, client, cfg.Workspace, o.reviewerEffort(), specs,
 		harness.SubagentOpts{
 			DefaultModel:       cfg.DefaultModel,
 			ToolOutputMaxBytes: cfg.ToolOutputMax,
@@ -1532,26 +1537,19 @@ func (o *run) specialistSection(ctx context.Context, res harness.SubagentResult)
 	return b.String()
 }
 
-// reviewPanel returns one seat per panel lens. A reviewer pin that applies to
-// the run's channel overrides the entire panel: every seat runs on the pinned model,
-// and every seat after the first is flagged as a repeat so one model's opinion
-// cannot read as several agreeing ones. Otherwise the registry selects a
-// diverse panel for the requested tier (the card's, or the authoritative
-// mapping on that pass), excluding every model that coded on this run unless no
-// other model is selectable, and any seat that could not be served at that tier
-// reports its shortfall.
-func (o *run) reviewPanel(ctx context.Context, estTokens int, authoritative bool) []registry.Pick {
+// reviewPanel returns one seat per panel lens, filled the same way on every
+// round and on the authoritative pass. A reviewer pin that applies to the
+// run's channel overrides the entire panel: every seat runs on the pinned
+// model, and every seat after the first is flagged as a repeat so one model's
+// opinion cannot read as several agreeing ones. Otherwise reviewerSeats fills
+// the panel from the reviewer row, avoiding the models that wrote code in
+// this run unless nothing else may run, which the card log notes once. No
+// seat means nothing may review; the caller parks.
+func (o *run) reviewPanel(ctx context.Context, estTokens int) []registry.Pick {
 	size := len(o.panelLenses())
 
-	// The authoritative pass sits one tier above the card, at least complex, so
-	// it never judges below the card's own bar before parking.
-	tier := o.cardSizing.Bar
-	if authoritative {
-		tier = authoritativeTier(o.cardSizing.Bar)
-	}
-
 	if resolvePin(o.d.Registry, o.tc.ModelReviewer) {
-		seat := offLadderPick(o.d.Registry, o.tc.ModelReviewer, registry.RoleReviewer, tier, registry.SourcePinned)
+		seat := offLadderPick(o.d.Registry, o.tc.ModelReviewer, registry.RoleReviewer, "", registry.SourcePinned)
 
 		panel := make([]registry.Pick, size)
 		for i := range panel {
@@ -1562,7 +1560,7 @@ func (o *run) reviewPanel(ctx context.Context, estTokens int, authoritative bool
 
 			// A pinned panel is still a per-seat selection, so the transcript
 			// carries a line per seat exactly as the selected panel does.
-			o.noteShortfall(ctx, "review panel", "", panel[i], registry.SelectionReport{})
+			o.noteShortfall(ctx, "review panel", "", panel[i])
 		}
 
 		return panel
@@ -1572,53 +1570,16 @@ func (o *run) reviewPanel(ctx context.Context, estTokens int, authoritative bool
 		o.warnUnresolvablePin(ctx, "reviewer", o.tc.ModelReviewer, "")
 	}
 
-	in := registry.SelectInput{
-		Role:      registry.RoleReviewer,
-		Tier:      tier,
-		EstTokens: estTokens,
-		// Exclude both the models that coded this run (a model should not review its
-		// own work) and any model proven harness-incapable this run (recoverIncapable
-		// records it). Merged so neither set masks the other.
-		Exclude: o.reviewExclusions(),
+	panel, broke := o.reviewerSeats(size, o.codeWriters(), estTokens)
+	if broke && o.firstNote("review-coder-only") {
+		o.d.logCard(ctx, reviewCoderOnlyFallbackLog, panel[0].Model)
 	}
 
-	seats := o.d.Registry.SelectReviewPanelReport(in, size)
-
-	// The coder exclusion yields only when nothing else is selectable, so a
-	// one-model catalog reviews instead of parking every card. Incapable and
-	// blacklisted models stay barred.
-	if len(seats) == 0 && len(o.coderModels) > 0 {
-		in.Exclude = o.excluded
-		seats = o.d.Registry.SelectReviewPanelReport(in, size)
-
-		if len(seats) > 0 && o.firstNote("review-coder-only") {
-			o.d.logCard(ctx, reviewCoderOnlyFallbackLog, seats[0].Pick.Model)
-		}
+	for _, seat := range panel {
+		o.noteShortfall(ctx, "review panel", "", seat)
 	}
 
-	// One label for the whole panel: seats that fell the same distance are one
-	// fact, and the panel summary below carries the per-seat detail.
-	for _, seat := range seats {
-		o.noteShortfall(ctx, "review panel", "", seat.Pick, seat.Report)
-	}
-
-	return registry.SeatPicks(seats)
-}
-
-// reviewExclusions is the union of the coder models (a model must not review its
-// own code) and the per-card incapable set (models that could not drive the tool
-// loop). Both feed the review panel's diversity Exclude so neither is re-picked.
-func (o *run) reviewExclusions() map[string]bool {
-	excl := make(map[string]bool, len(o.coderModels)+len(o.excluded))
-	for m := range o.coderModels {
-		excl[m] = true
-	}
-
-	for m := range o.excluded {
-		excl[m] = true
-	}
-
-	return excl
+	return panel
 }
 
 // mobFallback records a mob-review degradation and returns the no-verdict
@@ -1888,13 +1849,13 @@ func (o *run) fixResponseText(args json.RawMessage) string {
 // runFixModel runs the fix coder harness with the same in-run incapable recovery
 // as the subtask coder: it resolves the fix model (skipping the per-card exclude
 // set), logs the pick, runs, and accounts for spend each attempt. An incapable
-// model is blacklisted/excluded via recoverIncapable and the next-best fix model
-// re-selected for the SAME round; the cap (shared with the coder path via
-// o.reselects) parks the run when exhausted. A non-incapable run error returns
-// immediately. It returns the model that ran and, from a run that finished, its
-// finish call's arguments; the fixup targets files parsed from the findings,
-// not the model output.
-func (o *run) runFixModel(ctx context.Context, prompt string, req fixRequest) (string, json.RawMessage, error) {
+// model is blacklisted/excluded via recoverIncapable and the walk re-resolved
+// for the SAME round, which reaches the next usable coder-row entry; the cap
+// (shared with the coder path via o.reselects) parks the run when exhausted. A
+// non-incapable run error returns immediately. It returns, from a run that
+// finished, its finish call's arguments; the fixup targets files parsed from
+// the findings, not the model output.
+func (o *run) runFixModel(ctx context.Context, prompt string, req fixRequest) (json.RawMessage, error) {
 	d := o.d
 	cfg := d.Cfg
 	fs := o.fixSizing(req)
@@ -1907,40 +1868,39 @@ func (o *run) runFixModel(ctx context.Context, prompt string, req fixRequest) (s
 		o.pendingFixBar = fs.Bar
 	}
 
+	est := estimateTokens(prompt)
+
 	for attempt := 0; attempt <= reselectCap; attempt++ {
-		fp, rerr := o.resolveFixModel(ctx, req)
+		pick, rerr := o.resolveFixModel(ctx, req, est)
 		if rerr != nil {
-			return "", nil, rerr
+			return nil, rerr
 		}
 
-		p := fp.Pick
-		model := p.Model
+		model := pick.Model
 
-		o.noteShortfall(ctx, "fix coder", "", p, fp.Selection)
+		// The entry that ran, after any incapable re-select: what a failure of
+		// this round moves the card's fix position past.
+		if req.Subtask == "" {
+			o.lastFixIdx = pick.rowIdx
+		}
+
+		o.noteShortfall(ctx, "fix coder", "", pick.Pick)
 
 		switch {
 		case o.fixBarSteps > 0:
-			d.logCard(ctx, "fix coder %s selected for round %d fixes (bar=%s, turns=%s) - escalated after a fix round that %s",
-				model, req.Round, fs.Bar, budgetLabel(fs.Budget), o.fixFailReason)
+			d.logCard(ctx, "fix coder %s selected for round %d fixes (%s, bar=%s, turns=%s) - after a fix round that %s",
+				model, req.Round, o.coderSourceLabel(pick), fs.Bar, budgetLabel(fs.Budget), o.fixFailReason)
 		case o.fixBudgetSteps > 0:
-			d.logCard(ctx, "fix coder %s selected for round %d fixes (bar=%s, turns=%s) - widened after a fix round that %s",
-				model, req.Round, fs.Bar, budgetLabel(fs.Budget), o.fixCapReason)
+			d.logCard(ctx, "fix coder %s selected for round %d fixes (%s, bar=%s, turns=%s) - widened after a fix round that %s",
+				model, req.Round, o.coderSourceLabel(pick), fs.Bar, budgetLabel(fs.Budget), o.fixCapReason)
 		default:
-			d.logCard(ctx, "fix coder %s selected for round %d fixes (bar=%s, turns=%s)",
-				model, req.Round, fs.Bar, budgetLabel(fs.Budget))
+			d.logCard(ctx, "fix coder %s selected for round %d fixes (%s, bar=%s, turns=%s)",
+				model, req.Round, o.coderSourceLabel(pick), fs.Bar, budgetLabel(fs.Budget))
 		}
 
-		// The escalated round exists to reach a STRONGER model after a failure.
-		// When the climb does not clear the bar it climbed to, it bought
-		// nothing; the round still runs on a pick that is at least fresh, but
-		// the no-op is no longer invisible.
-		if o.fixBarSteps > 0 && !p.AtBar() && p.Source != registry.SourcePinned &&
-			o.firstNote("fix-escalation-noop/"+string(fs.Bar)+"/"+model) {
-			d.logCard(ctx, "fix escalation to %s bought nothing - %s does not clear it (%s); running anyway",
-				fs.Bar, model, priorClause(p))
-		}
+		res, dur, err := o.runModelCoder(ctx, o.mainScope(), d.WriteTools, prompt, model, o.coderEffort(), fixWrapUpMessage, fs.Budget)
 
-		res, dur, err := o.runModelCoder(ctx, o.mainScope(), d.WriteTools, prompt, model, "", fixWrapUpMessage, fs.Budget)
+		o.recordCoder(model)
 
 		o.spendAndReport(ctx, o.ledger, cfg.CardID, "review: report fix usage failed", res, model, "main", dur)
 
@@ -1970,24 +1930,21 @@ func (o *run) runFixModel(ctx context.Context, prompt string, req fixRequest) (s
 
 		if ie, ok := errors.AsType[*IncapableError](err); ok {
 			if rerr := o.recoverIncapable(ctx, ie); rerr != nil {
-				return "", nil, rerr
+				return nil, rerr
 			}
 
 			continue
 		}
 
 		if err != nil {
-			// The slug rides out with the error: the caller attributes the round
-			// to the model that ran it, and a failed round that reported no model
-			// leaves the exclusion set empty forever.
-			return model, nil, fmt.Errorf("fix run: %w", err)
+			return nil, fmt.Errorf("fix run: %w", err)
 		}
 
-		return model, res.CompletionArgs, nil
+		return res.CompletionArgs, nil
 	}
 
 	// Unreachable: recoverIncapable errors at the cap before the loop exhausts.
-	return "", nil, fmt.Errorf("review fix (card=%s): re-selection loop exhausted", o.d.Cfg.CardID)
+	return nil, fmt.Errorf("review fix (card=%s): re-selection loop exhausted", o.d.Cfg.CardID)
 }
 
 // runFix runs one coder fix pass against the outstanding findings, lands the
@@ -1997,29 +1954,25 @@ func (o *run) runFixModel(ctx context.Context, prompt string, req fixRequest) (s
 // ALONGSIDE that verdict, so the caller learns the round was truncated without
 // the round's edits being thrown away. It also returns the fixer's finish
 // message as fixResponseText renders it, from a round that got as far as its
-// commit, whether or not anything landed. After a failed round it parks
-// instead of running when no fix model other than the ones that failed is
-// available; a request that says NoEscalate is exempt from that park.
+// commit, whether or not anything landed. After a failed round a card whose
+// coder is pinned parks instead of running the pin again; every other card
+// runs what its fix position resolves, which on the last entry, a one-entry
+// row or the channel default is the same model again. A request that says
+// NoEscalate is exempt from that park.
 func (o *run) runFix(ctx context.Context, req fixRequest) (bool, string, error) {
 	d := o.d
 	cfg := d.Cfg
 	findings := req.Findings
 
-	// Keyed on the BAR counter alone: a widened budget is not a reason to refuse
-	// to re-run the same model - running it wider is precisely the correction.
-	if !req.NoEscalate && o.fixBarSteps > 0 {
-		fp, rerr := o.resolveFixModel(ctx, req)
-		if rerr != nil || o.fixFailed[fp.Pick.Model] {
-			d.logCard(ctx, "%s", reviewParkNote(
-				fmt.Sprintf("review parked: the previous fix round %s and no other fix model is available (tried: %s) - outstanding findings:\n",
-					o.fixFailReason, strings.Join(sortedKeys(o.fixFailed), ", ")), findings))
+	// An applying pin runs every card fix round, so any failed round is the
+	// pin's. Keyed on the BAR counter alone: a widened budget is a reason to
+	// rerun the same model, not to refuse it.
+	if !req.NoEscalate && o.fixBarSteps > 0 && resolvePin(d.Registry, o.tc.ModelCoder) {
+		d.logCard(ctx, "%s", reviewParkNote(
+			fmt.Sprintf("review parked: the previous fix round on the pinned coder %s %s - outstanding findings:\n",
+				o.tc.ModelCoder, o.fixFailReason), findings))
 
-			if rerr != nil {
-				return false, "", fmt.Errorf("resolve fix model: %w", rerr)
-			}
-
-			return false, "", &ReviewParkedError{Reason: reviewParkedFixExhausted, NoModel: true}
-		}
+		return false, "", &ReviewParkedError{Reason: reviewParkedFixExhausted, NoModel: true}
 	}
 
 	if err := o.ledger.Check(); err != nil {
@@ -2038,7 +1991,7 @@ func (o *run) runFix(ctx context.Context, req fixRequest) (bool, string, error) 
 			fixVerifyLine(o.resolvedVerifyPlan()), o.tc.Title, o.taskDescription, findings)
 	}
 
-	model, args, ferr := o.runFixModel(ctx, prompt, req)
+	args, ferr := o.runFixModel(ctx, prompt, req)
 	response := o.fixResponseText(args)
 
 	// A cap is not a reason to throw the round's edits away. The model ran out of
@@ -2051,15 +2004,6 @@ func (o *run) runFix(ctx context.Context, req fixRequest) (bool, string, error) 
 
 	if ferr != nil && !errors.As(ferr, &mte) {
 		return false, "", ferr
-	}
-
-	// The slug is only ever recorded, never cleared: the next markFixFailed keys
-	// the exclusion set off it, and a value wiped to empty means the failed model
-	// is never excluded and the exhausted-fixers park can never trip. Guarded
-	// here rather than trusting every runFixModel return path, because that
-	// coupling is what produced the defect.
-	if model != "" {
-		o.lastFixModel = model
 	}
 
 	committed, err := o.commitFix(ctx, req, args)
@@ -2122,17 +2066,12 @@ func (o *run) commitFix(ctx context.Context, req fixRequest, args json.RawMessag
 }
 
 // markFixFailed records that the most recent fix round failed for the given
-// reason: its model is excluded from every later fix pick, and the next pick
-// climbs one bar rung.
-func (o *run) markFixFailed(reason string) {
-	if o.fixFailed == nil {
-		o.fixFailed = map[string]bool{}
-	}
-
-	if o.lastFixModel != "" {
-		o.fixFailed[o.lastFixModel] = true
-	}
-
+// reason: the next round's budget is sized one bar rung up, a pinned coder
+// parks on the next round (runFix), and the card's fix position moves one past
+// the coder-row entry that ran when coderMove allows it (not for a pin, the
+// channel default, a row of fewer than two entries or the last entry), and is
+// saved on the parent's marker.
+func (o *run) markFixFailed(ctx context.Context, reason string) {
 	// The floor and the bar step share one trigger, so the round that failed is
 	// the round the next one is sized against. Highest wins: a later failure at
 	// a weaker bar never lowers what an earlier one earned.
@@ -2140,103 +2079,79 @@ func (o *run) markFixFailed(reason string) {
 		o.lastFixBar = o.pendingFixBar
 	}
 
+	if pos, ok := o.coderMove(o.lastFixIdx, o.fixPos); ok {
+		o.fixPos = pos
+		o.saveFixPos(ctx)
+	}
+
 	o.fixBarSteps++
 	o.fixFailReason = reason
 }
 
-// fixExclusions is the fix pick's exclusion set: models proven incapable this
-// run plus models whose fix round failed.
-func (o *run) fixExclusions() map[string]bool {
-	out := make(map[string]bool, len(o.excluded)+len(o.fixFailed))
-	maps.Copy(out, o.excluded)
-	maps.Copy(out, o.fixFailed)
+// saveFixPos writes the card's fix position onto the parent's marker when the
+// stored value differs. It goes through o.body, the run's only copy of the
+// parent body: a write built from a fresh fetch would be overwritten by the
+// next recordSection push, and would drop any section whose own push failed.
+// Best-effort, like recordSection.
+func (o *run) saveFixPos(ctx context.Context) {
+	kv, _ := readMeta(o.body)
 
-	return out
-}
-
-// fixFailedVendors is the set of vendors behind the failed fix models, for the
-// escalated pick's vendor preference.
-func (o *run) fixFailedVendors() map[string]bool {
-	out := map[string]bool{}
-
-	for model := range o.fixFailed {
-		if v := o.d.Registry.Vendor(model); v != "" {
-			out[v] = true
-		}
+	v := strconv.Itoa(o.fixPos)
+	if kv[fixPosKey] == v {
+		return
 	}
 
-	return out
-}
+	kv[fixPosKey] = v
+	o.body = writeMeta(o.body, kv)
 
-// sortedKeys lists a set's members in a stable order for log lines.
-func sortedKeys(set map[string]bool) []string {
-	keys := slices.Collect(maps.Keys(set))
-	slices.Sort(keys)
-
-	return keys
-}
-
-// fixPick pairs a resolved fix-coder pick with the competing-pool report of
-// the selection that made it, so the caller's noteShortfall call can log the
-// pool beside the pick. A pin consults no rung and carries an empty report.
-type fixPick struct {
-	Pick      registry.Pick
-	Selection registry.SelectionReport
+	if err := o.d.Ops.UpdateCardBody(ctx, o.d.Cfg.CardID, o.body); err != nil {
+		slog.Warn("save card fix position failed",
+			"card_id", o.d.Cfg.CardID, "fix_position", o.fixPos, "error", err)
+	}
 }
 
 // resolveFixModel picks the coder model for the fix run: the card's coder pin
-// when it applies to the run's channel, else the best-value coder selection at this round's
-// fix bar (see fixSizing). Once the bar has climbed, the pick also prefers a
-// vendor that has not failed this card - unless the request declines to
-// escalate, which opts a call site out of the whole correction, the vendor
-// preference included.
-func (o *run) resolveFixModel(ctx context.Context, req fixRequest) (fixPick, error) {
-	tier := o.fixSizing(req).Bar
-
+// when it applies to the run's channel. Otherwise it walks the coder row with
+// only the in-run exclusion and the blacklist skipped and a window estimate of
+// estTokens, and falls back to the channel default when it is usable. A
+// subtask-scoped round (the pre-commit verify fix) walks from the subtask's
+// position; a card-scoped round from the card's fix position, which every
+// card fix seat shares, the cleanup pass and the authoritative fix included.
+// A fixer that failed this run is not skipped: the position has already moved
+// past it, and on the last entry it runs again.
+func (o *run) resolveFixModel(ctx context.Context, req fixRequest, estTokens int) (coderPick, error) {
 	if resolvePin(o.d.Registry, o.tc.ModelCoder) {
 		// A pinned model is returned even if it is in o.excluded: we never override
 		// an explicit operator pin with an auto-selected substitute. A pinned model
 		// that is harness-incapable therefore keeps being re-selected, exhausts the
 		// re-selection cap, and parks - the blacklist still records it.
-		return fixPick{Pick: offLadderPick(o.d.Registry, o.tc.ModelCoder, registry.RoleCoder, tier, registry.SourcePinned)}, nil
+		p := offLadderPick(o.d.Registry, o.tc.ModelCoder, registry.RoleCoder, o.fixSizing(req).Bar, registry.SourcePinned)
+
+		return coderPick{Pick: p, rowIdx: notARowEntry}, nil
 	}
 
 	if o.tc.ModelCoder != "" {
 		o.warnUnresolvablePin(ctx, "coder", o.tc.ModelCoder, "")
 	}
 
-	in := registry.SelectInput{
-		Role:    registry.RoleCoder,
-		Tier:    tier,
-		Exclude: o.fixExclusions(),
+	pos := o.fixPos
+	if req.Subtask != "" {
+		pos = req.Position
 	}
 
-	if req.NoEscalate || o.fixBarSteps == 0 {
-		return o.employableFixPick(o.d.Registry.SelectByComplexityReport(in))
-	}
-
-	// Escalating after a failed round: prefer a vendor that has not failed this
-	// card, and fall back to any vendor when that leaves only a failed model.
-	in.ExcludeVendors = o.fixFailedVendors()
-	if p, rep := o.d.Registry.SelectByComplexityReport(in); p.OK && !o.fixFailed[p.Model] {
-		return fixPick{Pick: p, Selection: rep}, nil
-	}
-
-	in.ExcludeVendors = nil
-
-	return o.employableFixPick(o.d.Registry.SelectByComplexityReport(in))
+	return employableFixPick(o.walkCoderRow(pos, o.excludedModels(), estTokens))
 }
 
-// employableFixPick converts the selector's refusal into a review park. The
+// employableFixPick converts a walk that found nothing into a review park. The
 // asymmetry with the coder path is deliberate: no coder means there is no work
 // at all, while the code a fix round would touch is already written and
 // pushed, so a human taking the card FROM REVIEW is the right destination.
-func (o *run) employableFixPick(p registry.Pick, rep registry.SelectionReport) (fixPick, error) {
-	if !p.OK {
-		return fixPick{}, &ReviewParkedError{Reason: reviewParkedNoFixModel, NoModel: true}
+func employableFixPick(p coderPick, ok bool) (coderPick, error) {
+	if !ok {
+		return coderPick{}, &ReviewParkedError{Reason: reviewParkedNoFixModel, NoModel: true}
 	}
 
-	return fixPick{Pick: p, Selection: rep}, nil
+	return p, nil
 }
 
 // fixRequest is one fix round's inputs. A struct rather than four positional
@@ -2256,22 +2171,27 @@ type fixRequest struct {
 	// its measurement row has to report that subtask's estimate rather than the
 	// card's. Both are empty on a card-scoped round (a review round or a gate
 	// round), which is what makes the round's scope readable off the row.
-	Subtask       string
-	PlannerBar    string
+	Subtask    string
+	PlannerBar string
+	// Position is the coder-row position a subtask-scoped round walks from:
+	// the subtask's own. Unused on a card-scoped round.
+	Position      int
 	Authoritative bool
 	// NoEscalate marks a call site that must neither climb the counters nor be
 	// refused by the exhausted-fixers park: the post-approval cleanup pass runs
 	// at the un-escalated sizing on a card that has already been approved, and
-	// must still run on a card whose earlier rounds failed.
+	// must still run on a card whose earlier rounds failed. Its model is the
+	// card's current fix position, as for every card fix seat.
 	NoEscalate bool
 	// Gate names the pr_gates gate a round fixes for ("CI", "Copilot review");
 	// empty on every other round. See commitFix.
 	Gate string
 }
 
-// fixBarBase is the bar this round starts from, before any correction. The
-// authoritative pass runs one tier above the card, at least complex: it is the
-// last chance before a park, and a stated policy rule is legitimate on a
+// fixBarBase is the bar this round starts from, before any correction. The bar
+// sizes the round's turn budget; it does not pick the model. The authoritative
+// pass sizes its fix one tier above the card, at least complex: it is the last
+// chance before a park, and a stated policy rule is legitimate on a
 // JUDGMENT-shaped call where nothing in the run measures the right answer. A
 // critical finding floors the bar at the card's here because the synthesizer
 // never sees the card tier, so it cannot apply that floor to the fix_tier it
@@ -2304,11 +2224,11 @@ func (o *run) fixBarBase(req fixRequest) registry.Tier {
 // at complex or above, keeps its wider window.
 //
 // The two axes stay separate in the direction that matters: a turn cap widens
-// the budget and never touches the bar, so running out of room can never buy a
-// more expensive model. The reverse direction is this system's own seeding rule
-// - seedSizing derives the budget from the bar, which is why a complex card
-// opens on a wider window in the first place - so a climbed bar carries its
-// window with it.
+// the budget and never touches the bar or the fix position, so running out of
+// room can never buy a different model. The reverse direction is this
+// system's own seeding rule - seedSizing derives the budget from the bar,
+// which is why a complex card opens on a wider window in the first place - so
+// a climbed bar carries its window with it.
 func (o *run) fixSizing(req fixRequest) sizing {
 	base := o.fixBarBase(req)
 	s := sizing{Bar: base, Budget: seedBudgetStep(base)}
@@ -2343,13 +2263,14 @@ func (o *run) fixSizing(req fixRequest) sizing {
 }
 
 // markFixCapped records that the most recent fix round ran out of turns,
-// without adding the model to fixFailed - it ran out of room, not shown to be
-// too weak. fixCapReason (kept separate from fixFailReason) keeps the card
-// log from reporting a cap as a bar escalation or an exhausted fix pool. The
-// quality verdict is deferred, not waived: the review loop's fixCappedPending
-// flag escalates the bar as well when the capped round still leaves the
-// verify red, because a full budget spent and a broken tree left behind is
-// quality evidence on top of volume evidence.
+// without charging a failed round - it ran out of room, not shown to be too
+// weak, so the fix position does not move and a pin does not park.
+// fixCapReason (kept separate from fixFailReason) keeps the card log from
+// reporting a cap as a failed round. The quality verdict is deferred, not waived:
+// the review loop's fixCappedPending flag charges a failed round
+// (markFixFailed) when the capped round still leaves the verify red, because a
+// full budget spent and a broken tree left behind is quality evidence on top
+// of volume evidence.
 func (o *run) markFixCapped() {
 	o.fixBudgetSteps++
 	o.fixCapReason = "hit its turn cap"
@@ -2800,22 +2721,15 @@ func skillToolSlice(t tools.Tool) []tools.Tool {
 
 // panelSummary renders a review panel for the card log. Three identical slugs
 // printed bare are indistinguishable from three independent judgements, and
-// the synthesizer reads agreement as signal - so each seat carries the bar it
-// actually met, whether it fell short of the bar the panel asked for, whether
-// it came from an operator pin, and whether it merely repeats the seat above.
+// the synthesizer reads agreement as signal - so each seat says whether it
+// came from an operator pin and whether it merely repeats an earlier seat.
 func panelSummary(panel []registry.Pick) string {
 	seats := make([]string, 0, len(panel))
 
 	for _, p := range panel {
-		var seat string
-
-		switch {
-		case p.Source == registry.SourcePinned:
-			seat = p.Model + " (pinned)"
-		case p.AtBar():
-			seat = p.Model + "@" + string(p.MetTier)
-		default:
-			seat = fmt.Sprintf("%s@%s (below %s)", p.Model, metTierLabel(p), p.RequestedTier)
+		seat := p.Model
+		if p.Source == registry.SourcePinned {
+			seat += " (pinned)"
 		}
 
 		if p.Duplicate {
@@ -2836,17 +2750,4 @@ func shortSHA(s string) string {
 	}
 
 	return s[:7]
-}
-
-// panelBelowBar reports that not one seat cleared the tier the panel asked
-// for. An operator pin exempts the panel: a pin is an explicit choice carrying
-// no measured prior, so it has no shortfall to report.
-func panelBelowBar(panel []registry.Pick) bool {
-	for _, p := range panel {
-		if p.Source == registry.SourcePinned || p.AtBar() {
-			return false
-		}
-	}
-
-	return true
 }

@@ -99,6 +99,32 @@ func TestReadMetaIsTotal(t *testing.T) {
 	}
 }
 
+// A row position is read off a body a human can edit, so like the sizing it
+// never fails: anything that is not a non-negative integer is the first entry.
+func TestReadPosIsTotal(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"no marker", "Do the thing.", 0},
+		{"key missing", "<!-- cm:meta bar=complex budget=2 -->\n", 0},
+		{"set", "<!-- cm:meta bar=complex budget=2 coder=2 -->\n", 2},
+		{"zero", "<!-- cm:meta coder=0 -->\n", 0},
+		{"empty", "<!-- cm:meta coder= -->\n", 0},
+		{"garbage", "<!-- cm:meta coder=two -->\n", 0},
+		{"negative", "<!-- cm:meta coder=-3 -->\n", 0},
+		{"past any row", "<!-- cm:meta coder=99 -->\n", 99},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kv, _ := readMeta(tc.body)
+			assert.Equal(t, tc.want, readPos(kv, coderPosKey))
+		})
+	}
+}
+
 // A later stage adds keys to this marker. A writer that re-serialises only the
 // keys it understands silently deletes them - and the writers that run most
 // often are the escalation paths, i.e. exactly the rows a later analysis needs.
@@ -243,12 +269,13 @@ func TestSeedSubtaskSizing(t *testing.T) {
 	}
 }
 
-// An escalated fix round exists to reach a STRONGER model than the round that
-// failed. The synthesizer names a fix_tier per round, so a later verdict can
-// name a weaker one than the failed round actually ran at; without a floor the
-// escalation then climbs from that weaker base and hands the harder problem a
-// weaker fixer. The floor applies only where the correction does: the base
-// round and the no-escalate cleanup pass keep the per-round tier as-is.
+// A round after a failed fix round is sized at least one bar rung above the
+// bar the failed round ran at. The synthesizer names a fix_tier per round, so a
+// later verdict can name a weaker one than the failed round actually ran at;
+// without a floor the climb then starts from that weaker base and hands the
+// harder problem a narrower turn budget. The floor applies only where the
+// correction does: the base round and the no-escalate cleanup pass keep the
+// per-round tier as-is.
 func TestFixSizingNeverEscalatesBelowTheBarThatFailed(t *testing.T) {
 	o := &run{cardSizing: sizing{Bar: registry.TierModerate}}
 	o.fixBarSteps = 1
@@ -327,7 +354,7 @@ func TestFixSizingFloorRisesOnlyWhenTheRoundFailed(t *testing.T) {
 		o := &run{cardSizing: sizing{Bar: registry.TierModerate}}
 		o.pendingFixBar = registry.TierComplex
 
-		o.markFixFailed("left the verify red")
+		o.markFixFailed(t.Context(), "left the verify red")
 
 		assert.Equal(t, registry.TierComplex, o.lastFixBar)
 		assert.Equal(t, registry.TierCritical, o.fixSizing(fixRequest{Round: 2, FixTier: "simple"}).Bar)

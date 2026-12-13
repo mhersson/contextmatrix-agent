@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	"github.com/mhersson/contextmatrix-harness/harness"
 	"github.com/mhersson/contextmatrix-harness/llm"
 	"github.com/mhersson/contextmatrix-harness/tools"
+	protocol "github.com/mhersson/contextmatrix-protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -58,8 +61,8 @@ func (s *scriptedEngine) run(_ context.Context, cfg mob.EngineConfig, t mob.Topi
 	return out, err
 }
 
-// mobTestRun builds a run with the reviewer-qualifying registry (seat
-// selection needs reviewer priors) and the given mob session config.
+// mobTestRun builds a run on reviewerRegistry, whose reviewer row seats the
+// discussions, and the given mob session config.
 func mobTestRun(ops *fakeOps, mobCfg MobConfig, maxCost float64) *run {
 	d := Deps{
 		Ops:       ops,
@@ -110,15 +113,12 @@ func TestBuildEngineConfigPlanTopic(t *testing.T) {
 
 	require.Len(t, cfg.Seats, 3)
 
-	seen := map[string]bool{}
-
 	for i, s := range cfg.Seats {
 		assert.Equal(t, "seat-"+string(rune('1'+i)), s.Name)
 		assert.Equal(t, planLenses[i], s.Lens)
-		assert.NotEmpty(t, s.Model)
-		assert.False(t, seen[s.Model], "seat models must be distinct while the pool lasts")
-		seen[s.Model] = true
 	}
+
+	assert.Equal(t, []string{"rev/alpha", "rev/beta", "rev/gamma"}, seatModels(cfg), "the reviewer row fills the seats in order")
 
 	require.Len(t, cfg.Guests, 1)
 	assert.Equal(t, mob.GuestSeat{Name: "laptop", URL: "http://10.0.0.5:8484", Token: "tok"}, cfg.Guests[0])
@@ -131,43 +131,129 @@ func TestBuildEngineConfigPlanTopic(t *testing.T) {
 	assert.NotNil(t, cfg.Emit)
 }
 
-func TestBuildEngineConfigReviewExcludesCoderModels(t *testing.T) {
-	ops := &fakeOps{}
-	o := mobTestRun(ops, MobConfig{Participants: 3, Review: true, Rounds: 2, BudgetFactor: 0.75}, 2.0)
-	o.coderModels = map[string]bool{"rev/alpha": true}
+// seatModels lists an engine config's seat models in seat order.
+func seatModels(cfg mob.EngineConfig) []string {
+	models := make([]string, len(cfg.Seats))
+	for i, s := range cfg.Seats {
+		models[i] = s.Model
+	}
 
-	topic := mob.Topic{Kind: "review", Lenses: reviewLenses[:3], Rounds: 1, Blind: true}
+	return models
+}
 
-	cfg, ok := buildEngineConfig(context.Background(), o, topic, "b")
-	require.True(t, ok)
+// TestBuildEngineConfigSeatsPreferModelsThatDidNotWriteTheCode: review and
+// checkpoint seats fill from the reviewer row's entries that did not write this
+// run's code, and seat the writers only when nothing else may run, saying so
+// once per topic kind. A plan topic has no code to judge, so it seats the
+// writers in row order without a line.
+func TestBuildEngineConfigSeatsPreferModelsThatDidNotWriteTheCode(t *testing.T) {
+	const (
+		alpha, beta, gamma, delta = "rev/alpha", "rev/beta", "rev/gamma", "rev/delta"
+		def                       = "default/model"
+	)
 
-	require.Len(t, cfg.Seats, 3)
+	tests := []struct {
+		name          string
+		kind          string
+		row           []string
+		coders        map[string]bool
+		want          []string
+		wantCoderOnly int
+	}{
+		{name: "review: a writer is not seated", kind: "review", row: revRow, coders: map[string]bool{alpha: true}, want: []string{beta, gamma, delta}},
+		{name: "checkpoint: a writer is not seated", kind: "checkpoint", row: revRow, coders: map[string]bool{alpha: true}, want: []string{beta, gamma, delta}},
+		{
+			name: "review: the others repeat before a writer is seated", kind: "review", row: []string{alpha, beta, gamma},
+			coders: map[string]bool{alpha: true}, want: []string{beta, gamma, beta},
+		},
+		{
+			name: "review: the row's only entry wrote the code", kind: "review", row: []string{alpha},
+			coders: map[string]bool{alpha: true}, want: []string{alpha, alpha, alpha}, wantCoderOnly: 1,
+		},
+		{
+			name: "checkpoint: every entry wrote the code", kind: "checkpoint", row: []string{alpha, beta},
+			coders: map[string]bool{alpha: true, beta: true}, want: []string{alpha, beta, alpha}, wantCoderOnly: 1,
+		},
+		{
+			name: "review: the channel default wrote the code", kind: "review",
+			coders: map[string]bool{def: true}, want: []string{def, def, def}, wantCoderOnly: 1,
+		},
+		{name: "plan: a writer is seated in row order", kind: "plan", row: revRow, coders: map[string]bool{alpha: true}, want: []string{alpha, beta, gamma}},
+		{name: "plan: a writer-only row is seated without a line", kind: "plan", row: []string{alpha}, coders: map[string]bool{alpha: true}, want: []string{alpha, alpha, alpha}},
+	}
 
-	for _, s := range cfg.Seats {
-		assert.NotEqual(t, "rev/alpha", s.Model, "review seats must exclude the models that coded the card")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ops := &fakeOps{}
+			o := mobTestRun(ops, MobConfig{Participants: 3, Plan: true, Review: true, Rounds: 1, BudgetFactor: 0.75}, 2.0)
+			o.d.Registry = reviewerRowRegistry(nil, tt.row...)
+			o.coderModels = maps.Clone(tt.coders)
+
+			lenses := reviewLenses[:3]
+			if tt.kind == "plan" {
+				lenses = planLenses[:3]
+			}
+
+			// Two discussions of the same kind, as two review rounds would
+			// convene: the line is written once.
+			for range 2 {
+				cfg, ok := buildEngineConfig(context.Background(), o, mob.Topic{Kind: tt.kind, Lenses: lenses, Rounds: 1}, "b")
+				require.True(t, ok)
+				assert.Equal(t, tt.want, seatModels(cfg))
+			}
+
+			assert.Equal(t, tt.wantCoderOnly, countCall(ops.logs, fmt.Sprintf(mobCoderOnlyFallbackLog, tt.kind, tt.want[0])))
+		})
 	}
 }
 
-// TestBuildEngineConfigExcludesASeatTheBriefingCannotFit pins the fix for the
-// failed-mob-pays-twice case: a briefing too large for a candidate's context
-// window must exclude that candidate from seat selection, exactly like the
-// solo review panel's estimateTokens(diff) sizing (reviewPanel in review.go).
-// Without this, a large branch briefing blows a seated model's window, the
-// discussion fails, and the round pays for both the failed mob attempt and
-// the solo fallback fan-out.
-func TestBuildEngineConfigExcludesASeatTheBriefingCannotFit(t *testing.T) {
+// TestBuildEngineConfigCoderOnlyLineIsPerTopicKind: the coder-only line is
+// written once per topic kind, so a checkpoint after a review discussion says
+// so again, and neither swallows the review panel's own line.
+func TestBuildEngineConfigCoderOnlyLineIsPerTopicKind(t *testing.T) {
+	const alpha = "rev/alpha"
+
 	ops := &fakeOps{}
 	o := mobTestRun(ops, MobConfig{Participants: 2, Review: true, Rounds: 1, BudgetFactor: 0.75}, 2.0)
-	o.d.Registry = registry.NewRegistryFromParts(
+	o.d.Registry = reviewerRowRegistry(nil, alpha)
+	o.coderModels = map[string]bool{alpha: true}
+
+	for _, kind := range []string{"review", "checkpoint", "review"} {
+		_, ok := buildEngineConfig(context.Background(), o, mob.Topic{Kind: kind, Lenses: reviewLenses[:2], Rounds: 1}, "b")
+		require.True(t, ok)
+	}
+
+	o.reviewPanel(context.Background(), 0)
+
+	assert.Equal(t, 1, countCall(ops.logs, fmt.Sprintf(mobCoderOnlyFallbackLog, "review", alpha)))
+	assert.Equal(t, 1, countCall(ops.logs, fmt.Sprintf(mobCoderOnlyFallbackLog, "checkpoint", alpha)))
+	assert.Equal(t, 1, countCall(ops.logs, fmt.Sprintf(reviewCoderOnlyFallbackLog, alpha)))
+}
+
+// windowRowRegistry is an endpoint registry whose reviewer row is
+// [small/window (40000 tokens), large/window (200000 tokens)], with no channel
+// default.
+func windowRowRegistry() *registry.Registry {
+	return registry.NewRegistryFromParts(
 		llm.Catalog{
 			{ID: "small/window", ContextLength: 40000, SupportedParameters: []string{"tools"}},
 			{ID: "large/window", ContextLength: 200000, SupportedParameters: []string{"tools"}},
 		},
-		registry.Priors{Models: map[string]registry.PriorEntry{
-			"small/window": reviewerPrior(0.90),
-			"large/window": reviewerPrior(0.88),
-		}},
-		nil, nil, "")
+		registry.Priors{}, nil, nil, "").
+		WithRow(registry.RoleReviewer, modelRow("small/window", "large/window"))
+}
+
+// TestBuildEngineConfigExcludesASeatTheBriefingCannotFit pins the fix for the
+// failed-mob-pays-twice case: a row entry whose known window cannot hold the
+// briefing is not seated, exactly like the solo review panel's
+// estimateTokens(diff) sizing (reviewPanel in review.go). Without this, a
+// large branch briefing blows a seated model's window, the discussion fails,
+// and the round pays for both the failed mob attempt and the solo fallback
+// fan-out.
+func TestBuildEngineConfigExcludesASeatTheBriefingCannotFit(t *testing.T) {
+	ops := &fakeOps{}
+	o := mobTestRun(ops, MobConfig{Participants: 2, Review: true, Rounds: 1, BudgetFactor: 0.75}, 2.0)
+	o.d.Registry = windowRowRegistry()
 
 	// estimateTokens(briefing) = len/4 + 24000 = 124000: over small/window's
 	// 40000 but within large/window's 200000.
@@ -177,37 +263,22 @@ func TestBuildEngineConfigExcludesASeatTheBriefingCannotFit(t *testing.T) {
 
 	cfg, ok := buildEngineConfig(context.Background(), o, topic, "b")
 	require.True(t, ok)
-	require.Len(t, cfg.Seats, 2)
-
-	for _, s := range cfg.Seats {
-		assert.NotEqual(t, "small/window", s.Model, "a seat whose window cannot hold the briefing must not be seated")
-	}
+	assert.Equal(t, []string{"large/window", "large/window"}, seatModels(cfg))
 }
 
 // TestBuildEngineConfigSeatsUnchangedWhenBriefingFits guards against the
-// EstTokens plumbing over-filtering: a briefing that fits every candidate's
-// window must not change seat selection from the unsized behavior.
+// window fit over-filtering: a briefing that fits every entry's window seats
+// the row in order.
 func TestBuildEngineConfigSeatsUnchangedWhenBriefingFits(t *testing.T) {
 	ops := &fakeOps{}
 	o := mobTestRun(ops, MobConfig{Participants: 2, Review: true, Rounds: 1, BudgetFactor: 0.75}, 2.0)
-	o.d.Registry = registry.NewRegistryFromParts(
-		llm.Catalog{
-			{ID: "small/window", ContextLength: 40000, SupportedParameters: []string{"tools"}},
-			{ID: "large/window", ContextLength: 200000, SupportedParameters: []string{"tools"}},
-		},
-		registry.Priors{Models: map[string]registry.PriorEntry{
-			"small/window": reviewerPrior(0.90),
-			"large/window": reviewerPrior(0.88),
-		}},
-		nil, nil, "")
+	o.d.Registry = windowRowRegistry()
 
 	topic := mob.Topic{Kind: "review", Briefing: "small review briefing", Lenses: reviewLenses[:2], Rounds: 1, Blind: true}
 
 	cfg, ok := buildEngineConfig(context.Background(), o, topic, "b")
 	require.True(t, ok)
-	require.Len(t, cfg.Seats, 2)
-
-	assert.Equal(t, "small/window", cfg.Seats[0].Model, "the higher-prior model still takes the first seat when its window fits")
+	assert.Equal(t, []string{"small/window", "large/window"}, seatModels(cfg))
 }
 
 func TestBuildEngineConfigPlanExcludesIncapableModels(t *testing.T) {
@@ -263,9 +334,9 @@ func TestMobDiscussQuorumFallback(t *testing.T) {
 }
 
 // TestMobDiscussNoPanelSelectableRunsSolo pins that a discussion panel with
-// nothing selectable at all - no prior clears any bar and there is no
-// capable default - degrades to solo like any other engine failure, instead
-// of indexing into a short seat slice.
+// nothing selectable at all - no reviewer row and no channel default -
+// degrades to solo like any other engine failure, instead of indexing into a
+// short seat slice.
 func TestMobDiscussNoPanelSelectableRunsSolo(t *testing.T) {
 	ops := &fakeOps{}
 	o := mobTestRun(ops, MobConfig{Participants: 2, Plan: true, Rounds: 2, BudgetFactor: 0.75}, 2.0)
@@ -648,35 +719,85 @@ func TestMobSeatRunnerReplaysReasoningOnlyToTheSeatsModel(t *testing.T) {
 
 // TestBuildEngineConfigContinuesSoloWhenNoSeatIsSelectable pins mob's refusal
 // arm: a discussion is an enhancement over the normal path, so a topic that
-// cannot be seated at all falls back to it instead of failing the run.
+// cannot be seated at all falls back to it instead of failing the run. It goes
+// solo only when neither the reviewer row nor the channel default may run;
+// when the row gives nothing, the channel default fills every seat.
 func TestBuildEngineConfigContinuesSoloWhenNoSeatIsSelectable(t *testing.T) {
-	ops := &fakeOps{}
-	o := mobTestRun(ops, MobConfig{Participants: 3, Plan: true, Rounds: 2, BudgetFactor: 0.75}, 2.0)
-	o.d.Registry = registry.NewRegistryFromParts(llm.Catalog{}, registry.Priors{}, nil, nil, "")
+	const (
+		alpha = "rev/alpha"
+		def   = "default/model"
+	)
 
-	_, ok := buildEngineConfig(context.Background(), o, mob.Topic{Kind: "plan", Lenses: planLenses[:3], Rounds: 2}, "b")
-	assert.False(t, ok, "an unseatable topic continues on the normal path")
+	tests := []struct {
+		name      string
+		reg       *registry.Registry
+		excluded  map[string]bool
+		wantOK    bool
+		wantSeats []string
+	}{
+		{name: "no reviewer row and no channel default", reg: registry.NewRegistryFromParts(llm.Catalog{}, registry.Priors{}, nil, nil, "")},
+		{name: "the entry and the channel default are excluded", reg: reviewerRowRegistry(nil, alpha), excluded: map[string]bool{alpha: true, def: true}},
+		{name: "the entry and the channel default are blacklisted", reg: reviewerRowRegistry([]string{alpha, def}, alpha)},
+		{name: "no reviewer row: the channel default seats", reg: reviewerRowRegistry(nil), wantOK: true, wantSeats: []string{def, def, def}},
+		{
+			name: "no usable entry: the channel default seats", reg: reviewerRowRegistry(nil, alpha), excluded: map[string]bool{alpha: true},
+			wantOK: true, wantSeats: []string{def, def, def},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ops := &fakeOps{}
+			o := mobTestRun(ops, MobConfig{Participants: 3, Plan: true, Rounds: 2, BudgetFactor: 0.75}, 2.0)
+			o.d.Registry = tt.reg
+			o.excluded = maps.Clone(tt.excluded)
+
+			cfg, ok := buildEngineConfig(context.Background(), o, mob.Topic{Kind: "plan", Lenses: planLenses[:3], Rounds: 2}, "b")
+			require.Equal(t, tt.wantOK, ok)
+
+			if ok {
+				assert.Equal(t, tt.wantSeats, seatModels(cfg))
+			}
+		})
+	}
 }
 
 // TestBuildEngineConfigRecordsADependentDiscussion pins the degenerate case
 // the old short-panel guard could never catch: the panel is always n seats, so
-// seats that collapse onto one model look like a full discussion while being
-// one model talking to itself.
+// a short reviewer row repeats its entries in order, and seats that share a
+// model look like a full discussion while not being one. The card says so
+// once per topic kind and distinct count.
 func TestBuildEngineConfigRecordsADependentDiscussion(t *testing.T) {
-	ops := &fakeOps{}
-	o := mobTestRun(ops, MobConfig{Participants: 3, Plan: true, Rounds: 2, BudgetFactor: 0.75}, 2.0)
-	// One employable model for the reviewer role, so every seat repeats it.
-	o.d.Registry = registry.NewRegistryFromParts(
-		llm.Catalog{{ID: "only/reviewer", ContextLength: 200000, SupportedParameters: []string{"tools"}}},
-		registry.Priors{Models: map[string]registry.PriorEntry{"only/reviewer": reviewerPrior(0.90)}},
-		nil, nil, "")
+	const alpha, beta, gamma = "rev/alpha", "rev/beta", "rev/gamma"
 
-	cfg, ok := buildEngineConfig(context.Background(), o, mob.Topic{Kind: "plan", Lenses: planLenses[:3], Rounds: 2}, "b")
-	require.True(t, ok, "a collapsed panel still seats the discussion")
-	require.Len(t, cfg.Seats, 3)
+	tests := []struct {
+		name         string
+		row          []string
+		want         []string
+		wantDistinct int
+		wantLines    int
+	}{
+		{name: "a two-entry row repeats in order", row: []string{alpha, beta}, want: []string{alpha, beta, alpha}, wantDistinct: 2, wantLines: 1},
+		{name: "a one-entry row repeats its entry", row: []string{gamma}, want: []string{gamma, gamma, gamma}, wantDistinct: 1, wantLines: 1},
+		{name: "a full row seats distinct models", row: revRow, want: []string{alpha, beta, gamma}, wantDistinct: 3},
+	}
 
-	assert.True(t, ops.loggedContains("not fully independent"),
-		"a discussion whose seats share a model must say so; logs=%v", ops.logs)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ops := &fakeOps{}
+			o := mobTestRun(ops, MobConfig{Participants: 3, Plan: true, Rounds: 2, BudgetFactor: 0.75}, 2.0)
+			o.d.Registry = reviewerRowRegistry(nil, tt.row...)
+
+			for range 2 {
+				cfg, ok := buildEngineConfig(context.Background(), o, mob.Topic{Kind: "plan", Lenses: planLenses[:3], Rounds: 2}, "b")
+				require.True(t, ok)
+				assert.Equal(t, tt.want, seatModels(cfg))
+			}
+
+			assert.Equal(t, tt.wantLines, countCall(ops.logs, fmt.Sprintf(mobDependentLog, "plan", 3, tt.wantDistinct)))
+			assert.Len(t, ops.logs, tt.wantLines, "no other card line")
+		})
+	}
 }
 
 func TestMobRunsRouteThroughTheExecutor(t *testing.T) {
@@ -730,6 +851,43 @@ func TestMobRunsRouteThroughTheExecutor(t *testing.T) {
 		assert.Empty(t, rec.runs[0].Registry.All())
 		assert.Equal(t, mobModeratorMaxTurns, rec.runs[0].Config.MaxTurns)
 	})
+}
+
+// TestMobSeatsRunAtTheReviewerRowsEffort: on Claude Code a seat's run and its
+// backstop call carry the reviewer row's effort, and the moderator keeps the
+// orchestrator row's.
+func TestMobSeatsRunAtTheReviewerRowsEffort(t *testing.T) {
+	reg, faults := registry.FromSelection(&protocol.SelectionContext{
+		Rows: &protocol.ModelRows{
+			Orchestrator: protocol.ModelRow{Models: []string{"opus"}, Effort: "high"},
+			Reviewer:     protocol.ModelRow{Models: []string{"sonnet", "fable"}, Effort: "max"},
+		},
+	}, "haiku", false, true)
+	require.Empty(t, faults)
+
+	rec := &recordingExec{results: []execResult{done(""), done("late"), done("VERDICT")}}
+	o := mobTestRun(&fakeOps{}, MobConfig{Participants: 2, Plan: true}, 0)
+	o.d.Registry = reg
+	o.d.Cfg.ClaudeCode = true
+	o.d.Executor = rec
+
+	cfg, ok := buildEngineConfig(t.Context(), o, mob.Topic{Kind: "plan", Lenses: planLenses[:2], Rounds: 1}, "b")
+	require.True(t, ok)
+	require.Equal(t, []string{"sonnet", "fable"}, seatModels(cfg))
+
+	out, _, err := cfg.Runner(t.Context(), cfg.Seats[0], nil, "brief")
+	require.NoError(t, err)
+	require.Equal(t, "late", out, "the empty seat run went to the backstop")
+
+	_, _, _, err = cfg.Moderate(t.Context(), "synthesize")
+	require.NoError(t, err)
+
+	require.Len(t, rec.runs, 3)
+
+	for i, want := range []struct{ model, effort string }{{"sonnet", "max"}, {"sonnet", "max"}, {"opus", "high"}} {
+		assert.Equal(t, want.model, rec.runs[i].Config.Model, "run %d", i)
+		assert.Equal(t, want.effort, rec.runs[i].Effort, "run %d", i)
+	}
 }
 
 func claudeSeatRun(t *testing.T, rec *recordingExec, claude bool) mob.SeatRunner {

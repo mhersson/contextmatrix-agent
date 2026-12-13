@@ -319,7 +319,7 @@ func TestAuthoritativeReviewApprovalRecorded(t *testing.T) {
 
 	// Send the run to the authoritative pass directly.
 	plan := verifyPlan{}
-	err := o.authoritativeReview(context.Background(), plan, 2)
+	err := o.authoritativeReview(context.Background(), plan, 2, false)
 	require.NoError(t, err)
 
 	body := ops.bodyFor("CARD-1")

@@ -76,9 +76,8 @@ func selectionsForPhase(sels []modelSelection, phase string) []modelSelection {
 	return out
 }
 
-// coderPriorRegistry has one catalogued coder model whose prior clears every
-// bar up to complex, so a coder selection is a real ladder pick rather than
-// the capable default.
+// coderPriorRegistry has one catalogued coder model, the coder row's only
+// entry, so a coder selection is a row pick rather than the channel default.
 func coderPriorRegistry() *registry.Registry {
 	strong := 0.90
 	priors := registry.Priors{
@@ -89,12 +88,13 @@ func coderPriorRegistry() *registry.Registry {
 		{ID: "pinned/model", ContextLength: 200000, SupportedParameters: []string{"tools"}},
 	}
 
-	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "default/model")
+	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "default/model").
+		WithRow(registry.RoleCoder, modelRow("coder/strong"))
 }
 
-// offCatalogDefaultRegistry gives the operator a capable default the live
-// catalog does not carry, and a catalogue with no priors, so every selection
-// walks the whole ladder dry and lands on that default.
+// offCatalogDefaultRegistry gives the operator a channel default the model
+// list does not carry, and no coder row, so every coder selection lands on
+// that default.
 func offCatalogDefaultRegistry(capable string) *registry.Registry {
 	return registry.NewRegistryFromParts(llm.Catalog{
 		{ID: "cat/model", ContextLength: 131072, SupportedParameters: []string{"tools"}},
@@ -103,7 +103,7 @@ func offCatalogDefaultRegistry(capable string) *registry.Registry {
 
 // TestCoderSelectionReachesTheTranscript is the core of this event: a subtask
 // coder run must record, on the transcript alone, which model ran, for which
-// subtask, at which tier, what that model was worth, and where it came from.
+// subtask, and where it came from. A row pick asks for no tier.
 func TestCoderSelectionReachesTheTranscript(t *testing.T) {
 	var transcript bytes.Buffer
 
@@ -122,12 +122,10 @@ func TestCoderSelectionReachesTheTranscript(t *testing.T) {
 	require.Len(t, sels, 1, "one coder attempt records exactly one selection")
 
 	assert.Equal(t, modelSelection{
-		Phase:         "coder",
-		Subtask:       "SUB-1",
-		Model:         "coder/strong",
-		Source:        "auto",
-		TierRequested: "simple",
-		MetTier:       "simple",
+		Phase:   "coder",
+		Subtask: "SUB-1",
+		Model:   "coder/strong",
+		Source:  "row",
 	}, sels[0])
 }
 
@@ -190,14 +188,14 @@ func TestPinnedCoderReportsPinSource(t *testing.T) {
 }
 
 // TestFallbackEqualToThePinIsNotReportedAsAPin is the guard against deriving
-// the source by comparing the chosen model to the pin string. The operator's
-// capable default and an unresolvable pin are the same slug here - exactly the
+// the source by comparing the chosen model to the pin string. The channel
+// default and an unresolvable pin are the same slug here - exactly the
 // collision that made the recorded runs unreadable - and the truth is that the
-// pin was rejected and the off-ladder default ran.
+// pin was rejected and the channel default ran.
 //
-// The ladder variant of this collision is unconstructible here: in these
-// fixtures every candidate the ladder can select is also in the model list, so
-// a pin naming it applies and never reaches the selector at all.
+// The row variant of this collision is unconstructible here: a row entry the
+// walk can run is in the model list, so a pin naming it applies and never
+// reaches the walk at all.
 func TestFallbackEqualToThePinIsNotReportedAsAPin(t *testing.T) {
 	var transcript bytes.Buffer
 
@@ -221,7 +219,8 @@ func TestFallbackEqualToThePinIsNotReportedAsAPin(t *testing.T) {
 }
 
 // TestReviewPanelSelectionsReachTheTranscript records one event per seat, so a
-// panel that collapsed onto one model is visible from the transcript.
+// panel that collapsed onto one model is visible from the transcript: each
+// names the reviewer-row entry the seat ran, with source row.
 func TestReviewPanelSelectionsReachTheTranscript(t *testing.T) {
 	var transcript bytes.Buffer
 
@@ -229,62 +228,13 @@ func TestReviewPanelSelectionsReachTheTranscript(t *testing.T) {
 	d.Emit = events.NewEmitter(nil, &transcript)
 	o := newReviewRun(d, cmclient.TaskContext{}, 0)
 
-	require.Len(t, o.reviewPanel(context.Background(), 1000, false), reviewPanelSize)
+	require.Len(t, o.reviewPanel(context.Background(), 1000), reviewPanelSize)
 
 	sels := selectionsForPhase(modelSelections(t, &transcript), "review panel")
 	require.Len(t, sels, reviewPanelSize, "every seat records its own selection")
 
-	for _, s := range sels {
-		assert.Equal(t, "moderate", s.TierRequested, "the panel sizes on the card tier")
-		assert.NotEmpty(t, s.Model)
-		assert.Empty(t, s.Subtask, "a card-level phase has no subtask")
-	}
-}
-
-// TestAuthoritativeReviewPanelRecordsItsEscalatedTier proves the requested tier
-// on the event is the one actually asked of the selector: one tier above the
-// card's and never below complex, critical capped at critical, on the selected
-// and the pinned path.
-func TestAuthoritativeReviewPanelRecordsItsEscalatedTier(t *testing.T) {
-	tests := []struct {
-		card string
-		want string
-	}{
-		{"simple", "complex"},
-		{"moderate", "complex"},
-		{"complex", "critical"},
-		{"critical", "critical"},
-	}
-
-	for _, tt := range tests {
-		for _, pinned := range []bool{false, true} {
-			name := tt.card
-			if pinned {
-				name += "/pinned"
-			}
-
-			t.Run(name, func(t *testing.T) {
-				var transcript bytes.Buffer
-
-				d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reviewerRegistry())
-				d.Emit = events.NewEmitter(nil, &transcript)
-				o := newReviewRun(d, cmclient.TaskContext{}, 0)
-				o.cardSizing = seedSizing(tt.card)
-
-				if pinned {
-					o.tc.ModelReviewer = "pinned/model"
-				}
-
-				o.reviewPanel(context.Background(), 1000, true)
-
-				sels := selectionsForPhase(modelSelections(t, &transcript), "review panel")
-				require.NotEmpty(t, sels)
-
-				for _, s := range sels {
-					assert.Equal(t, tt.want, s.TierRequested)
-				}
-			})
-		}
+	for i, want := range []string{"rev/alpha", "rev/beta", "rev/gamma"} {
+		assert.Equal(t, modelSelection{Phase: "review panel", Model: want, Source: "row"}, sels[i])
 	}
 }
 
@@ -298,7 +248,7 @@ func TestPinnedReviewPanelReachesTheTranscript(t *testing.T) {
 	o := newReviewRun(d, cmclient.TaskContext{}, 0)
 	o.tc.ModelReviewer = "pinned/model"
 
-	o.reviewPanel(context.Background(), 1000, false)
+	o.reviewPanel(context.Background(), 1000)
 
 	sels := selectionsForPhase(modelSelections(t, &transcript), "review panel")
 	require.Len(t, sels, reviewPanelSize)
@@ -309,22 +259,23 @@ func TestPinnedReviewPanelReachesTheTranscript(t *testing.T) {
 	}
 }
 
-// TestFixCoderSelectionReachesTheTranscript covers the fix round, whose tier is
-// the synthesizer's rather than the card's.
+// TestFixCoderSelectionReachesTheTranscript covers a card fix round: the
+// transcript names the coder-row entry at the card's fix position, with source
+// row, and asks for no tier.
 func TestFixCoderSelectionReachesTheTranscript(t *testing.T) {
 	var transcript bytes.Buffer
 
-	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{committed: true}, &planLLM{}, reviewerRegistry())
+	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{committed: true}, &planLLM{}, coderRowRegistry("coder/a", "coder/b"))
 	d.Emit = events.NewEmitter(nil, &transcript)
 	o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "review"}, 0)
+	o.fixPos = 1
 
-	_, _, err := o.runFixModel(context.Background(), "fix prompt", fixRequest{Round: 1, FixTier: "complex"})
+	_, err := o.runFixModel(context.Background(), "fix prompt", fixRequest{Round: 1, FixTier: "complex"})
 	require.NoError(t, err)
 
 	sels := selectionsForPhase(modelSelections(t, &transcript), "fix coder")
 	require.Len(t, sels, 1)
-	assert.Equal(t, "complex", sels[0].TierRequested)
-	assert.NotEmpty(t, sels[0].Model)
+	assert.Equal(t, modelSelection{Phase: "fix coder", Model: "coder/b", Source: "row"}, sels[0])
 }
 
 // TestSynthesisRowSelectionReachesTheTranscript covers an orchestrator seat's
@@ -346,7 +297,9 @@ func TestSynthesisRowSelectionReachesTheTranscript(t *testing.T) {
 	assert.Equal(t, "row", sels[0].Source)
 }
 
-// TestDiscussionPanelSelectionsReachTheTranscript covers the mob session seats.
+// TestDiscussionPanelSelectionsReachTheTranscript covers the mob session seats:
+// one event per seat, each naming the reviewer-row entry it ran, with source
+// row.
 func TestDiscussionPanelSelectionsReachTheTranscript(t *testing.T) {
 	var transcript bytes.Buffer
 
@@ -360,8 +313,8 @@ func TestDiscussionPanelSelectionsReachTheTranscript(t *testing.T) {
 	sels := selectionsForPhase(modelSelections(t, &transcript), "mob plan")
 	require.Len(t, sels, 3, "every discussion seat records its own selection")
 
-	for _, s := range sels {
-		assert.Equal(t, "complex", s.TierRequested)
+	for i, want := range []string{"rev/alpha", "rev/beta", "rev/gamma"} {
+		assert.Equal(t, modelSelection{Phase: "mob plan", Model: want, Source: "row"}, sels[i])
 	}
 }
 
@@ -423,13 +376,14 @@ func TestPromotedReviewGateRecordsNoSelection(t *testing.T) {
 		"no gate classification ran, so no gate model was selected")
 }
 
-// TestVerifyProposeSelectionReachesTheTranscript covers one of the three
-// selecting sites the brief did not name.
+// TestVerifyProposeSelectionReachesTheTranscript covers the verify proposer:
+// one card-level event naming the reviewer-row entry that ran, with source row.
 func TestVerifyProposeSelectionReachesTheTranscript(t *testing.T) {
 	var transcript bytes.Buffer
 
 	client := &planLLM{responses: []llm.Response{stopResp(`{"command":"cargo test"}`, 0.01)}}
 	o := newProposeRun(t, &fakeOps{}, client, t.TempDir())
+	o.d.Registry = reviewerRegistry()
 	o.d.Emit = events.NewEmitter(nil, &transcript)
 
 	_, err := o.proposeVerify(context.Background())
@@ -437,9 +391,7 @@ func TestVerifyProposeSelectionReachesTheTranscript(t *testing.T) {
 
 	sels := selectionsForPhase(modelSelections(t, &transcript), "verify propose")
 	require.Len(t, sels, 1)
-	assert.Equal(t, "simple", sels[0].TierRequested, "the proposal is a cheap read-only step")
-	assert.NotEmpty(t, sels[0].Model)
-	assert.Empty(t, sels[0].Subtask)
+	assert.Equal(t, modelSelection{Phase: "verify propose", Model: "rev/alpha", Source: "row"}, sels[0])
 }
 
 // TestEmitOrchestratorModelSelectionProvenance covers the provenance matrix of

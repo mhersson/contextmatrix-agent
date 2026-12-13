@@ -61,12 +61,13 @@ func (o *run) replays(model string) bool {
 }
 
 // spawnSubagents fans specs out, splitting them by replay decision because the
-// harness takes one replay setting per fan-out. Results keep spec order.
-func (o *run) spawnSubagents(ctx context.Context, client llm.LLM, root string, specs []harness.SubagentSpec, opts harness.SubagentOpts) ([]harness.SubagentResult, error) {
+// harness takes one replay setting per fan-out. effort is every child's Claude
+// Code effort, "" for the executor's own. Results keep spec order.
+func (o *run) spawnSubagents(ctx context.Context, client llm.LLM, root, effort string, specs []harness.SubagentSpec, opts harness.SubagentOpts) ([]harness.SubagentResult, error) {
 	// Replay is a harness-only setting, so Claude Code sends one fan-out: the
 	// panel's equal budget share is computed over every spec.
 	if o.d.Cfg.ClaudeCode {
-		return o.execFanout(ctx, FanoutRequest{Client: client, Root: root, Emit: o.d.Emit, Specs: specs, Opts: opts})
+		return o.execFanout(ctx, FanoutRequest{Client: client, Root: root, Emit: o.d.Emit, Specs: specs, Opts: opts, Effort: effort})
 	}
 
 	var on, off []int
@@ -87,7 +88,7 @@ func (o *run) spawnSubagents(ctx context.Context, client llm.LLM, root string, s
 	if len(on) == 0 || len(off) == 0 {
 		opts.ReplayReasoning = len(on) > 0
 
-		return o.execFanout(ctx, FanoutRequest{Client: client, Root: root, Emit: o.d.Emit, Specs: specs, Opts: opts})
+		return o.execFanout(ctx, FanoutRequest{Client: client, Root: root, Emit: o.d.Emit, Specs: specs, Opts: opts, Effort: effort})
 	}
 
 	results := make([]harness.SubagentResult, len(specs))
@@ -109,7 +110,7 @@ func (o *run) spawnSubagents(ctx context.Context, client llm.LLM, root string, s
 			side := opts
 			side.ReplayReasoning = n == 0
 
-			res, err := o.execFanout(ctx, FanoutRequest{Client: client, Root: root, Emit: o.d.Emit, Specs: sub, Opts: side})
+			res, err := o.execFanout(ctx, FanoutRequest{Client: client, Root: root, Emit: o.d.Emit, Specs: sub, Opts: side, Effort: effort})
 			errs[n] = err
 
 			for j, i := range idx {

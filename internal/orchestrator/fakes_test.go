@@ -71,8 +71,10 @@ type fakeOps struct {
 	bodyUpdates []string
 
 	// bodyByCard holds the most recent UpdateCardBody body per card ID, so
-	// tests can assert subtask vs parent bodies independently.
-	bodyByCard map[string]string
+	// tests can assert subtask vs parent bodies independently; bodyHistory
+	// holds every one, in order.
+	bodyByCard  map[string]string
+	bodyHistory map[string][]string
 
 	// IncrementReviewAttempts scripting: reviewAttempts seeds the counter; each
 	// call increments it and returns the new running total, mirroring the server
@@ -275,6 +277,12 @@ func (f *fakeOps) UpdateCardBody(_ context.Context, cardID, body string) error {
 	}
 
 	f.bodyByCard[cardID] = body
+
+	if f.bodyHistory == nil {
+		f.bodyHistory = map[string][]string{}
+	}
+
+	f.bodyHistory[cardID] = append(f.bodyHistory[cardID], body)
 	f.mu.Unlock()
 
 	f.record("UpdateCardBody:" + cardID)
@@ -301,6 +309,14 @@ func (f *fakeOps) bodyFor(cardID string) string {
 	defer f.mu.Unlock()
 
 	return f.bodyByCard[cardID]
+}
+
+// bodiesFor returns every UpdateCardBody body written for cardID, in order.
+func (f *fakeOps) bodiesFor(cardID string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return slices.Clone(f.bodyHistory[cardID])
 }
 
 func (f *fakeOps) TransitionCard(_ context.Context, cardID, state string) error {
@@ -1023,11 +1039,6 @@ func planTestRegistry() *registry.Registry {
 // modelRow is a row of models with no effort.
 func modelRow(models ...string) protocol.ModelRow {
 	return protocol.ModelRow{Models: models}
-}
-
-// coderPrior builds a PriorEntry with only the coder role scored.
-func coderPrior(v float64) registry.PriorEntry {
-	return registry.PriorEntry{Coder: &v}
 }
 
 // isolateVerify pins a run's verify plan to a resolved skip and marks the

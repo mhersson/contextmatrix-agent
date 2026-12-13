@@ -1,13 +1,12 @@
 // Package registry is the agent's model-selection seam. It owns the pick
-// vocabulary the orchestrator and worker use (Pick, PickSource, SeatReport)
-// and reads the run's selection from CM's SelectionContext (FromSelection) or
+// vocabulary the orchestrator uses (Pick, PickSource) and reads the run's
+// selection from CM's SelectionContext (FromSelection) or
 // from harness catalog parts in tests (NewRegistryFromParts): the per-role
 // model rows with the walk over them (rows.go), the model list that gives
 // context windows and, on the endpoint, whether a card pin applies
 // (PinApplies), and the blacklist. It also holds the shared tier selector from
-// contextmatrix-protocol/selection for the seats that still pick by tier;
-// legacy.go converts its picks to the agent's, and the per-role ladder
-// fallback is the agent policy on top of it.
+// contextmatrix-protocol/selection, which picks no seat; legacy.go wraps it,
+// and the per-role ladder fallback is the agent policy on top of it.
 package registry
 
 import (
