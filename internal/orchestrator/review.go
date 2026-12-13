@@ -977,13 +977,14 @@ func mergeFeedback(findings, feedback string) string {
 	return findings + "\n\nADDITIONAL HUMAN FEEDBACK:\n" + feedback
 }
 
-// authoritativeReview is the gated strong pass run at the review cliff instead of
-// parking on a cheap verdict: a strong, full-scope review; if it approves the
-// card finishes; if it confirms real issues, ONE full-scope fix (on the card's
-// current fix position, at a wider budget) and one strong re-review; still
-// failing → park with the strong findings. It never loops. fixRan is the
-// loop's flag for a fix that completed and committed on the round before the
-// cliff: this pass's gate judges it, as the loop's own gate would have.
+// authoritativeReview is the gated last pass run at the review cliff instead of
+// parking on a cheap verdict: a full-scope review on the same reviewer row as
+// every round; if it approves the card finishes; if it confirms real issues,
+// ONE full-scope fix (on the card's current fix position, at a wider budget)
+// and one full-scope re-review; still failing → park with its findings. It
+// never loops. fixRan is the loop's flag for a fix that completed and
+// committed on the round before the cliff: this pass's gate judges it, as the
+// loop's own gate would have.
 func (o *run) authoritativeReview(ctx context.Context, plan verifyPlan, round int, fixRan bool) error {
 	d := o.d
 
@@ -1084,7 +1085,7 @@ func (o *run) authoritativeReview(ctx context.Context, plan verifyPlan, round in
 	o.recordFixResponse(ctx, req, response)
 	o.recordLastFixBase(committed)
 
-	// One strong re-review of the full change.
+	// One re-review of the full change.
 	round2 := round + 1
 
 	findings2, _, approved2, vres2, fixes2, err := o.reviewRound(ctx, plan, round2, true)
@@ -1138,7 +1139,7 @@ func (o *run) authoritativeReview(ctx context.Context, plan verifyPlan, round in
 		return err
 	}
 
-	// Park with the strong findings. n is the persisted counter after both
+	// Park with the pass's findings. n is the persisted counter after both
 	// increments, and is the card's only visible record of how many rounds the
 	// configured cap actually bought. A discard changes what the park is handing
 	// over: the branch is mergeable, which is the first thing the operator needs
@@ -1396,8 +1397,8 @@ func (o *run) runSpecialists(ctx context.Context, authoritative bool) (string, e
 	cfg := d.Cfg
 
 	// The authoritative pass is FULL scope even when a delta snapshot exists: it
-	// re-widens to the base branch so the strong panel reviews the whole change,
-	// not just the latest increment.
+	// re-widens to the base branch so its panel reviews the whole change, not
+	// just the latest increment.
 	base := o.lastReviewBase
 	if base == "" || authoritative {
 		base = cfg.BaseBranch
@@ -1408,7 +1409,7 @@ func (o *run) runSpecialists(ctx context.Context, authoritative bool) (string, e
 		return "", fmt.Errorf("review diff: %w", err)
 	}
 
-	panel := o.reviewPanel(ctx, estimateTokens(diff), authoritative)
+	panel := o.reviewPanel(ctx, estimateTokens(diff))
 	if len(panel) == 0 {
 		d.logCard(ctx, "review: no model is selectable for the reviewer role - parking the card in review for a human")
 
@@ -1418,17 +1419,8 @@ func (o *run) runSpecialists(ctx context.Context, authoritative bool) (string, e
 	d.logCard(ctx, "review panel: %s", panelSummary(panel))
 
 	if distinct := registry.DistinctModels(panel); len(panel) > 1 && distinct < 2 &&
-		o.firstNote(fmt.Sprintf("panel-collapsed/%s/%d", panel[0].RequestedTier, distinct)) {
+		o.firstNote(fmt.Sprintf("panel-collapsed/%t/%d", authoritative, distinct)) {
 		d.logCard(ctx, "review panel collapsed to %d distinct model(s) - an approval from it is single-model evidence", distinct)
-	}
-
-	// The authoritative pass is the last thing before parking the card for a
-	// human. When no seat met the bar it asked for, the pass still RUNS -
-	// refusing would spend a whole run to say nothing - but the card records
-	// that the verdict came from an under-powered panel.
-	if authoritative && panelBelowBar(panel) && o.firstNote("authoritative-below-bar") {
-		d.logCard(ctx, "authoritative review ran below its bar: no seat cleared %s, and the panel held %d distinct model(s) - the verdict stands, weigh it accordingly",
-			panel[0].RequestedTier, registry.DistinctModels(panel))
 	}
 
 	lenses := o.panelLenses()
@@ -1460,7 +1452,7 @@ func (o *run) runSpecialists(ctx context.Context, authoritative bool) (string, e
 		client = progressClient{LLM: d.Client, onDelta: o.progress.onDelta}
 	}
 
-	results, err := o.spawnSubagents(ctx, client, cfg.Workspace, specs,
+	results, err := o.spawnSubagents(ctx, client, cfg.Workspace, o.reviewerEffort(), specs,
 		harness.SubagentOpts{
 			DefaultModel:       cfg.DefaultModel,
 			ToolOutputMaxBytes: cfg.ToolOutputMax,
@@ -1545,26 +1537,19 @@ func (o *run) specialistSection(ctx context.Context, res harness.SubagentResult)
 	return b.String()
 }
 
-// reviewPanel returns one seat per panel lens. A reviewer pin that applies to
-// the run's channel overrides the entire panel: every seat runs on the pinned model,
-// and every seat after the first is flagged as a repeat so one model's opinion
-// cannot read as several agreeing ones. Otherwise the registry selects a
-// diverse panel for the requested tier (the card's, or the authoritative
-// mapping on that pass), excluding every model that coded on this run unless no
-// other model is selectable, and any seat that could not be served at that tier
-// reports its shortfall.
-func (o *run) reviewPanel(ctx context.Context, estTokens int, authoritative bool) []registry.Pick {
+// reviewPanel returns one seat per panel lens, filled the same way on every
+// round and on the authoritative pass. A reviewer pin that applies to the
+// run's channel overrides the entire panel: every seat runs on the pinned
+// model, and every seat after the first is flagged as a repeat so one model's
+// opinion cannot read as several agreeing ones. Otherwise reviewerSeats fills
+// the panel from the reviewer row, avoiding the models that wrote code in
+// this run unless nothing else may run, which the card log notes once. No
+// seat means nothing may review; the caller parks.
+func (o *run) reviewPanel(ctx context.Context, estTokens int) []registry.Pick {
 	size := len(o.panelLenses())
 
-	// The authoritative pass sits one tier above the card, at least complex, so
-	// it never judges below the card's own bar before parking.
-	tier := o.cardSizing.Bar
-	if authoritative {
-		tier = authoritativeTier(o.cardSizing.Bar)
-	}
-
 	if resolvePin(o.d.Registry, o.tc.ModelReviewer) {
-		seat := offLadderPick(o.d.Registry, o.tc.ModelReviewer, registry.RoleReviewer, tier, registry.SourcePinned)
+		seat := offLadderPick(o.d.Registry, o.tc.ModelReviewer, registry.RoleReviewer, "", registry.SourcePinned)
 
 		panel := make([]registry.Pick, size)
 		for i := range panel {
@@ -1585,53 +1570,16 @@ func (o *run) reviewPanel(ctx context.Context, estTokens int, authoritative bool
 		o.warnUnresolvablePin(ctx, "reviewer", o.tc.ModelReviewer, "")
 	}
 
-	in := registry.SelectInput{
-		Role:      registry.RoleReviewer,
-		Tier:      tier,
-		EstTokens: estTokens,
-		// Exclude both the models that coded this run (a model should not review its
-		// own work) and any model proven harness-incapable this run (recoverIncapable
-		// records it). Merged so neither set masks the other.
-		Exclude: o.reviewExclusions(),
+	panel, broke := o.reviewerSeats(size, o.codeWriters(), estTokens)
+	if broke && o.firstNote("review-coder-only") {
+		o.d.logCard(ctx, reviewCoderOnlyFallbackLog, panel[0].Model)
 	}
 
-	seats := o.d.Registry.SelectReviewPanelReport(in, size)
-
-	// The coder exclusion yields only when nothing else is selectable, so a
-	// one-model catalog reviews instead of parking every card. Incapable and
-	// blacklisted models stay barred.
-	if len(seats) == 0 && len(o.coderModels) > 0 {
-		in.Exclude = o.excluded
-		seats = o.d.Registry.SelectReviewPanelReport(in, size)
-
-		if len(seats) > 0 && o.firstNote("review-coder-only") {
-			o.d.logCard(ctx, reviewCoderOnlyFallbackLog, seats[0].Pick.Model)
-		}
+	for _, seat := range panel {
+		o.noteShortfall(ctx, "review panel", "", seat, registry.SelectionReport{})
 	}
 
-	// One label for the whole panel: seats that fell the same distance are one
-	// fact, and the panel summary below carries the per-seat detail.
-	for _, seat := range seats {
-		o.noteShortfall(ctx, "review panel", "", seat.Pick, seat.Report)
-	}
-
-	return registry.SeatPicks(seats)
-}
-
-// reviewExclusions is the union of the coder models (a model must not review its
-// own code) and the per-card incapable set (models that could not drive the tool
-// loop). Both feed the review panel's diversity Exclude so neither is re-picked.
-func (o *run) reviewExclusions() map[string]bool {
-	excl := make(map[string]bool, len(o.coderModels)+len(o.excluded))
-	for m := range o.coderModels {
-		excl[m] = true
-	}
-
-	for m := range o.excluded {
-		excl[m] = true
-	}
-
-	return excl
+	return panel
 }
 
 // mobFallback records a mob-review degradation and returns the no-verdict
@@ -1951,6 +1899,8 @@ func (o *run) runFixModel(ctx context.Context, prompt string, req fixRequest) (j
 		}
 
 		res, dur, err := o.runModelCoder(ctx, o.mainScope(), d.WriteTools, prompt, model, o.coderEffort(), fixWrapUpMessage, fs.Budget)
+
+		o.recordCoder(model)
 
 		o.spendAndReport(ctx, o.ledger, cfg.CardID, "review: report fix usage failed", res, model, "main", dur)
 
@@ -2771,22 +2721,15 @@ func skillToolSlice(t tools.Tool) []tools.Tool {
 
 // panelSummary renders a review panel for the card log. Three identical slugs
 // printed bare are indistinguishable from three independent judgements, and
-// the synthesizer reads agreement as signal - so each seat carries the bar it
-// actually met, whether it fell short of the bar the panel asked for, whether
-// it came from an operator pin, and whether it merely repeats the seat above.
+// the synthesizer reads agreement as signal - so each seat says whether it
+// came from an operator pin and whether it merely repeats an earlier seat.
 func panelSummary(panel []registry.Pick) string {
 	seats := make([]string, 0, len(panel))
 
 	for _, p := range panel {
-		var seat string
-
-		switch {
-		case p.Source == registry.SourcePinned:
-			seat = p.Model + " (pinned)"
-		case p.AtBar():
-			seat = p.Model + "@" + string(p.MetTier)
-		default:
-			seat = fmt.Sprintf("%s@%s (below %s)", p.Model, metTierLabel(p), p.RequestedTier)
+		seat := p.Model
+		if p.Source == registry.SourcePinned {
+			seat += " (pinned)"
 		}
 
 		if p.Duplicate {
@@ -2807,17 +2750,4 @@ func shortSHA(s string) string {
 	}
 
 	return s[:7]
-}
-
-// panelBelowBar reports that not one seat cleared the tier the panel asked
-// for. An operator pin exempts the panel: a pin is an explicit choice carrying
-// no measured prior, so it has no shortfall to report.
-func panelBelowBar(panel []registry.Pick) bool {
-	for _, p := range panel {
-		if p.Source == registry.SourcePinned || p.AtBar() {
-			return false
-		}
-	}
-
-	return true
 }

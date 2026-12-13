@@ -649,16 +649,9 @@ func (o *run) runCoderWith(ctx context.Context, sc *solverCtx, sub subtaskRef, p
 
 		res, dur, err := o.runModelCoder(ctx, sc.scope(), sc.tools, prompt, model, o.coderEffort(), coderWrapUpMessage, sub.Sizing.Budget)
 
-		// Record the resolved coder slug so the review panel excludes it: a capable
-		// model must not review its own code. This runs BEFORE the incapable check
-		// below, so an incapable model (which produced no code) is also recorded
-		// here - harmless, and it keeps that model out of its own review via this
-		// set plus o.excluded. Keyed on the slug we configured, which is what
-		// SelectReviewPanelReport's Exclude set compares against. newRun initializes the
-		// map unconditionally. selMu guards it with the rest of the selection state.
-		o.selMu.Lock()
-		o.coderModels[model] = true
-		o.selMu.Unlock()
+		// Recorded before the incapable check, so an incapable model (which wrote
+		// nothing) is recorded too - harmless, the run excludes it anyway.
+		o.recordCoder(model)
 
 		// The incapable attempt is charged too - it burned tokens before tripping.
 		o.spendAndReport(ctx, sc.ledger, sub.ID, "execute: report usage failed", res, model, "main", dur)

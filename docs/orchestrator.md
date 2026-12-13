@@ -180,7 +180,10 @@ model client; under Claude Code the fan-out takes it as a callback.
 Three specialists - Correctness, Design & Maintainability, Security &
 Performance - run in parallel, read-only, behind a spec/test gate that
 short-circuits to the fix loop before spending reviewer tokens; the
-orchestrator synthesizes the report.
+orchestrator synthesizes the report. Their seats are filled from the reviewer
+row, the same way on every round and on the authoritative pass, preferring
+models that did not write the run's code (see
+[model-selection.md](model-selection.md#review-panels)).
 A POC card without mob review runs one generic reviewer instead - see [POC
 projects](#poc-projects).
 
@@ -403,10 +406,9 @@ A POC card still has to work: the verify gate still gates every round.
 A POC card without mob review (`pocReview`: `Config.POC` set and
 `Mob.reviews()` false) runs one generic reviewer per review round instead of
 the three specialists, and so does the authoritative pass at the cliff
-(`panelLenses`). The seat is selected like a specialist seat: at the card
-tier on a cheap round, one tier above the card tier on the authoritative
-pass (at least complex, at most critical), and on the pinned model when
-the card pins a reviewer. Its bar is whether the change
+(`panelLenses`). The seat is filled like a specialist seat, from the reviewer
+row on every round and on the authoritative pass alike, and on the pinned
+model when the card pins a reviewer. Its bar is whether the change
 does what the card asks and works. A real bug, an exploitable vulnerability
 (a committed secret included), a broken or vacuous test, a missed acceptance
 criterion and unscoped work block. Missing edge-case tests, coverage,
@@ -538,10 +540,10 @@ sets, else the endpoint's `effort` (CM's `claude_code.effort`, staged as
 the endpoint's with a warning. A role's row `effort` applies to the seats that
 read its row, whichever model runs there (a row entry, the role's pin or the
 channel default): the orchestrator seats and the run kinds (see
-[run-kinds.md](run-kinds.md)) take the orchestrator row's, and every
-coder-role run (the subtask coder, the pre-commit verify fix and the card's
-fix rounds) takes the coder row's. The reviewer seats set none yet, so their
-runs take the endpoint's.
+[run-kinds.md](run-kinds.md)) take the orchestrator row's, every coder-role
+run (the subtask coder, the pre-commit verify fix and the card's fix rounds)
+the coder row's, and every review panel seat the reviewer row's. The mob seats
+and the verify proposer set none yet, so their runs take the endpoint's.
 `CMX_REASONING_EFFORT` does not apply, and no effort leaves Claude Code at its
 default.
 The phase registry splits into Claude Code built-ins (Read, Write, Edit, Bash)
@@ -563,7 +565,7 @@ Lost in this mode:
   transcripts are still redacted; bridged Go tools are redacted as on the
   harness)
 - keeping the credential out of the worker (see [secrets](secrets.md))
-- vendor diversity: every model is a Claude model
+- vendor diversity on mob discussion seats: every model is a Claude model
 - the tool-output byte cap for the built-ins (Claude Code's own limits apply;
   bridged Go tools are capped as on the harness: `tool_output_max_bytes`, 16 KiB
   for mob seats)

@@ -31,12 +31,6 @@ func (r *Registry) SelectByComplexityReport(in SelectInput) (Pick, SelectionRepo
 	return pickFromSelection(p), rep
 }
 
-// SelectReviewPanelReport returns n review seats, nil when n <= 0 or nothing
-// is selectable for the role.
-func (r *Registry) SelectReviewPanelReport(in SelectInput, n int) []SeatReport {
-	return seatsFromSelection(r.sel.SelectReviewPanelReport(in, n))
-}
-
 // SelectDiscussionPanelReport returns n mob discussion seats, nil when n <= 0
 // or nothing is selectable for the role.
 func (r *Registry) SelectDiscussionPanelReport(in SelectInput, n int) []SeatReport {

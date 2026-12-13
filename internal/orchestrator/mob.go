@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -189,18 +190,33 @@ func (o *run) mobDiscuss(ctx context.Context, t mob.Topic) (mob.Outcome, bool) {
 	return out, true
 }
 
+// reviewExclusions is the union of the models that wrote code in this run and
+// the run's incapable set, both barred outright. Only the mob's review and
+// checkpoint seats use it; the review panel avoids the writers only when
+// another model may run, and skips just the incapable set.
+func (o *run) reviewExclusions() map[string]bool {
+	excl := o.codeWriters()
+	if excl == nil {
+		excl = map[string]bool{}
+	}
+
+	maps.Copy(excl, o.excludedModels())
+
+	return excl
+}
+
 // buildEngineConfig assembles the discussion engine's configuration for one
 // topic: registry-selected seat models (every topic excludes the run's
-// incapable models; review topics also exclude the models that coded the
-// card), operator guests, the harness-backed seat runner, the orchestrator-model
-// moderator, live "discussion" events, the human inbox, and the mob session
-// budget term. SeatEndpoint is NOT set here - the caller
+// incapable models; review and checkpoint topics also exclude the models that
+// wrote code in this run), operator guests, the harness-backed seat runner,
+// the orchestrator-model moderator, live "discussion" events, the human inbox,
+// and the mob session budget term. SeatEndpoint is NOT set here - the caller
 // wires it once the loopback server has started (the server is built from
 // this config's Seats/Runner, so it cannot exist before this call returns).
 func buildEngineConfig(ctx context.Context, o *run, t mob.Topic, bearer string) (mob.EngineConfig, bool) {
 	// No topic may seat a model proven harness-incapable this run. Review and
 	// checkpoint topics judge code this run wrote, so they exclude the models
-	// that coded it as well (reviewExclusions folds in the incapable set).
+	// that wrote it as well (reviewExclusions folds in the incapable set).
 	exclude := o.excludedModels()
 	if t.Kind == "review" || t.Kind == "checkpoint" {
 		exclude = o.reviewExclusions()

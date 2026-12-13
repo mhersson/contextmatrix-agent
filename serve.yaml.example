@@ -312,9 +312,9 @@ tool_output_max_bytes: 131072
 # configured budget.
 #
 # A cap of 1 enters the authoritative pass immediately, with no cheap rounds -
-# if that strong review approves, nothing parks. It has the highest MINIMUM cost
-# per card, not the most expensive overall: every card pays for a strong panel,
-# with no chance of a cheap round settling it first.
+# if that review approves, nothing parks. It reviews with the same reviewer row
+# as any round, but there are no cheap rounds to fix in: a rejection goes
+# straight to the one wider-budget fix and its re-review before parking.
 # CMX_REVIEW_ATTEMPTS_CAP
 # review_attempts_cap: 3
 

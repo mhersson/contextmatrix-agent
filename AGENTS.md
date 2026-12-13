@@ -227,11 +227,11 @@ Summaries only - full detail lives in the reference documents above.
    severity-gated: approval cannot carry a critical or important finding.
 5. **Model selection is deterministic.** The orchestrator seats and run kinds
    run the orchestrator row, each subtask's coder and verify fix the coder row
-   from the subtask's saved position, and the card's fix rounds the coder row
-   from the card's fix position; for the reviewer seats the planner emits a
-   complexity tier per subtask and code maps it to a model by quality priors.
-   The LLM never names a model; there is no measured-capability gate. Pins
-   always override.
+   from the subtask's saved position, the card's fix rounds the coder row from
+   the card's fix position, and the review panels the reviewer row; for the
+   mob seats and the verify proposer code maps a fixed complexity tier to a
+   model by quality priors. The LLM never names a model; there is no
+   measured-capability gate. Pins always override.
 6. **Context bounds.** On the harness, no compactor by default (in `claude_code`
    mode Claude Code compacts itself): a reply that nears the window
    mid-run, or a phase's final reply that nears it and is cut at the token

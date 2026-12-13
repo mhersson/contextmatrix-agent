@@ -287,8 +287,8 @@ type run struct {
 	subtasks []subtaskRef
 	// cardSizing is the card-level bar and budget, seeded from the planner's
 	// card_tier and persisted in the parent body marker so a resumed run sizes
-	// its review panel the same way. cardPlannerBar is the
-	// planner's own word (see subtaskRef.PlannerBar).
+	// its card fix rounds the same way. cardPlannerBar is the planner's own
+	// word (see subtaskRef.PlannerBar).
 	cardSizing     sizing
 	cardPlannerBar string
 
@@ -375,10 +375,10 @@ type run struct {
 	// goroutine today, so it is uncontended.
 	selMu sync.Mutex
 
-	// coderModels records every distinct model that coded a subtask during
-	// execute, so the review phase can exclude them from the specialist panel
-	// (a model should not review its own code). Populated in runCoderWith under
-	// selMu.
+	// coderModels records every distinct model that wrote code in this run:
+	// each subtask coder and each fix coder (recordCoder). A model should not
+	// review its own code: the review panel prefers other models, and the mob's
+	// review and checkpoint seats exclude these.
 	coderModels map[string]bool
 
 	// reselects counts in-run model re-selections triggered by a harness-incapable
@@ -453,9 +453,9 @@ type run struct {
 	lastFixBase string
 
 	// excluded is the per-card set of models proven harness-incapable on this run.
-	// It is threaded into every SelectInput.Exclude (coder selection and the review
-	// panel) so a model that could not drive the tool loop is never re-picked.
-	// Initialized in newRun.
+	// The card's row walks and seat fills skip it, and the mob seats pass it as
+	// SelectInput.Exclude, so a model that could not drive the tool loop is
+	// never re-picked. Initialized in newRun.
 	excluded map[string]bool
 
 	// orchestratorPinWarned, coderPinWarned and reviewerPinWarned guard the
@@ -1037,6 +1037,24 @@ func (o *run) excludedModels() map[string]bool {
 	defer o.selMu.Unlock()
 
 	return maps.Clone(o.excluded)
+}
+
+// recordCoder adds model to the models that wrote code in this run, under
+// selMu. Every subtask coder and fix coder attempt that ran records its model.
+func (o *run) recordCoder(model string) {
+	o.selMu.Lock()
+	defer o.selMu.Unlock()
+
+	o.coderModels[model] = true
+}
+
+// codeWriters returns a copy of the models that wrote code in this run, read
+// under selMu.
+func (o *run) codeWriters() map[string]bool {
+	o.selMu.Lock()
+	defer o.selMu.Unlock()
+
+	return maps.Clone(o.coderModels)
 }
 
 // isTerminal reports whether a subtask state counts as already finished and

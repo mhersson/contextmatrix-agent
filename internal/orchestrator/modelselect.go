@@ -51,10 +51,10 @@ func emitModelSelection(emit *events.Emitter, phase, subtaskID string, p registr
 }
 
 // offLadderPick describes a coder or reviewer pin, a model chosen without
-// consulting the tier ladder. It carries the tier the phase asked for and no
-// measured prior, because nothing scored this slug against a bar - which is
-// what keeps it out of the shortfall advisory while still recording the
-// choice on the transcript.
+// consulting the tier ladder. It carries the bar the seat is sized at, if any
+// (a reviewer pin has none), and no measured prior, because nothing scored
+// this slug against a bar - which is what keeps it out of the shortfall
+// advisory while still recording the choice on the transcript.
 func offLadderPick(reg *registry.Registry, model string, role registry.Role, tier registry.Tier, src registry.PickSource) registry.Pick {
 	return registry.Pick{
 		Model:         model,
@@ -99,4 +99,44 @@ func (o *run) emitOrchestratorModel(ctx context.Context, phase string) string {
 // channel default); "" for the executor's own.
 func (o *run) orchestratorEffort() string {
 	return o.d.Registry.RowEffort(registry.RoleOrchestrator)
+}
+
+// reviewerEffort is the Claude Code effort of a review panel's runs: the
+// reviewer row's, whichever model runs (an entry, the pin or the channel
+// default); "" for the executor's own.
+func (o *run) reviewerEffort() string {
+	return o.d.Registry.RowEffort(registry.RoleReviewer)
+}
+
+// reviewerSeats fills n reviewer seats from the reviewer row, skipping the
+// run's exclusions (Registry.Seats: row order, repeats flagged, entries in
+// avoid seated only when nothing else is usable). When the row gives no seat,
+// the channel default fills every seat if it may run, each after the first a
+// repeat. broke reports that a model in avoid was seated. No seats when
+// neither may run.
+func (o *run) reviewerSeats(n int, avoid map[string]bool, estTokens int) (seats []registry.Pick, broke bool) {
+	reg := o.d.Registry
+	skip := o.excludedModels()
+
+	if seats, broke = reg.Seats(registry.RoleReviewer, n, avoid, skip, estTokens); len(seats) > 0 {
+		return seats, broke
+	}
+
+	def := reg.Default()
+	if n <= 0 || def == "" || !reg.DefaultUsable(skip) {
+		return nil, false
+	}
+
+	seats = make([]registry.Pick, n)
+	for i := range seats {
+		seats[i] = registry.Pick{
+			ModelSpec: registry.ModelSpec{Model: def, ContextWindow: reg.ContextWindow(def)},
+			Role:      registry.RoleReviewer,
+			Source:    registry.SourceDefault,
+			Duplicate: i > 0,
+			OK:        true,
+		}
+	}
+
+	return seats, avoid[def]
 }

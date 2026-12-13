@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,6 +24,7 @@ import (
 	"github.com/mhersson/contextmatrix-harness/harness"
 	"github.com/mhersson/contextmatrix-harness/llm"
 	"github.com/mhersson/contextmatrix-harness/tools"
+	protocol "github.com/mhersson/contextmatrix-protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -97,7 +99,7 @@ func reviewerCatalog() llm.Catalog {
 }
 
 // reviewerRegistry scores the four rev/* models as reviewers and runs the
-// orchestrator seats on them in the same order.
+// orchestrator seats and the review panel on them in the same order.
 func reviewerRegistry() *registry.Registry {
 	alpha, beta, gamma, delta := 0.90, 0.88, 0.86, 0.84
 	priors := registry.Priors{
@@ -110,8 +112,13 @@ func reviewerRegistry() *registry.Registry {
 	}
 
 	return registry.NewRegistryFromParts(reviewerCatalog(), priors, nil, nil, "default/model").
-		WithRow(registry.RoleOrchestrator, modelRow("rev/alpha", "rev/beta", "rev/gamma", "rev/delta"))
+		WithRow(registry.RoleOrchestrator, modelRow(revRow...)).
+		WithRow(registry.RoleReviewer, modelRow(revRow...))
 }
+
+// revRow is the four rev/* models in prior order: reviewerRegistry's
+// orchestrator and reviewer rows.
+var revRow = []string{"rev/alpha", "rev/beta", "rev/gamma", "rev/delta"}
 
 // TestReviewSubagentsInheritReasoning pins the propagation contract: the three
 // review specialists (SubagentOpts) and the synthesis call (harnessConfig) all
@@ -479,7 +486,8 @@ func fixRowRegistry(row ...string) *registry.Registry {
 	}}
 
 	return registry.NewRegistryFromParts(cat, priors, nil, nil, "default/model").
-		WithRow(registry.RoleOrchestrator, modelRow("rev/alpha", "rev/beta", "rev/gamma", "rev/delta")).
+		WithRow(registry.RoleOrchestrator, modelRow(revRow...)).
+		WithRow(registry.RoleReviewer, modelRow(revRow...)).
 		WithRow(registry.RoleCoder, modelRow(row...))
 }
 
@@ -1871,12 +1879,10 @@ func TestRoundTwoCarriesFixDelta(t *testing.T) {
 	}
 }
 
-// verifyRedFixRegistry provides a two-entry coder row (in addition to the
-// usual reviewer panel) so a round-2 fix, which runs after round-1's fix failed
-// (markFixFailed - the preceding fix left the verify red), runs the next entry:
-// on a one-entry row the round would resolve the fixer that failed and park
-// before round 3 ever runs - a fixture artifact unrelated to the cross-round
-// memory behavior this test exercises.
+// verifyRedFixRegistry provides a two-entry coder row (beside a reviewer row
+// of rev/* models) so a round-2 fix, which runs after round-1's fix failed
+// (markFixFailed - the preceding fix left the verify red), runs the next
+// entry: a moved fix position shows in which model each fix round ran.
 func verifyRedFixRegistry() *registry.Registry {
 	revAlpha, revBeta, revGamma := 0.90, 0.88, 0.86
 	priors := registry.Priors{
@@ -1896,6 +1902,7 @@ func verifyRedFixRegistry() *registry.Registry {
 	}
 
 	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "coder/alpha").
+		WithRow(registry.RoleReviewer, modelRow("rev/alpha", "rev/beta", "rev/gamma")).
 		WithRow(registry.RoleCoder, modelRow("coder/alpha", "coder/beta"))
 }
 
@@ -2286,101 +2293,233 @@ func TestReviewZeroCapDefaultsToConvention(t *testing.T) {
 	assert.Equal(t, 1, incCount, "one fix round under the defaulted cap; calls=%v", ops.recorded())
 }
 
-func TestReviewPanelDiversity(t *testing.T) {
-	ops := &fakeOps{}
-	git := &fakeGit{}
-	client := &planLLM{responses: []llm.Response{
-		stopResp("Correctness ok", 0.01),
-		stopResp("Design ok", 0.01),
-		stopResp("Security ok", 0.01),
-		stopResp(`{"approved":true,"summary":"ok","fixes":[]}`, 0.01),
-	}}
-	d := reviewTestDeps(t, ops, git, client, reviewerRegistry())
+// reviewerRowRegistry is an endpoint registry over reviewerCatalog plus
+// narrow/reviewer (an 8000-token window), with the instance blacklist set to
+// blacklisted, the reviewer row set to row (none when empty) and the channel
+// default default/model.
+func reviewerRowRegistry(blacklisted []string, row ...string) *registry.Registry {
+	cat := append(reviewerCatalog(),
+		llm.CatalogEntry{ID: "narrow/reviewer", ContextLength: 8000, SupportedParameters: []string{"tools"}})
 
-	tc := cmclient.TaskContext{Title: "Parent", Description: "body", State: "in_progress"}
-	o := newReviewRun(d, tc, 0)
-	// The coder used rev/alpha on a subtask; the panel must exclude it.
-	o.coderModels = map[string]bool{"rev/alpha": true}
-
-	specs := o.reviewPanel(context.Background(), estimateTokens("diff"), false)
-	require.Len(t, specs, 3)
-
-	for _, s := range specs {
-		assert.NotEqual(t, "rev/alpha", s.Model, "panel must exclude the coder model")
+	bl := map[string]bool{}
+	for _, m := range blacklisted {
+		bl[m] = true
 	}
+
+	return registry.NewRegistryFromParts(cat, registry.Priors{}, bl, nil, "default/model").
+		WithRow(registry.RoleReviewer, modelRow(row...))
 }
 
-// TestReviewPanelCoderOnlyFallback pins when the coder exclusion yields: only
-// when no other model is selectable, and never past an incapable or
-// blacklisted model.
-func TestReviewPanelCoderOnlyFallback(t *testing.T) {
-	const only = "stub/model"
+// panelModels lists a panel's models and repeat flags, seat by seat.
+func panelModels(panel []registry.Pick) ([]string, []bool) {
+	models := make([]string, len(panel))
+	dups := make([]bool, len(panel))
+
+	for i, p := range panel {
+		models[i] = p.Model
+		dups[i] = p.Duplicate
+	}
+
+	return models, dups
+}
+
+// TestReviewPanelFillsFromTheReviewerRow: the panel seats the reviewer row's
+// usable entries in row order, repeats them in order when the row is short
+// and flags every repeat, prefers entries that did not write this run's code,
+// and skips an entry that is excluded in the run, blacklisted, or whose known
+// window cannot hold the diff. With no reviewer row the channel default fills
+// every seat.
+func TestReviewPanelFillsFromTheReviewerRow(t *testing.T) {
+	const (
+		alpha, beta, gamma, delta = "rev/alpha", "rev/beta", "rev/gamma", "rev/delta"
+		def                       = "default/model"
+	)
 
 	tests := []struct {
-		name         string
-		reg          *registry.Registry
-		coders       map[string]bool
-		incapable    map[string]bool
-		wantSeats    int
-		wantModel    string
-		wantFallback bool
+		name       string
+		row        []string
+		coders     map[string]bool
+		excluded   map[string]bool
+		blacklist  []string
+		estTokens  int
+		want       []string
+		wantDup    []bool
+		wantSource registry.PickSource
 	}{
 		{
-			name:         "coder model is the only one: it reviews",
-			reg:          registry.NewRegistryFromParts(llm.Catalog{}, registry.Priors{}, nil, nil, only),
-			coders:       map[string]bool{only: true},
-			wantSeats:    3,
-			wantModel:    only,
-			wantFallback: true,
+			name: "row order fills the seats", row: revRow,
+			want: []string{alpha, beta, gamma}, wantDup: []bool{false, false, false}, wantSource: registry.SourceRow,
 		},
 		{
-			name:      "coder model is incapable: still parks",
-			reg:       registry.NewRegistryFromParts(llm.Catalog{}, registry.Priors{}, nil, nil, only),
-			coders:    map[string]bool{only: true},
-			incapable: map[string]bool{only: true},
-			wantSeats: 0,
+			name: "the row's order wins over the catalog's", row: []string{delta, beta, alpha},
+			want: []string{delta, beta, alpha}, wantDup: []bool{false, false, false}, wantSource: registry.SourceRow,
 		},
 		{
-			name:      "coder model is blacklisted: still parks",
-			reg:       registry.NewRegistryFromParts(llm.Catalog{}, registry.Priors{}, map[string]bool{only: true}, nil, only),
-			coders:    map[string]bool{only: true},
-			wantSeats: 0,
+			name: "a short row repeats in order", row: []string{alpha, beta},
+			want: []string{alpha, beta, alpha}, wantDup: []bool{false, false, true}, wantSource: registry.SourceRow,
 		},
 		{
-			name:      "alternatives exist: coder stays excluded",
-			reg:       reviewerRegistry(),
-			coders:    map[string]bool{"rev/alpha": true},
-			wantSeats: 3,
+			name: "a one-entry row repeats its entry", row: []string{gamma},
+			want: []string{gamma, gamma, gamma}, wantDup: []bool{false, true, true}, wantSource: registry.SourceRow,
+		},
+		{
+			name: "a model that wrote the code is not seated", row: revRow, coders: map[string]bool{alpha: true},
+			want: []string{beta, gamma, delta}, wantDup: []bool{false, false, false}, wantSource: registry.SourceRow,
+		},
+		{
+			name: "the other entries repeat before a writer is seated", row: []string{alpha, beta, gamma}, coders: map[string]bool{alpha: true},
+			want: []string{beta, gamma, beta}, wantDup: []bool{false, false, true}, wantSource: registry.SourceRow,
+		},
+		{
+			name: "an entry excluded in the run is skipped", row: revRow, excluded: map[string]bool{beta: true},
+			want: []string{alpha, gamma, delta}, wantDup: []bool{false, false, false}, wantSource: registry.SourceRow,
+		},
+		{
+			name: "a blacklisted entry is skipped", row: revRow, blacklist: []string{alpha},
+			want: []string{beta, gamma, delta}, wantDup: []bool{false, false, false}, wantSource: registry.SourceRow,
+		},
+		{
+			name: "an entry whose window cannot hold the diff is skipped", row: []string{"narrow/reviewer", alpha}, estTokens: 20000,
+			want: []string{alpha, alpha, alpha}, wantDup: []bool{false, true, true}, wantSource: registry.SourceRow,
+		},
+		{
+			name: "no reviewer row: the channel default fills every seat",
+			want: []string{def, def, def}, wantDup: []bool{false, true, true}, wantSource: registry.SourceDefault,
+		},
+		{
+			name: "no usable entry: the channel default fills every seat", row: []string{alpha}, excluded: map[string]bool{alpha: true},
+			want: []string{def, def, def}, wantDup: []bool{false, true, true}, wantSource: registry.SourceDefault,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ops := &fakeOps{}
-			d := reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, tt.reg)
+			d := reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, reviewerRowRegistry(tt.blacklist, tt.row...))
+			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "in_progress"}, 0)
+			o.coderModels = maps.Clone(tt.coders)
+			o.excluded = maps.Clone(tt.excluded)
+
+			panel := o.reviewPanel(context.Background(), tt.estTokens)
+			models, dups := panelModels(panel)
+
+			assert.Equal(t, tt.want, models)
+			assert.Equal(t, tt.wantDup, dups)
+
+			for _, p := range panel {
+				assert.Equal(t, tt.wantSource, p.Source)
+			}
+
+			assert.Empty(t, ops.logs, "a panel that kept its preference writes no card line")
+		})
+	}
+}
+
+// TestReviewPanelCoderOnlyFallback: a model that wrote this run's code is
+// seated only when nothing else in the reviewer row (or, with no usable entry,
+// the channel default) may run, and the card log says so once per run. An
+// incapable or blacklisted writer is never seated.
+func TestReviewPanelCoderOnlyFallback(t *testing.T) {
+	const (
+		alpha, beta, gamma, delta = "rev/alpha", "rev/beta", "rev/gamma", "rev/delta"
+		def                       = "default/model"
+	)
+
+	tests := []struct {
+		name      string
+		row       []string
+		coders    map[string]bool
+		incapable map[string]bool
+		blacklist []string
+		want      []string
+		wantLogs  int
+	}{
+		{
+			name: "other entries exist: the writer is not seated", row: revRow, coders: map[string]bool{alpha: true},
+			want: []string{beta, gamma, delta},
+		},
+		{
+			name: "the row's only entry wrote the code: it reviews", row: []string{alpha}, coders: map[string]bool{alpha: true},
+			want: []string{alpha, alpha, alpha}, wantLogs: 1,
+		},
+		{
+			name: "every entry wrote the code: they review in order", row: []string{alpha, beta}, coders: map[string]bool{alpha: true, beta: true},
+			want: []string{alpha, beta, alpha}, wantLogs: 1,
+		},
+		{
+			name: "an incapable writer is never seated", row: []string{alpha}, coders: map[string]bool{alpha: true}, incapable: map[string]bool{alpha: true},
+			want: []string{def, def, def},
+		},
+		{
+			name: "a blacklisted writer is never seated", row: []string{alpha}, coders: map[string]bool{alpha: true}, blacklist: []string{alpha},
+			want: []string{def, def, def},
+		},
+		{
+			name: "the channel default wrote the code: it reviews", coders: map[string]bool{def: true},
+			want: []string{def, def, def}, wantLogs: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ops := &fakeOps{}
+			d := reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, reviewerRowRegistry(tt.blacklist, tt.row...))
 
 			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", Description: "body", State: "in_progress"}, 0)
 			o.coderModels = tt.coders
-			o.excluded = tt.incapable
+			o.excluded = maps.Clone(tt.incapable)
 
-			panel := o.reviewPanel(context.Background(), estimateTokens("diff"), false)
-			require.Len(t, panel, tt.wantSeats)
-
-			logged := false
-
-			for _, seat := range panel {
-				if tt.wantModel != "" {
-					assert.Equal(t, tt.wantModel, seat.Model)
-				}
-
-				if !tt.wantFallback {
-					assert.False(t, tt.coders[seat.Model], "a coder model must not review while another model can")
-				}
-
-				logged = logged || slices.Contains(ops.logs, fmt.Sprintf(reviewCoderOnlyFallbackLog, seat.Model))
+			// Two panels, as two review rounds would fill: the line is written once.
+			for range 2 {
+				models, _ := panelModels(o.reviewPanel(context.Background(), estimateTokens("diff")))
+				assert.Equal(t, tt.want, models)
 			}
 
-			assert.Equal(t, tt.wantFallback, logged, "the fallback card line is written exactly when the fallback fires")
+			assert.Equal(t, tt.wantLogs, countCall(ops.logs, fmt.Sprintf(reviewCoderOnlyFallbackLog, tt.want[0])),
+				"the fallback card line is written once, exactly when a writer is seated")
+		})
+	}
+}
+
+// TestReviewPanelAvoidsThisRunsSubtaskCoders: a subtask coder that ran in this
+// run is recorded, so the run's review panel prefers another reviewer.
+func TestReviewPanelAvoidsThisRunsSubtaskCoders(t *testing.T) {
+	client := &planLLM{}
+	d := execTestDeps(&fakeOps{}, &fakeGit{committed: true}, client)
+	d.Registry = reviewerRegistry().WithRow(registry.RoleCoder, modelRow("rev/alpha"))
+	o := newExecRun(d, []subtaskRef{{ID: "SUB-1", Title: "Only", Sizing: seedSizing("simple")}}, 0)
+
+	require.NoError(t, runExecute(context.Background(), o))
+	require.Equal(t, []string{"rev/alpha"}, client.models, "the subtask ran the coder row's entry")
+
+	models, _ := panelModels(o.reviewPanel(context.Background(), estimateTokens("diff")))
+	assert.Equal(t, []string{"rev/beta", "rev/gamma", "rev/delta"}, models)
+}
+
+// TestReviewPanelAvoidsThisRunsFixCoders: every fix round that ran a model -
+// a card fix round and the pre-commit verify fix alike - records it, so a
+// later panel in the run prefers another reviewer.
+func TestReviewPanelAvoidsThisRunsFixCoders(t *testing.T) {
+	tests := []struct {
+		name string
+		req  fixRequest
+	}{
+		{name: "a card fix round", req: fixRequest{Round: 1}},
+		{name: "the pre-commit verify fix", req: fixRequest{Round: 1, Subtask: "SUB-1", PlannerBar: "moderate"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &planLLM{responses: []llm.Response{stopResp("Applied the fix.", 0.01)}}
+			d := reviewTestDeps(t, &fakeOps{}, &fakeGit{committed: true}, client, fixRowRegistry("rev/alpha"))
+			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "in_progress"}, 0)
+
+			_, err := o.runFixModel(context.Background(), "fix it", tt.req)
+			require.NoError(t, err)
+			require.Equal(t, []string{"rev/alpha"}, client.models, "the fix ran the coder row's entry")
+
+			models, _ := panelModels(o.reviewPanel(context.Background(), estimateTokens("diff")))
+			assert.Equal(t, []string{"rev/beta", "rev/gamma", "rev/delta"}, models)
 		})
 	}
 }
@@ -2398,7 +2537,7 @@ func TestReviewPinOverridesPanel(t *testing.T) {
 	o := newReviewRun(d, tc, 0)
 	o.coderModels = map[string]bool{"rev/alpha": true}
 
-	specs := o.reviewPanel(context.Background(), estimateTokens("diff"), false)
+	specs := o.reviewPanel(context.Background(), estimateTokens("diff"))
 	require.Len(t, specs, 3)
 
 	for _, s := range specs {
@@ -2418,7 +2557,7 @@ func TestReviewUnresolvableReviewerPinEmitsAdvisory(t *testing.T) {
 	}
 	o := newReviewRun(d, tc, 0)
 
-	_ = o.reviewPanel(context.Background(), estimateTokens("diff"), false)
+	_ = o.reviewPanel(context.Background(), estimateTokens("diff"))
 
 	// Exactly one log entry for the unresolvable pin.
 	require.Len(t, ops.logs, 1, "unresolvable reviewer pin must produce exactly one advisory")
@@ -2437,7 +2576,7 @@ func TestReviewResolvableReviewerPinNoAdvisory(t *testing.T) {
 	}
 	o := newReviewRun(d, tc, 0)
 
-	_ = o.reviewPanel(context.Background(), estimateTokens("diff"), false)
+	_ = o.reviewPanel(context.Background(), estimateTokens("diff"))
 
 	assert.Empty(t, ops.logs, "resolvable reviewer pin must produce no advisory")
 }
@@ -2497,79 +2636,78 @@ func TestResolveFixModelUnresolvablePinDeduplicates(t *testing.T) {
 	require.Len(t, ops.logs, 1, "resolvedFixModel must deduplicate with the coderPinWarned guard")
 }
 
-// tierSplitReviewerRegistry is a reviewer pool split by tier: three cheap
-// models clear moderate (0.76) but not complex (0.82), and the returned strong
-// model clears complex. One vendor keeps vendor diversity out of the picture.
-func tierSplitReviewerRegistry() (*registry.Registry, string) {
-	const strong = "acme/strong-reviewer"
+// fanoutModels lists the models of every recorded fan-out, spec by spec.
+func fanoutModels(rec *recordingExec) []string {
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
 
-	catalog := llm.Catalog{
-		{ID: "acme/weak-one", ContextLength: 200000, PromptPricePerTok: 0.0000004, CompletionPricePerTok: 0.0000006, SupportedParameters: []string{"tools"}},
-		{ID: "acme/weak-two", ContextLength: 200000, PromptPricePerTok: 0.00000045, CompletionPricePerTok: 0.00000065, SupportedParameters: []string{"tools"}},
-		{ID: "acme/weak-three", ContextLength: 200000, PromptPricePerTok: 0.0000005, CompletionPricePerTok: 0.0000007, SupportedParameters: []string{"tools"}},
-		{ID: strong, ContextLength: 200000, PromptPricePerTok: 0.000005, CompletionPricePerTok: 0.000005, SupportedParameters: []string{"tools"}},
-		{ID: "default/model", ContextLength: 131072, SupportedParameters: []string{"tools"}},
-	}
+	var models []string
 
-	w1, w2, w3, st := 0.77, 0.78, 0.79, 0.90
-	priors := registry.Priors{
-		Models: map[string]registry.PriorEntry{
-			"acme/weak-one":   {Reviewer: &w1},
-			"acme/weak-two":   {Reviewer: &w2},
-			"acme/weak-three": {Reviewer: &w3},
-			strong:            {Reviewer: &st},
-		},
-	}
-
-	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "default/model"), strong
-}
-
-// TestReviewPanelEscalatesWhenAuthoritative proves the authoritative pass sizes
-// the panel above the card tier (complex for this moderate fixture). Three
-// cheap-but-weak reviewers clear the moderate bar (0.6) but not the complex bar
-// (0.8); one expensive strong reviewer clears both. At moderate the cheap trio
-// fills the three slots (the strong model is priced out of the band), so it
-// never appears. At complex the weak trio is gated out, forcing the strong
-// model in - a model the moderate panel does not select.
-func TestReviewPanelEscalatesWhenAuthoritative(t *testing.T) {
-	reg, strong := tierSplitReviewerRegistry()
-
-	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reg)
-	o := newReviewRun(d, cmclient.TaskContext{}, 0)
-	o.cardSizing = seedSizing("moderate") // no reviewer pin -> selection path
-
-	est := estimateTokens("diff")
-
-	moderatePanel := o.reviewPanel(context.Background(), est, false)
-	require.Len(t, moderatePanel, 3)
-
-	complexPanel := o.reviewPanel(context.Background(), est, true)
-	require.Len(t, complexPanel, 3)
-
-	moderateModels := map[string]bool{}
-	for _, s := range moderatePanel {
-		moderateModels[s.Model] = true
-	}
-
-	// The moderate panel never reaches the strong (expensive) model.
-	assert.NotContains(t, moderateModels, strong,
-		"moderate panel must be filled by the cheap trio; panel=%v", moderatePanel)
-
-	// The complex escalation must select at least one model the moderate panel did
-	// not - here the strong model, which only clears the complex bar.
-	escalated := false
-
-	for _, s := range complexPanel {
-		if !moderateModels[s.Model] {
-			escalated = true
+	for _, f := range rec.fanouts {
+		for _, s := range f.Specs {
+			models = append(models, s.Model)
 		}
 	}
 
-	assert.True(t, escalated,
-		"authoritative (complex) panel must pick a higher model the moderate panel does not; moderate=%v complex=%v",
-		moderatePanel, complexPanel)
-	assert.Contains(t, []string{complexPanel[0].Model, complexPanel[1].Model, complexPanel[2].Model}, strong,
-		"complex bar gates out the weak trio, forcing the strong model in; complex=%v", complexPanel)
+	return models
+}
+
+// TestAuthoritativeReviewPanelUsesTheSameRow: the authoritative pass fills its
+// panel from the reviewer row exactly as an ordinary round does, with the
+// same preference against this run's code writers.
+func TestAuthoritativeReviewPanelUsesTheSameRow(t *testing.T) {
+	for _, authoritative := range []bool{false, true} {
+		t.Run(fmt.Sprintf("authoritative=%t", authoritative), func(t *testing.T) {
+			rec := &recordingExec{}
+			d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reviewerRegistry())
+			d.Executor = rec
+			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "in_progress"}, 0)
+			o.coderModels = map[string]bool{"rev/alpha": true}
+
+			_, err := o.runSpecialists(context.Background(), authoritative)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"rev/beta", "rev/gamma", "rev/delta"}, fanoutModels(rec))
+		})
+	}
+}
+
+// TestReviewPanelRunsAtTheReviewerRowsEffort: on Claude Code the panel's
+// fan-out carries the reviewer row's effort whichever model fills the seats:
+// a row entry, the reviewer pin or the channel default.
+func TestReviewPanelRunsAtTheReviewerRowsEffort(t *testing.T) {
+	tests := []struct {
+		name     string
+		pin      string
+		excluded map[string]bool
+		want     []string
+	}{
+		{name: "a row entry", want: []string{"sonnet", "opus", "sonnet"}},
+		{name: "the pin", pin: "fable", want: []string{"fable", "fable", "fable"}},
+		{name: "the channel default", excluded: map[string]bool{"sonnet": true, "opus": true}, want: []string{"haiku", "haiku", "haiku"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg, faults := registry.FromSelection(&protocol.SelectionContext{
+				Rows: &protocol.ModelRows{Reviewer: protocol.ModelRow{Models: []string{"sonnet", "opus"}, Effort: "max"}},
+			}, "haiku", false, true)
+			require.Empty(t, faults)
+
+			rec := &recordingExec{}
+			d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reg)
+			d.Executor = rec
+			d.Cfg.ClaudeCode = true
+			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", ModelReviewer: tt.pin}, 0)
+			o.excluded = maps.Clone(tt.excluded)
+
+			_, err := o.runSpecialists(context.Background(), false)
+			require.NoError(t, err)
+
+			require.Len(t, rec.fanouts, 1)
+			assert.Equal(t, "max", rec.fanouts[0].Effort)
+			assert.Equal(t, tt.want, fanoutModels(rec))
+		})
+	}
 }
 
 func TestPanelLensesFollowPOCAndMobReview(t *testing.T) {
@@ -2605,22 +2743,47 @@ func TestPanelLensesFollowPOCAndMobReview(t *testing.T) {
 	}
 }
 
-func TestPOCReviewPanelIsOneSeatAtTheUsualTier(t *testing.T) {
-	reg, strong := tierSplitReviewerRegistry()
+// TestCollapsedPanelIsNotedOncePerPassKind: a panel of several seats on one
+// model gets one extra card line the first time on the ordinary rounds and
+// the first time on the authoritative pass, and none after.
+func TestCollapsedPanelIsNotedOncePerPassKind(t *testing.T) {
+	ops := &fakeOps{}
+	d := reviewTestDeps(t, ops, &fakeGit{}, &planLLM{}, reviewerRowRegistry(nil, "rev/alpha"))
+	d.Executor = &recordingExec{}
+	o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "in_progress"}, 0)
 
-	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reg)
-	d.Cfg.POC = true
-	o := newReviewRun(d, cmclient.TaskContext{}, 0)
+	var wrote []int
 
-	est := estimateTokens("diff")
+	for _, authoritative := range []bool{false, false, true, true} {
+		before := len(ops.logs)
 
-	cheap := o.reviewPanel(context.Background(), est, false)
-	require.Len(t, cheap, 1, "a POC round runs one reviewer")
-	assert.NotEqual(t, strong, cheap[0].Model, "a cheap POC round sits at the card tier")
+		_, err := o.runSpecialists(context.Background(), authoritative)
+		require.NoError(t, err)
 
-	authoritative := o.reviewPanel(context.Background(), est, true)
-	require.Len(t, authoritative, 1, "the authoritative pass runs one reviewer too")
-	assert.Equal(t, strong, authoritative[0].Model, "the authoritative reviewer sits at complex")
+		wrote = append(wrote, len(ops.logs)-before)
+	}
+
+	assert.Equal(t, wrote[1]+1, wrote[0], "the first ordinary panel adds the note")
+	assert.Equal(t, wrote[0], wrote[2], "the first authoritative panel adds it again")
+	assert.Equal(t, wrote[1], wrote[3], "later panels of either kind add nothing")
+}
+
+// TestPOCReviewPanelIsOneSeat: a POC card's cheap round and its authoritative
+// pass each seat one reviewer, the reviewer row's first usable entry.
+func TestPOCReviewPanelIsOneSeat(t *testing.T) {
+	for _, authoritative := range []bool{false, true} {
+		t.Run(fmt.Sprintf("authoritative=%t", authoritative), func(t *testing.T) {
+			rec := &recordingExec{}
+			d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reviewerRegistry())
+			d.Executor = rec
+			d.Cfg.POC = true
+			o := newReviewRun(d, cmclient.TaskContext{}, 0)
+
+			_, err := o.runSpecialists(context.Background(), authoritative)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"rev/alpha"}, fanoutModels(rec))
+		})
+	}
 }
 
 func TestPOCPinnedReviewerIsOneSeat(t *testing.T) {
@@ -2628,7 +2791,7 @@ func TestPOCPinnedReviewerIsOneSeat(t *testing.T) {
 	d.Cfg.POC = true
 	o := newReviewRun(d, cmclient.TaskContext{ModelReviewer: "pinned/model"}, 0)
 
-	panel := o.reviewPanel(context.Background(), estimateTokens("diff"), false)
+	panel := o.reviewPanel(context.Background(), estimateTokens("diff"))
 	require.Len(t, panel, 1)
 	assert.Equal(t, "pinned/model", panel[0].Model)
 	assert.False(t, panel[0].Duplicate, "a single pinned seat repeats nothing")
@@ -2658,7 +2821,10 @@ func TestPOCReviewRoundRunsOneReviewer(t *testing.T) {
 	}
 }
 
-func TestPOCAuthoritativePassRunsOneReviewerAtComplex(t *testing.T) {
+// TestPOCAuthoritativePassRunsOneReviewerFromTheRow drives a POC card into the
+// authoritative pass: it runs one reviewer, the reviewer row's first entry,
+// recorded on the transcript as a row pick.
+func TestPOCAuthoritativePassRunsOneReviewerFromTheRow(t *testing.T) {
 	var transcript bytes.Buffer
 
 	ops := &fakeOps{reviewAttempts: 4}
@@ -2679,7 +2845,8 @@ func TestPOCAuthoritativePassRunsOneReviewerAtComplex(t *testing.T) {
 
 	sels := selectionsForPhase(modelSelections(t, &transcript), "review panel")
 	require.Len(t, sels, 1, "the authoritative pass selected one seat")
-	assert.Equal(t, "complex", sels[0].TierRequested)
+	assert.Equal(t, "rev/alpha", sels[0].Model)
+	assert.Equal(t, "row", sels[0].Source)
 }
 
 // TestPOCWithMobReviewFallsBackToTheSpecialists proves a POC card's explicit
@@ -2851,8 +3018,8 @@ func TestPOCAdoptedApprovalRunsNoCleanupPass(t *testing.T) {
 }
 
 // TestRunSpecialistsNoReviewerParksInstead pins that an empty review panel
-// parks the card for a human rather than indexing into it. No prior clears
-// any bar and there is no capable default, so the panel is empty on the very
+// parks the card for a human rather than indexing into it. There is no
+// reviewer row and no channel default, so the panel is empty on the very
 // first seat.
 func TestRunSpecialistsNoReviewerParksInstead(t *testing.T) {
 	reg := registry.NewRegistryFromParts(reviewerCatalog(), registry.Priors{}, nil, nil, "")
@@ -2992,8 +3159,8 @@ func TestRunSpecialistsSpecsCarryWrapUp(t *testing.T) {
 	models := append([]string(nil), client.models...)
 	client.mu.Unlock()
 
-	// Each specialist runs a distinct model (reviewerRegistry's priors rank
-	// alpha/beta/gamma above delta), so the model on each call identifies
+	// Each specialist runs a distinct model (reviewerRegistry's reviewer row
+	// seats alpha, beta, gamma), so the model on each call identifies
 	// which specialist it belongs to - proving the nudge reached all 3, not
 	// just one specialist repeatedly.
 	nudgedModels := map[string]bool{}
@@ -4809,20 +4976,47 @@ func reviewerPrior(v float64) registry.PriorEntry {
 	return registry.PriorEntry{Reviewer: &v}
 }
 
-// TestReviewPanelIsEmptyWhenNoReviewerIsSelectable pins the panel builder's own
-// contract: an unservable reviewer role yields no panel at all. That empty
-// panel is the condition the review phase turns into a park for a human, which
-// TestRunSpecialistsNoReviewerParksInstead pins separately.
+// TestReviewPanelIsEmptyWhenNoReviewerIsSelectable: when no reviewer-row entry
+// is usable and the channel default may not run either, the panel has no seat
+// and the review parks for a human with the no-reviewer reason.
 func TestReviewPanelIsEmptyWhenNoReviewerIsSelectable(t *testing.T) {
-	reg := registry.NewRegistryFromParts(
-		llm.Catalog{{ID: "weak/model", ContextLength: 200000, SupportedParameters: []string{"tools"}}},
-		registry.Priors{Models: map[string]registry.PriorEntry{"weak/model": reviewerPrior(0.30)}},
-		nil, nil, "") // no capable default: nothing is employable at all
-	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reg)
-	o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "in_progress"}, 0)
+	tests := []struct {
+		name     string
+		reg      *registry.Registry
+		excluded map[string]bool
+	}{
+		{
+			name: "no reviewer row and no channel default",
+			reg:  registry.NewRegistryFromParts(reviewerCatalog(), registry.Priors{}, nil, nil, ""),
+		},
+		{
+			name:     "every entry and the channel default excluded in the run",
+			reg:      reviewerRowRegistry(nil, "rev/alpha"),
+			excluded: map[string]bool{"rev/alpha": true, "default/model": true},
+		},
+		{
+			name: "every entry and the channel default blacklisted",
+			reg:  reviewerRowRegistry([]string{"rev/alpha", "default/model"}, "rev/alpha"),
+		},
+	}
 
-	assert.Empty(t, o.reviewPanel(context.Background(), estimateTokens("diff"), false),
-		"an unservable reviewer role yields no panel at all")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, tt.reg)
+			o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "in_progress"}, 0)
+			o.excluded = maps.Clone(tt.excluded)
+
+			assert.Empty(t, o.reviewPanel(context.Background(), estimateTokens("diff")))
+
+			_, err := o.runSpecialists(context.Background(), false)
+
+			var parked *ReviewParkedError
+
+			require.ErrorAs(t, err, &parked)
+			assert.Equal(t, reviewParkedNoReviewer, parked.Reason)
+			assert.True(t, parked.NoModel)
+		})
+	}
 }
 
 // TestRefusalSentinelsDifferByPhase pins the deliberate asymmetry a future
@@ -4867,66 +5061,6 @@ func TestRefusalSentinelsDifferByPhase(t *testing.T) {
 	})
 }
 
-// belowComplexReviewerRegistry seeds three reviewers that clear the moderate
-// bar (0.76) but none that clears the complex bar (0.82) the authoritative
-// pass asks for. One vendor prefix keeps the diversity preference out of it.
-func belowComplexReviewerRegistry() *registry.Registry {
-	return registry.NewRegistryFromParts(
-		llm.Catalog{
-			{ID: "acme/one", ContextLength: 200000, PromptPricePerTok: 4e-7, CompletionPricePerTok: 6e-7, SupportedParameters: []string{"tools"}},
-			{ID: "acme/two", ContextLength: 200000, PromptPricePerTok: 4e-7, CompletionPricePerTok: 6e-7, SupportedParameters: []string{"tools"}},
-			{ID: "acme/three", ContextLength: 200000, PromptPricePerTok: 4e-7, CompletionPricePerTok: 6e-7, SupportedParameters: []string{"tools"}},
-			{ID: "default/model", ContextLength: 131072, SupportedParameters: []string{"tools"}},
-		},
-		registry.Priors{Models: map[string]registry.PriorEntry{
-			"acme/one":   reviewerPrior(0.77),
-			"acme/two":   reviewerPrior(0.78),
-			"acme/three": reviewerPrior(0.79),
-		}},
-		nil, nil, "default/model")
-}
-
-// TestAuthoritativeReviewBelowItsBarRunsAndRecords pins the escalation gate on
-// the last pass before a human park: refusing would spend a whole run to say
-// nothing, so the pass RUNS and its verdict stands - but the card records that
-// it ran below the bar it asked for, which is what turns an invisible collapse
-// into a fact a human reading the card can weigh.
-func TestAuthoritativeReviewBelowItsBarRunsAndRecords(t *testing.T) {
-	panelResponses := func() []llm.Response {
-		return []llm.Response{
-			stopResp("Correctness ok", 0.01),
-			stopResp("Design ok", 0.01),
-			stopResp("Security ok", 0.01),
-		}
-	}
-
-	t.Run("no seat clears the bar", func(t *testing.T) {
-		ops := &fakeOps{}
-		d := reviewTestDeps(t, ops, &fakeGit{}, &planLLM{responses: panelResponses()}, belowComplexReviewerRegistry())
-		o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "in_progress"}, 0)
-
-		_, err := o.runSpecialists(context.Background(), true)
-		require.NoError(t, err, "the authoritative pass still runs below its bar")
-
-		// The pass runs either way and records nothing else, so this line is
-		// the only observable the under-powered verdict has.
-		assert.True(t, ops.loggedContains("authoritative review ran below its bar"),
-			"the card must record that the last pass before a human park was under-powered; logs=%v", ops.logs)
-	})
-
-	t.Run("a seat clears the bar", func(t *testing.T) {
-		ops := &fakeOps{}
-		d := reviewTestDeps(t, ops, &fakeGit{}, &planLLM{responses: panelResponses()}, reviewerRegistry())
-		o := newReviewRun(d, cmclient.TaskContext{Title: "Parent", State: "in_progress"}, 0)
-
-		_, err := o.runSpecialists(context.Background(), true)
-		require.NoError(t, err)
-
-		assert.False(t, ops.loggedContains("authoritative review ran below its bar"),
-			"a panel that met its bar has nothing to record; logs=%v", ops.logs)
-	})
-}
-
 // TestReviewPinnedPanelRendersRepeatedSeats pins that three copies of one
 // pinned model do not read as three independent judgements: the synthesizer
 // reads agreement as signal, so the seat count and the distinct-model count
@@ -4935,7 +5069,7 @@ func TestReviewPinnedPanelRendersRepeatedSeats(t *testing.T) {
 	d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reviewerRegistry())
 	o := newReviewRun(d, cmclient.TaskContext{ModelReviewer: "pinned/model"}, 0)
 
-	panel := o.reviewPanel(context.Background(), estimateTokens("diff"), false)
+	panel := o.reviewPanel(context.Background(), estimateTokens("diff"))
 	require.Len(t, panel, reviewPanelSize)
 	assert.Equal(t, 1, registry.DistinctModels(panel), "a pin fills every seat with the one model")
 
@@ -8163,7 +8297,8 @@ func TestSynthesisEmptyReplyStreakTakesRepairTurn(t *testing.T) {
 
 // TestReviewPanelReportsNoExclusionForAnUnusedDefault pins that the panel's
 // reasoning lookup does not decide replay for the default model: when every
-// seat runs a wide-window model, a narrow default is never reported excluded.
+// seat runs a wide-window reviewer-row entry, a narrow default is never
+// reported excluded.
 func TestReviewPanelReportsNoExclusionForAnUnusedDefault(t *testing.T) {
 	cat := reviewerCatalog()
 	for i := range cat {
@@ -8172,14 +8307,8 @@ func TestReviewPanelReportsNoExclusionForAnUnusedDefault(t *testing.T) {
 		}
 	}
 
-	alpha, beta, gamma, delta := 0.90, 0.88, 0.86, 0.84
-	priors := registry.Priors{Models: map[string]registry.PriorEntry{
-		"rev/alpha": {Reviewer: &alpha},
-		"rev/beta":  {Reviewer: &beta},
-		"rev/gamma": {Reviewer: &gamma},
-		"rev/delta": {Reviewer: &delta},
-	}}
-	reg := registry.NewRegistryFromParts(cat, priors, nil, nil, "default/model")
+	reg := registry.NewRegistryFromParts(cat, registry.Priors{}, nil, nil, "default/model").
+		WithRow(registry.RoleReviewer, modelRow(revRow...))
 
 	client := &planLLM{responses: []llm.Response{
 		stopResp("Correctness: fine", 0.01),

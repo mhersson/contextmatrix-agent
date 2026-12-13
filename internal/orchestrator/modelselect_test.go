@@ -219,7 +219,8 @@ func TestFallbackEqualToThePinIsNotReportedAsAPin(t *testing.T) {
 }
 
 // TestReviewPanelSelectionsReachTheTranscript records one event per seat, so a
-// panel that collapsed onto one model is visible from the transcript.
+// panel that collapsed onto one model is visible from the transcript: each
+// names the reviewer-row entry the seat ran, with source row.
 func TestReviewPanelSelectionsReachTheTranscript(t *testing.T) {
 	var transcript bytes.Buffer
 
@@ -227,62 +228,13 @@ func TestReviewPanelSelectionsReachTheTranscript(t *testing.T) {
 	d.Emit = events.NewEmitter(nil, &transcript)
 	o := newReviewRun(d, cmclient.TaskContext{}, 0)
 
-	require.Len(t, o.reviewPanel(context.Background(), 1000, false), reviewPanelSize)
+	require.Len(t, o.reviewPanel(context.Background(), 1000), reviewPanelSize)
 
 	sels := selectionsForPhase(modelSelections(t, &transcript), "review panel")
 	require.Len(t, sels, reviewPanelSize, "every seat records its own selection")
 
-	for _, s := range sels {
-		assert.Equal(t, "moderate", s.TierRequested, "the panel sizes on the card tier")
-		assert.NotEmpty(t, s.Model)
-		assert.Empty(t, s.Subtask, "a card-level phase has no subtask")
-	}
-}
-
-// TestAuthoritativeReviewPanelRecordsItsEscalatedTier proves the requested tier
-// on the event is the one actually asked of the selector: one tier above the
-// card's and never below complex, critical capped at critical, on the selected
-// and the pinned path.
-func TestAuthoritativeReviewPanelRecordsItsEscalatedTier(t *testing.T) {
-	tests := []struct {
-		card string
-		want string
-	}{
-		{"simple", "complex"},
-		{"moderate", "complex"},
-		{"complex", "critical"},
-		{"critical", "critical"},
-	}
-
-	for _, tt := range tests {
-		for _, pinned := range []bool{false, true} {
-			name := tt.card
-			if pinned {
-				name += "/pinned"
-			}
-
-			t.Run(name, func(t *testing.T) {
-				var transcript bytes.Buffer
-
-				d := reviewTestDeps(t, &fakeOps{}, &fakeGit{}, &planLLM{}, reviewerRegistry())
-				d.Emit = events.NewEmitter(nil, &transcript)
-				o := newReviewRun(d, cmclient.TaskContext{}, 0)
-				o.cardSizing = seedSizing(tt.card)
-
-				if pinned {
-					o.tc.ModelReviewer = "pinned/model"
-				}
-
-				o.reviewPanel(context.Background(), 1000, true)
-
-				sels := selectionsForPhase(modelSelections(t, &transcript), "review panel")
-				require.NotEmpty(t, sels)
-
-				for _, s := range sels {
-					assert.Equal(t, tt.want, s.TierRequested)
-				}
-			})
-		}
+	for i, want := range []string{"rev/alpha", "rev/beta", "rev/gamma"} {
+		assert.Equal(t, modelSelection{Phase: "review panel", Model: want, Source: "row"}, sels[i])
 	}
 }
 
@@ -296,7 +248,7 @@ func TestPinnedReviewPanelReachesTheTranscript(t *testing.T) {
 	o := newReviewRun(d, cmclient.TaskContext{}, 0)
 	o.tc.ModelReviewer = "pinned/model"
 
-	o.reviewPanel(context.Background(), 1000, false)
+	o.reviewPanel(context.Background(), 1000)
 
 	sels := selectionsForPhase(modelSelections(t, &transcript), "review panel")
 	require.Len(t, sels, reviewPanelSize)

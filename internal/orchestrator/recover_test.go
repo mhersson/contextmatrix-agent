@@ -232,11 +232,11 @@ func TestExecutePinnedIncapableModelExhaustsTheCap(t *testing.T) {
 	assert.NotContains(t, ops.recorded(), "CompleteTask:SUB-1")
 }
 
-// reviewFixRegistry builds a registry whose reviewer pool (rev/judge) drives the
+// reviewFixRegistry builds a registry whose reviewer row [rev/judge] seats the
 // specialists, and whose coder row is [fix/alpha, fix/beta], so a fix round
 // re-selected after fix/alpha is excluded, or run after a failed round, runs
-// fix/beta. The fix entries have no reviewer prior, so they never join the
-// panel.
+// fix/beta. The fix entries are not on the reviewer row, so they never join
+// the panel.
 func reviewFixRegistry() *registry.Registry {
 	catalog := llm.Catalog{
 		{ID: "rev/judge", ContextLength: 200000, SupportedParameters: []string{"tools"}},
@@ -253,6 +253,7 @@ func reviewFixRegistry() *registry.Registry {
 	}
 
 	return registry.NewRegistryFromParts(catalog, priors, nil, nil, "capable/default").
+		WithRow(registry.RoleReviewer, modelRow("rev/judge")).
 		WithRow(registry.RoleCoder, modelRow("fix/alpha", "fix/beta"))
 }
 

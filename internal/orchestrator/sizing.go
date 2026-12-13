@@ -110,8 +110,8 @@ func escalateTier(t registry.Tier) registry.Tier {
 	}
 }
 
-// authoritativeTier is the tier the authoritative review pass runs at: one
-// above the card's, never below complex.
+// authoritativeTier is the bar the authoritative pass's fix round is sized at:
+// one above the card's, never below complex.
 func authoritativeTier(card registry.Tier) registry.Tier {
 	if up := escalateTier(card); tierRank(up) > tierRank(registry.TierComplex) {
 		return up
