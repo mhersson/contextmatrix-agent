@@ -83,10 +83,10 @@ verify to confirm the work, an environmental verify failure, an empty subtask,
 a HITL round, an incapable model (the walk skips it for the rest of the run
 instead), a row of fewer than two entries, a channel default that ran because
 no entry was usable, or a `model_coder` pin that applies, which beats the row.
-On the last entry a rerun runs the same model, and gets more turns only when
-the coder spent its turn window. When a failure moves nothing - every axis it
-raises at its ceiling and the next attempt on the entry that ran - the card log
-says so.
+On the last entry a rerun runs the same model; its coder gets more turns only
+when it spent its turn window, its verify fix only when the bar rose. When a
+failure moves nothing - every axis it raises at its ceiling and the next
+attempt on the entry that ran - the card log says so.
 
 The card's fix seats - the review fix (autonomous and HITL rounds), the
 authoritative pass's fix, the CI and Copilot gate fixes and the post-approval

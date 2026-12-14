@@ -88,14 +88,15 @@ func investigatePrompt(grounding, workspace, inputs, runLog string, in protocol.
 		runLog, stopLine(in.StopCause), verifyLine(in.Verify), rerunLine(in.StrongerCoder), findingKindsText)
 }
 
-// rerunLine states what a model rerun runs on. StrongerCoder is position-blind,
-// so true says a stronger coder may run, not that one will; nil reads as false.
+// rerunLine states what a model rerun may run on. StrongerCoder is
+// position-blind and a failure may already have moved the coder, so neither
+// value names the coder a rerun runs. Nil reads as false.
 func rerunLine(strongerCoder *bool) string {
 	if strongerCoder != nil && *strongerCoder {
 		return "A rerun may reach a later, stronger coder of the card's coder row."
 	}
 
-	return "A rerun runs the same coder; it gets more turns only when the stopped run used up its turn cap."
+	return "Do not count on a stronger coder: a rerun may run the same coder."
 }
 
 func branchLine(branch string) string {

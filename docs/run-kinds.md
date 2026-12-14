@@ -262,9 +262,10 @@ It reads:
   offset and limit.
 - `stronger_coder` from the input, which the prompt's `model` cause states:
   true, a rerun may reach a later, stronger coder of the card's coder row;
-  false or absent, a rerun runs the same coder and gets more turns only when
-  the stopped run used up its turn cap (`rerunLine`,
-  `internal/runkind/investigate_prompt.go`).
+  false or absent, no stronger coder can be counted on: a rerun may run the
+  same coder, or a later one when a failure in the stopped run already moved
+  the coder-row position, as a turn cap followed by a failed verify does
+  (`rerunLine`, `internal/runkind/investigate_prompt.go`).
   ContextMatrix cannot see which coder-row entry the card ran on, so the
   prompt never promises a stronger coder.
 - the repository at the base branch, and the card's work branch fetched into
